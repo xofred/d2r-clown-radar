@@ -27,6 +27,7 @@
    {
      "api_key": "AIzaSy...",
      "model": "gemini-4-hydrogen",
+     "thinking_level": "medium",
      "hotkey_keyboard": "f9",
      "gamepad_combo_enabled": true,
      "gamepad_touchpad_long_press_sec": 0.6,
@@ -49,6 +50,7 @@
 | :--- | :--- | :--- |
 | `api_key` | `"YOUR_GEMINI_API_KEY_HERE"` | Gemini API Key（若未改也可读取系统环境变量 `GEMINI_API_KEY`） |
 | `model` | `"gemini-4-hydrogen"` | Gemini 4 高速主力（满血重型推理可填 `"gemini-4-carbon"`，省流填 `"gemini-3.5-flash-lite"`） |
+| `thinking_level` | `"medium"` | 思考深度档位：`low`（极速）/ `medium`（默认推荐，算档位抗性稳）/ `high`（深度推演） |
 | `hotkey_keyboard` | `"f9"` | 键盘触发热键（支持 `f1`~`f12` 或组合键如 `ctrl+f9`、`alt+f9`） |
 | `gamepad_combo_enabled` | `true` | 是否启用 `L3 + R3` 同时下压触发 |
 | `gamepad_touchpad_long_press_sec` | `0.6` | PS 手柄触摸板按键长按触发秒数（设为 `0` 可单独关闭触摸板触发） |

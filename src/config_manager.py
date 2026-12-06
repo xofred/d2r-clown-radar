@@ -15,6 +15,7 @@ from src.paths import get_app_dir, get_config_path, get_rules_path
 logger = logging.getLogger(__name__)
 
 VALID_OVERLAY_POSITIONS = {"top_right", "top_left", "bottom_right", "bottom_left"}
+VALID_THINKING_LEVELS = {"minimal", "low", "medium", "high"}
 PLACEHOLDER_API_KEY = "YOUR_GEMINI_API_KEY_HERE"
 
 
@@ -24,6 +25,7 @@ class AppConfig:
 
     api_key: str
     model: str
+    thinking_level: str
     hotkey_keyboard: str
     gamepad_combo_enabled: bool
     gamepad_touchpad_long_press_sec: float
@@ -84,11 +86,16 @@ class AppConfig:
             pos = "top_right"
 
         model_name = _str("model") or "gemini-4-hydrogen"
+        thinking_lvl = _str("thinking_level").lower() or "medium"
+        if thinking_lvl not in VALID_THINKING_LEVELS:
+            logger.warning("Unknown thinking_level '%s'; falling back to 'medium'.", thinking_lvl)
+            thinking_lvl = "medium"
         hotkey = _str("hotkey_keyboard").lower() or "f9"
 
         return cls(
             api_key=_str("api_key"),
             model=model_name,
+            thinking_level=thinking_lvl,
             hotkey_keyboard=hotkey,
             gamepad_combo_enabled=_bool("gamepad_combo_enabled"),
             gamepad_touchpad_long_press_sec=_float("gamepad_touchpad_long_press_sec", 0.0, 5.0),

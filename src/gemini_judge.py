@@ -57,9 +57,11 @@ class AppraisalCardData:
 
 
 USER_TASK_PROMPT = (
-    "请识别这张《暗黑破坏神2：重制版》截图中的装备悬浮面板并毒舌鉴宝。"
-    "若同时存在「目前裝備」与新装备对比框，以新装备为判定主体判断是否升级替换；"
-    "严格输出符合 JSON Schema 的简体中文结果，bullets 保持 3～4 条高密度干货。"
+    "请结合这张《暗黑破坏神2：重制版》完整全屏截图进行毒舌鉴宝：\n"
+    "1. 主体识别：识别光标悬停的装备面板；若同屏存在「目前裝備」对比框，以新装备为判定主体评估替换收益。\n"
+    "2. 全屏面板联动：仔细检查画面中是否同时打开了「角色面板（等级/力敏体/四抗）」、「檢視進階屬性（总攻速IAS/高施FCR/打击恢复FHR/双吸/压碎致命/元素吸收/无法冻结）」或「傭兵面板」。"
+    "若有打开，必须读取面板实时数值来精算换装后的真实档位跳变与抗性缺口（且实机画面数值优先级高于文字档案）！\n"
+    "3. 严格输出符合 JSON Schema 的简体中文结果，bullets 保持 3～4 条高密度干货。"
 )
 
 
@@ -135,10 +137,10 @@ class GeminiJudge:
     def _get_client(self, api_key: str) -> genai.Client:
         self._sync_system_proxy_env()
         if self._client is None or self._cached_key != api_key:
-            # 60s ceiling prevents premature X-Server-Timeout 504 cuts on heavy reasoning models
+            # 90s ceiling supports medium/high deep reasoning without premature 504 cuts
             self._client = genai.Client(
                 api_key=api_key,
-                http_options=types.HttpOptions(timeout=60_000),
+                http_options=types.HttpOptions(timeout=90_000),
             )
             self._cached_key = api_key
         return self._client
@@ -168,13 +170,14 @@ class GeminiJudge:
         client = self._get_client(config.effective_api_key)
         image_part = types.Part.from_bytes(data=jpeg_bytes, mime_type="image/jpeg")
 
-        # Keep reasoning concise so latency stays around ~2-4s while retaining accurate D2R mechanics.
+        # Apply configurable thinking_level (defaults to 'medium' so reasoning stays sharp & reliable)
         thinking_cfg: types.ThinkingConfig | None = None
         low_model = config.model.lower()
         if any(tag in low_model for tag in ("4-hydrogen", "4-carbon", "4-neon", "3.8-flash", "3.7-flash")):
-            thinking_cfg = types.ThinkingConfig(thinking_level="low")
+            lvl = config.thinking_level if config.thinking_level in {"low", "medium", "high"} else "medium"
+            thinking_cfg = types.ThinkingConfig(thinking_level=lvl)
         elif "2.5-flash" in low_model:
-            thinking_cfg = types.ThinkingConfig(thinking_budget=256)
+            thinking_cfg = types.ThinkingConfig(thinking_budget=512)
 
         gen_config = types.GenerateContentConfig(
             system_instruction=system_instruction,
