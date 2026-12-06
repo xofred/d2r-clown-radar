@@ -10,7 +10,7 @@ from src.paths import get_bundle_dir
 
 FALLBACK_CONFIG_DICT: dict[str, Any] = {
     "api_key": "YOUR_GEMINI_API_KEY_HERE",
-    "model": "gemini-3.8-flash",
+    "model": "gemini-4-hydrogen",
     "hotkey_keyboard": "f9",
     "gamepad_combo_enabled": True,
     "gamepad_touchpad_long_press_sec": 0.6,
@@ -54,6 +54,8 @@ FALLBACK_RULES_MD: str = """# 《暗黑破坏神2：重制版》（含术士 DLC
    - 蓝戒：必须满变双词缀（如 `10FCR+全抗/高蓝`、`31-40MF`、`全抗+高MF`），光板高级全抗戒直接小丑。
    - 裸 `+3` 蓝项链：电法（兼顾能量护盾开盾、且新月+精神盾路线不缺10FCR）和元素德（45级纯伤过渡）在箱子缺马拉/施法链时可留，仅占1格。
 5. **佣兵武器判定**：物理弓的A1佣兵高度依赖狂巫之弦的40全抗、高致命打击、击退与5级伤害加深（范围广持续久），无抗性低伤黄弓或未升级金击通常为负提升。
+6. **腰带格数与力量门槛**：所有扩展级（魔皮/鲨皮/织网/战场/巨战腰带）与精华级腰带天生满16格4排药水，严禁幻觉说鲨皮腰带只有12格！且鲨皮/魔皮仅需20力量，对比雷神(110力)/密银(106力)时必须考虑小号力量门槛。
+7. **单机自强现实视角**：纯单机自强无法交易买暗金，评估黄蓝装时严禁默认暗金毕业装随手可得，低门槛实用组合词缀对储备小号有过渡价值应给 `STASH`。
 """
 
 

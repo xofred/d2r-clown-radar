@@ -83,7 +83,7 @@ class AppConfig:
             logger.warning("Unknown overlay_position '%s'; falling back to 'top_right'.", pos)
             pos = "top_right"
 
-        model_name = _str("model") or "gemini-3.8-flash"
+        model_name = _str("model") or "gemini-4-hydrogen"
         hotkey = _str("hotkey_keyboard").lower() or "f9"
 
         return cls(

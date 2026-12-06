@@ -168,10 +168,10 @@ class GeminiJudge:
         client = self._get_client(config.effective_api_key)
         image_part = types.Part.from_bytes(data=jpeg_bytes, mime_type="image/jpeg")
 
-        # Keep reasoning concise so latency stays around ~2-3s while retaining accurate socket/affix math.
+        # Keep reasoning concise so latency stays around ~2-4s while retaining accurate D2R mechanics.
         thinking_cfg: types.ThinkingConfig | None = None
         low_model = config.model.lower()
-        if any(tag in low_model for tag in ("3.8-flash", "3.7-flash", "4-hydrogen")):
+        if any(tag in low_model for tag in ("4-hydrogen", "4-carbon", "4-neon", "3.8-flash", "3.7-flash")):
             thinking_cfg = types.ThinkingConfig(thinking_level="low")
         elif "2.5-flash" in low_model:
             thinking_cfg = types.ThinkingConfig(thinking_budget=256)
