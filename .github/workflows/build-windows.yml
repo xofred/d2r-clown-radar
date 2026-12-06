@@ -1,0 +1,103 @@
+name: Build Windows Portable Release
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-win64:
+    name: Build D2R-ClownRadar (Windows x64)
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"
+
+      - name: Install dependencies & PyInstaller
+        shell: pwsh
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt pyinstaller pytest
+
+      - name: Run unit tests
+        shell: pwsh
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: |
+          pytest -v
+
+      - name: Generate Windows .ico asset
+        shell: pwsh
+        run: |
+          python scripts/generate_icon.py
+
+      - name: Build single-file executable with PyInstaller
+        shell: pwsh
+        run: |
+          pyinstaller --clean --noconfirm D2R-ClownRadar.spec
+          if (!(Test-Path "dist/D2R-ClownRadar.exe")) {
+            Write-Error "PyInstaller failed to produce dist/D2R-ClownRadar.exe"
+            exit 1
+          }
+
+      - name: Smoke-test compiled Windows executable
+        shell: pwsh
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: |
+          $smokeDir = "dist/smoke_check"
+          New-Item -ItemType Directory -Force -Path $smokeDir | Out-Null
+          Copy-Item "dist/D2R-ClownRadar.exe" "$smokeDir/D2R-ClownRadar.exe"
+          Push-Location $smokeDir
+          ./D2R-ClownRadar.exe --smoke-test
+          if ($LASTEXITCODE -ne 0) {
+            Write-Error "Smoke test failed with exit code $LASTEXITCODE"
+            exit $LASTEXITCODE
+          }
+          if (!(Test-Path "config.json") -or !(Test-Path "rules.md") -or !(Test-Path "app.log")) {
+            Write-Error "Executable did not auto-generate config.json, rules.md, and app.log"
+            exit 1
+          }
+          Get-Content "app.log"
+          Pop-Location
+
+      - name: Assemble portable D2R-ClownRadar-Win64.zip
+        shell: pwsh
+        run: |
+          $stageDir = "dist/package"
+          New-Item -ItemType Directory -Force -Path $stageDir | Out-Null
+          Copy-Item "dist/D2R-ClownRadar.exe" "$stageDir/D2R-ClownRadar.exe"
+          Copy-Item "config.example.json" "$stageDir/config.json"
+          Copy-Item "rules.md" "$stageDir/rules.md"
+          Copy-Item "README.md" "$stageDir/README.md"
+
+          Compress-Archive -Path "$stageDir/*" -DestinationPath "D2R-ClownRadar-Win64.zip" -Force
+          Get-Item "D2R-ClownRadar-Win64.zip" | Select-Object Name, Length
+
+      - name: Upload Windows Portable Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: D2R-ClownRadar-Win64
+          path: D2R-ClownRadar-Win64.zip
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Publish GitHub Release on version tag (v*)
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: D2R-ClownRadar-Win64.zip
+          generate_release_notes: true
