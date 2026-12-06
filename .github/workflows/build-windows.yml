@@ -55,24 +55,29 @@ jobs:
 
       - name: Smoke-test compiled Windows executable
         shell: pwsh
-        env:
-          QT_QPA_PLATFORM: offscreen
         run: |
-          $smokeDir = "dist/smoke_check"
+          $smokeDir = Join-Path (Get-Location) "dist/smoke_check"
           New-Item -ItemType Directory -Force -Path $smokeDir | Out-Null
-          Copy-Item "dist/D2R-ClownRadar.exe" "$smokeDir/D2R-ClownRadar.exe"
-          Push-Location $smokeDir
-          ./D2R-ClownRadar.exe --smoke-test
-          if ($LASTEXITCODE -ne 0) {
-            Write-Error "Smoke test failed with exit code $LASTEXITCODE"
-            exit $LASTEXITCODE
+          $exePath = Join-Path $smokeDir "D2R-ClownRadar.exe"
+          Copy-Item "dist/D2R-ClownRadar.exe" $exePath
+
+          # D2R-ClownRadar.exe is a --windowed (GUI subsystem) binary; use Start-Process -Wait
+          # so PowerShell waits for PyInstaller --onefile extraction and clean shutdown!
+          $proc = Start-Process -FilePath $exePath -ArgumentList "--smoke-test" -WorkingDirectory $smokeDir -PassThru -Wait
+          if (Test-Path (Join-Path $smokeDir "app.log")) {
+            Write-Host "=== Smoke-test app.log ==="
+            Get-Content (Join-Path $smokeDir "app.log")
           }
-          if (!(Test-Path "config.json") -or !(Test-Path "rules.md") -or !(Test-Path "app.log")) {
-            Write-Error "Executable did not auto-generate config.json, rules.md, and app.log"
-            exit 1
+          if ($proc.ExitCode -ne 0) {
+            Write-Error "Smoke test failed with exit code $($proc.ExitCode)"
+            exit $proc.ExitCode
           }
-          Get-Content "app.log"
-          Pop-Location
+          foreach ($requiredFile in @("config.json", "rules.md", "app.log")) {
+            if (!(Test-Path (Join-Path $smokeDir $requiredFile))) {
+              Write-Error "Executable did not auto-generate $requiredFile"
+              exit 1
+            }
+          }
 
       - name: Assemble portable D2R-ClownRadar-Win64.zip
         shell: pwsh

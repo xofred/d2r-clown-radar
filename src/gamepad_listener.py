@@ -217,6 +217,7 @@ class GamepadListener:
             sdl_controller.quit()
             pygame.joystick.quit()
             pygame.display.quit()
+            pygame.quit()
         except Exception:
             pass
         self._initialized = False
