@@ -82,8 +82,10 @@ pytest -v
 
 ---
 
-## 🔍 常见问题排错
+## 🔍 常见问题排错（更多实战细节详见 [CHANGELOG.md](CHANGELOG.md)）
 
-- **查看日志**：右键托盘图标 -> **「查看运行日志 (app.log)」**。手柄连接识别型号、每次截屏体积耗时、API 报错堆栈均实时刷盘记录。
+- **查看日志**：右键托盘图标 -> **「查看运行日志 (app.log)」**。手柄连接识别型号、每次截屏体积耗时、系统代理检测与 API 报错堆栈均实时刷盘记录。
+- **报 `402 Your prepayment credits are depleted`（明明有 Google AI Pro 送的 $10 额度）**：Google AI Studio 预付费（Prepay）账单要求现金 `Credit balance > $0` 才会解锁总闸门（解锁后优先扣每月送的 $10 赠金）；若不想预存押金，可在 AI Studio 新建一个不绑 Billing 的纯 `Free tier` 项目生成免费 Key。
+- **报 `504 Deadline expired`**：通常不是代理被墙（被墙会报 `ConnectError`），而是高推理模型思考超时；确保使用最新版程序（已放宽至 90s 超时并自动同步 Clash 系统代理），或将 `thinking_level` 调为 `"medium"` / `"low"`。
 - **游戏内按热键无反应**：若以管理员权限启动了 D2R 或战网客户端，请同样右键 `D2R-ClownRadar.exe` 选择 **「以管理员身份运行」**（Windows UIPI 安全机制限制普通进程监听管理员窗口的全局热键）。
 - **PS 手柄触摸板未识别**：若开启了 Steam 输入或 DS4Windows 将手柄完全伪装成了 Xbox 360 手柄，Windows 底层不会暴露 PS 触摸板按键，此时请直接使用 **`L3 + R3` 同按** 触发。

@@ -88,6 +88,7 @@ jobs:
           Copy-Item "config.example.json" "$stageDir/config.json"
           Copy-Item "rules.md" "$stageDir/rules.md"
           Copy-Item "README.md" "$stageDir/README.md"
+          Copy-Item "CHANGELOG.md" "$stageDir/CHANGELOG.md"
           Get-ChildItem $stageDir | Select-Object Name, Length
 
       - name: Upload Windows Portable Artifact
@@ -112,4 +113,5 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           files: D2R-ClownRadar-Win64.zip
+          body_path: CHANGELOG.md
           generate_release_notes: true
