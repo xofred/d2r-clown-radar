@@ -6,7 +6,9 @@ from dataclasses import dataclass
 from enum import Enum
 import json
 import logging
+import os
 import time
+import urllib.request
 
 from google import genai
 from google.genai import types
@@ -116,12 +118,27 @@ class GeminiJudge:
         self._cached_key: str | None = None
         self._client: genai.Client | None = None
 
+    def _sync_system_proxy_env(self) -> None:
+        """Ensure Windows System Proxy (e.g. Clash Verge system-proxy mode) is visible to httpx."""
+        if os.environ.get("HTTPS_PROXY") or os.environ.get("https_proxy") or os.environ.get("ALL_PROXY"):
+            return
+        try:
+            sys_proxies = urllib.request.getproxies()
+            https_px = sys_proxies.get("https") or sys_proxies.get("http")
+            if https_px:
+                os.environ["HTTPS_PROXY"] = https_px
+                os.environ.setdefault("HTTP_PROXY", sys_proxies.get("http", https_px))
+                logger.info("Detected OS system proxy for Gemini client: %s", https_px)
+        except Exception:
+            pass
+
     def _get_client(self, api_key: str) -> genai.Client:
+        self._sync_system_proxy_env()
         if self._client is None or self._cached_key != api_key:
-            # Set an explicit HTTP timeout (25s) so hung network connections never block forever.
+            # 60s ceiling prevents premature X-Server-Timeout 504 cuts on heavy reasoning models
             self._client = genai.Client(
                 api_key=api_key,
-                http_options=types.HttpOptions(timeout=25_000),
+                http_options=types.HttpOptions(timeout=60_000),
             )
             self._cached_key = api_key
         return self._client
@@ -151,10 +168,12 @@ class GeminiJudge:
         client = self._get_client(config.effective_api_key)
         image_part = types.Part.from_bytes(data=jpeg_bytes, mime_type="image/jpeg")
 
-        # Keep thinking concise on gemini-2.5-flash so latency stays around ~1.8-2.8s
-        # while retaining accurate socket/affix math.
+        # Keep reasoning concise so latency stays around ~2-3s while retaining accurate socket/affix math.
         thinking_cfg: types.ThinkingConfig | None = None
-        if "2.5-flash" in config.model.lower():
+        low_model = config.model.lower()
+        if any(tag in low_model for tag in ("3.8-flash", "3.7-flash", "4-hydrogen")):
+            thinking_cfg = types.ThinkingConfig(thinking_level="low")
+        elif "2.5-flash" in low_model:
             thinking_cfg = types.ThinkingConfig(thinking_budget=256)
 
         gen_config = types.GenerateContentConfig(

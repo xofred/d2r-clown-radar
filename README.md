@@ -26,7 +26,7 @@
    ```json
    {
      "api_key": "AIzaSy...",
-     "model": "gemini-2.5-flash",
+     "model": "gemini-3.8-flash",
      "hotkey_keyboard": "f9",
      "gamepad_combo_enabled": true,
      "gamepad_touchpad_long_press_sec": 0.6,
@@ -48,7 +48,7 @@
 | 字段 | 默认值 | 说明 |
 | :--- | :--- | :--- |
 | `api_key` | `"YOUR_GEMINI_API_KEY_HERE"` | Gemini API Key（若未改也可读取系统环境变量 `GEMINI_API_KEY`） |
-| `model` | `"gemini-2.5-flash"` | 调用的 Gemini 多模态模型名称 |
+| `model` | `"gemini-3.8-flash"` | 调用的 Gemini 多模态模型名称（备选极速省流：`"gemini-3.5-flash-lite"`） |
 | `hotkey_keyboard` | `"f9"` | 键盘触发热键（支持 `f1`~`f12` 或组合键如 `ctrl+f9`、`alt+f9`） |
 | `gamepad_combo_enabled` | `true` | 是否启用 `L3 + R3` 同时下压触发 |
 | `gamepad_touchpad_long_press_sec` | `0.6` | PS 手柄触摸板按键长按触发秒数（设为 `0` 可单独关闭触摸板触发） |

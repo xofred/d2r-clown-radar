@@ -15,7 +15,7 @@ def test_auto_generates_default_config_and_rules(tmp_path: Path) -> None:
     assert (tmp_path / "config.json").is_file()
     assert (tmp_path / "rules.md").is_file()
 
-    assert cfg.model == "gemini-2.5-flash"
+    assert cfg.model == "gemini-3.8-flash"
     assert cfg.hotkey_keyboard == "f9"
     assert cfg.gamepad_combo_enabled is True
     assert cfg.gamepad_touchpad_long_press_sec == 0.6

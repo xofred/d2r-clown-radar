@@ -10,7 +10,7 @@ from src.paths import get_bundle_dir
 
 FALLBACK_CONFIG_DICT: dict[str, Any] = {
     "api_key": "YOUR_GEMINI_API_KEY_HERE",
-    "model": "gemini-2.5-flash",
+    "model": "gemini-3.8-flash",
     "hotkey_keyboard": "f9",
     "gamepad_combo_enabled": True,
     "gamepad_touchpad_long_press_sec": 0.6,
