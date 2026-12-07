@@ -1,0 +1,104 @@
+# 🤡 D2R ClownRadar — AI Loot Appraisal Overlay for Diablo II: Resurrected
+
+> 🌐 **Language / 语言**: [🇨🇳 简体中文](README.md) | [🇹🇼 繁體中文](README.zh-TW.md) | **🇺🇸 English**
+
+A zero-focus-stealing, click-through Windows desktop overlay for **Diablo II: Resurrected (including the Warlock DLC)** powered by Google's multimodal Gemini 4 API.
+
+Hover over any item in-game, press **`L3 + R3`** on your controller (or **`F9`** on keyboard), and a semi-transparent Diablo-styled card appears in the corner within **<50ms**—delivering a mechanically accurate, brutally honest "Cyber Deckard Cain" verdict (**`[EQUIP NOW!]`**, **`[GG! KEEP]`**, **`[STASH IT]`**, or **`[CHARSI FOOD]`**) without ever alt-tabbing or interrupting controller inputs.
+
+---
+
+## ✨ Key Features
+
+- **🌐 Native Tri-Language Support (`English` / `简体中文` / `繁體中文`)**: Auto-detects OS language on startup, or switch live anytime from the System Tray **`Language`** menu or `config.json`. Even translates cross-language screenshots on the fly (e.g., appraise Chinese/Korean/English D2R tooltips in idiomatic English D2 slang!).
+- **🛡️ Zero Focus Stealing, Click-Through & Screenshot-Invisible**: Built on `PySide6` + Win32 `WS_EX_NOACTIVATE | WS_EX_TRANSPARENT | WS_EX_LAYERED` so D2R never loses focus and mouse clicks pass straight through. Uses Win10 2004+ / Win11 `WDA_EXCLUDEFROMCAPTURE` so re-triggering never captures the previous overlay card.
+- **🎮 Dual Background Gamepad Triggers (Simultaneous & Conflict-Free)**:
+  - **Universal Mode**: Press **`L3 + R3`** together (200ms tolerance, 1.5s anti-mispress cooldown)—works across Xbox, Steam Input, DS4Windows XInput, and native PlayStation controllers while D2R is in the foreground.
+  - **Native PlayStation Mode**: Long-press the **`Touchpad` button for `0.6s`** (DualShock 4 / DualSense via SDL2 HIDAPI), coexisting cleanly with short-tap map toggles.
+  - Automatic USB / Bluetooth wake-up hotplug detection.
+- **📊 Full-Screen Live Stats Panel Fusion**: Open your **Character Sheet** and **Advanced Stats Panel** alongside the item tooltip—Cyber Deckard Cain reads your live Level, Str/Dex, 4 Resistances, and total IAS / FCR / FHR / Leech / Absorb to calculate exact **frame breakpoint shifts** (live on-screen stats 100% override static profile text!).
+- **⚙️ External Hot-Reloadable Config & Anti-Hallucination Rules**: Edit `config.json` (model, hotkeys, SSF roster profile) and `rules.md` (7 D2R mechanical iron laws: dagger 3os caps, `-30` WSM Mosaic claws, eth caster weapons, 16-slot exceptional belts, SSF realism) and reload live from the tray without recompiling.
+
+---
+
+## 🚀 30-Second Quick Start on Windows (No Python Needed)
+
+1. Download the latest `D2R-ClownRadar-Win64.zip` from [**GitHub Releases**](../../releases) and extract it anywhere.
+2. Launch `D2R-ClownRadar.exe`, right-click the system tray icon -> **`Open Config (config.json)`**.
+3. Paste your [Google AI Studio Gemini API Key](https://aistudio.google.com/apikey) into `"api_key"` and save:
+   ```json
+   {
+     "api_key": "AIzaSy...",
+     "language": "en",
+     "model": "gemini-4-hydrogen",
+     "thinking_level": "medium",
+     "hotkey_keyboard": "f9",
+     "gamepad_combo_enabled": true,
+     "gamepad_touchpad_long_press_sec": 0.6,
+     "overlay_position": "top_right",
+     "overlay_width": 440,
+     "display_seconds": 12,
+     "account_profile": "..."
+   }
+   ```
+4. Right-click the tray icon -> **`Reload Config`** (or switch languages directly via **`Language -> English (en)`**).
+5. Hover over an item in D2R (pro tip: open Character + Advanced Stats panels too!) and press **`L3 + R3`**, **hold PS Touchpad `0.6s`**, or press **`F9`**. Press **`Esc`** anytime to dismiss the card immediately.
+
+> **💡 Display Mode Tip**: Run D2R in **Windowed** or **Borderless Windowed (Windowed Fullscreen)** mode so Windows DWM renders the topmost overlay cleanly above the game.
+
+---
+
+## ⚙️ `config.json` Reference
+
+| Key | Default | Description |
+| :--- | :--- | :--- |
+| `api_key` | `"YOUR_GEMINI_API_KEY_HERE"` | Your Gemini API Key (falls back to `GEMINI_API_KEY` env var if unchanged) |
+| `language` | `"auto"` | UI & Cain output language: `auto` / `en` / `zh-CN` / `zh-TW` |
+| `model` | `"gemini-4-hydrogen"` | Fast Gemini 4 flagship (`"gemini-4-carbon"` for heavy reasoning, `"gemini-3.5-flash-lite"` for ultra-budget) |
+| `thinking_level` | `"medium"` | Reasoning depth: `low` (fastest) / `medium` (recommended for breakpoint math) / `high` |
+| `hotkey_keyboard` | `"f9"` | Global keyboard trigger (`f1`–`f12` or combos like `ctrl+f9`, `alt+f9`) |
+| `gamepad_combo_enabled` | `true` | Enable `L3 + R3` simultaneous stick-click trigger |
+| `gamepad_touchpad_long_press_sec` | `0.6` | Hold duration (seconds) for PS Touchpad button (`0` disables touchpad trigger) |
+| `overlay_position` | `"top_right"` | Screen corner: `top_right` / `top_left` / `bottom_right` / `bottom_left` |
+| `overlay_width` | `440` | Overlay card width in logical pixels (`320`–`820`) |
+| `display_seconds` | `12` | Auto-fade display duration in seconds |
+| `account_profile` | *(SSF roster profile)* | Your main characters, merc setups, and planned alts for tailored advice |
+
+---
+
+## 💰 Per-Appraisal Cost Breakdown & $10 Monthly Pro Credit Guide
+
+A typical full-screen appraisal consumes **~2,900 input tokens** (`<300KB` 1080p JPEG ≈ 1,100 tokens + `rules.md` & profile ≈ 1,800 tokens) and **~1,000 output tokens** (`medium` breakpoint reasoning + structured JSON).
+
+| Model (`model`) | Best For | Standard Rate (Input / Output) | Real Cost per Appraisal | **Appraisals per $10 USD** |
+| :--- | :--- | :--- | :--- | :--- |
+| **`gemini-4-hydrogen`** *(Recommended)* | Fast flagship + accurate breakpoint math | `$1.50` / `$7.50` per 1M tokens | **~$0.011** (~1.1 cents) | **~850 – 1,000 appraisals** |
+| **`gemini-3.5-flash-lite`** | Ultra-cheap speed-farming filter | `$0.30` / `$2.50` per 1M tokens | **~$0.002** (~0.2 cents) | **~4,500 – 5,000 appraisals** |
+| **`gemini-4-carbon`** | Max IQ heavy reasoning for complex crafts | `$4.00` / `$20.00` per 1M tokens | **~$0.028** (~2.8 cents) | **~300 – 400 appraisals** |
+
+### 🎁 How to Run It for $0 Extra Using Google AI Pro:
+1. **Claim $10/month Free API Credits**: **Google AI Pro** subscribers receive **$10 USD/month** in GCP / Gemini API credits via the Google Developer Program inside [Google AI Studio Billing](https://aistudio.google.com/billing). *(Note: On Prepay billing accounts, Google requires a positive cash `Credit balance > $0`—e.g., a one-time $5 deposit with Auto-reload OFF—to unlock the gate; once above $0, your monthly $10 promotional credits are consumed first!)*
+2. **Lock a Hard Monthly Spend Cap**: On [AI Studio -> Spend](https://aistudio.google.com/spend), click **`Set spend cap`** (e.g., `$10`) so billing automatically halts before touching your deposit.
+3. **100% Cardless Free Tier**: Create a brand-new project in AI Studio **without** linking a Billing Account to generate a `Free tier` API key—physically impossible to incur charges.
+
+---
+
+## 🛠️ Local Development & Testing
+
+```bash
+python3.11 -m venv .venv
+source .venv/bin/activate   # Windows: .venv\Scripts\activate
+pip install -r requirements.txt
+python -m src.main          # Launch tray app
+pytest -v                   # Run unit test suite
+```
+
+---
+
+## 🔍 Troubleshooting (See [CHANGELOG.en.md](CHANGELOG.en.md) for Engineering Deep-Dives)
+
+- **Inspect Logs**: Right-click tray icon -> **`View Log (app.log)`** for real-time controller detection, screenshot size/timing, proxy sync, and error tracebacks.
+- **`402 Your prepayment credits are depleted`**: Prepay billing accounts block requests when `Credit balance == $0.00` even with `$10 eligible GCP credits`; add a small >$0 baseline balance or use an unbilled `Free tier` project key.
+- **`504 Deadline expired`**: Usually server-side reasoning timeout rather than network blocking; v1.1+ extends the timeout to 90s and syncs OS system proxies automatically.
+- **Hotkeys Ignored In-Game**: If D2R / Battle.net runs as Administrator, launch `D2R-ClownRadar.exe` as **Administrator** too (Windows UIPI).
+- **PS Touchpad Not Firing**: If Steam Input or DS4Windows emulates an Xbox 360 controller, Windows hides the PS Touchpad button—use the universal **`L3 + R3`** combo instead.

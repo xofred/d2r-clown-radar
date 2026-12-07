@@ -1,4 +1,4 @@
-"""System tray controller, input orchestrator, and async appraisal dispatcher."""
+"""System tray controller with live `zh-CN` / `zh-TW` / `en` switching and async appraisal."""
 
 from __future__ import annotations
 
@@ -10,7 +10,7 @@ import sys
 import threading
 
 from PySide6.QtCore import QObject, QTimer, QUrl, Signal
-from PySide6.QtGui import QAction, QDesktopServices
+from PySide6.QtGui import QAction, QActionGroup, QDesktopServices
 from PySide6.QtWidgets import QApplication, QMenu, QSystemTrayIcon
 
 from assets.icon import create_tray_qicon
@@ -19,6 +19,7 @@ from src.config_manager import ConfigManager
 from src.gamepad_listener import GamepadListener
 from src.gemini_judge import AppraisalCardData, GeminiJudge
 from src.hotkey_listener import GlobalHotkeyListener
+from src.i18n import tr
 from src.overlay_window import ClownRadarOverlay
 from src.paths import get_log_path
 from src.screen_capture import RawScreenShot, encode_raw_screenshot, grab_raw_screen
@@ -62,80 +63,78 @@ class ClownRadarController(QObject):
             overlay_position=cfg.overlay_position,
             overlay_width=cfg.overlay_width,
             display_seconds=cfg.display_seconds,
+            language=cfg.resolved_language,
         )
 
-        # Connect cross-thread signals onto Qt main GUI thread
         self.trigger_signal.connect(self._on_trigger_main_thread)
         self.escape_signal.connect(self._on_escape_main_thread)
         self.appraisal_ready_signal.connect(self._on_appraisal_ready)
 
-        # Build system tray icon & context menu
         self._tray = QSystemTrayIcon(create_tray_qicon(), self)
         self._tray.setToolTip(f"{__app_name__} v{__version__}")
-        self._build_tray_menu()
+        self._menu = QMenu()
+        self._rebuild_tray_menu()
         self._tray.activated.connect(self._on_tray_activated)
         self._tray.show()
 
-        # Global keyboard listener (background thread -> emits Qt signals)
         self._hotkey_listener = GlobalHotkeyListener(
             hotkey_spec=cfg.hotkey_keyboard,
             on_trigger=lambda src: self.trigger_signal.emit(src),
             on_escape=lambda: self.escape_signal.emit(),
         )
 
-        # SDL2 background gamepad listener (pumped at ~60Hz on main thread)
         self._gamepad_listener = GamepadListener(
             on_trigger=lambda src: self.trigger_signal.emit(src),
             combo_enabled=cfg.gamepad_combo_enabled,
             touchpad_long_press_sec=cfg.gamepad_touchpad_long_press_sec,
         )
         self._gamepad_timer = QTimer(self)
-        self._gamepad_timer.setInterval(16)  # ~60Hz
+        self._gamepad_timer.setInterval(16)
         self._gamepad_timer.timeout.connect(self._gamepad_listener.poll)
 
     def start(self) -> None:
-        """Start keyboard & gamepad listeners and display brief startup status."""
+        """Start keyboard & gamepad listeners and display brief localized startup status."""
         self._hotkey_listener.start()
         self._gamepad_listener.start()
         self._gamepad_timer.start()
 
         cfg = self._config_mgr.config
+        lang = cfg.resolved_language
         hk_upper = cfg.hotkey_keyboard.upper()
+
         if not cfg.has_valid_api_key:
-            self._overlay.update_preferences(cfg.overlay_position, cfg.overlay_width, 8.0)
+            self._overlay.update_preferences(cfg.overlay_position, cfg.overlay_width, 8.0, lang)
             self._overlay.show_appraisal(
                 AppraisalCardData(
                     verdict="STASH",
-                    item_name=f"{__app_name__} 已启动（待填 API Key）",
-                    one_liner="先去右下角托盘填入 Gemini API Key 就能愉快鉴宝啦！",
+                    item_name=tr(lang, "no_key_title", app=__app_name__),
+                    one_liner=tr(lang, "no_key_oneliner"),
                     bullets=[
-                        "右键右下角托盘图标 -> 点击「打开配置文件 (config.json)」",
-                        "填入 api_key 保存后，点击托盘菜单「重新加载配置」即可生效",
-                        f"支持热键 {hk_upper} / 手柄 L3+R3 同按 / PS 触摸板长按 {cfg.gamepad_touchpad_long_press_sec:.1f}s",
+                        tr(lang, "no_key_b1"),
+                        tr(lang, "no_key_b2"),
+                        tr(lang, "no_key_b3", hotkey=hk_upper, tp=cfg.gamepad_touchpad_long_press_sec),
                     ],
                 )
             )
-            self._overlay.update_preferences(cfg.overlay_position, cfg.overlay_width, cfg.display_seconds)
         else:
-            self._overlay.update_preferences(cfg.overlay_position, cfg.overlay_width, 4.0)
+            self._overlay.update_preferences(cfg.overlay_position, cfg.overlay_width, 4.0, lang)
             self._overlay.show_appraisal(
                 AppraisalCardData(
                     verdict="KEEP",
-                    item_name=f"{__app_name__} 后台待命中",
-                    one_liner="凯恩之眼已上线，对准装备按键即可 3 秒毒舌鉴宝！",
+                    item_name=tr(lang, "ready_title", app=__app_name__),
+                    one_liner=tr(lang, "ready_oneliner"),
                     bullets=[
-                        f"键盘触发：{hk_upper}（卡片显示时按 Esc 立即收起）",
-                        f"手柄触发：L3+R3 同时下压，或 PS 触摸板长按 {cfg.gamepad_touchpad_long_press_sec:.1f} 秒",
-                        f"当前模型：{cfg.model}（右下角托盘可随时改配置与规则）",
+                        tr(lang, "ready_b1", hotkey=hk_upper),
+                        tr(lang, "ready_b2", tp=cfg.gamepad_touchpad_long_press_sec),
+                        tr(lang, "ready_b3", model=cfg.model),
                     ],
                 )
             )
-            self._overlay.update_preferences(cfg.overlay_position, cfg.overlay_width, cfg.display_seconds)
+        self._overlay.update_preferences(cfg.overlay_position, cfg.overlay_width, cfg.display_seconds, lang)
 
-        logger.info("%s v%s started and standing by in system tray.", __app_name__, __version__)
+        logger.info("%s v%s started (lang=%s) in system tray.", __app_name__, __version__, lang)
 
     def shutdown(self) -> None:
-        """Cleanly stop timers, input hooks, and tray icon before quitting."""
         logger.info("Shutting down %s...", __app_name__)
         self._session_id += 1
         self._gamepad_timer.stop()
@@ -145,111 +144,166 @@ class ClownRadarController(QObject):
         self._tray.hide()
         self._app.quit()
 
-    def _build_tray_menu(self) -> None:
-        menu = QMenu()
-        hk_label = self._config_mgr.config.hotkey_keyboard.upper()
+    def _rebuild_tray_menu(self) -> None:
+        cfg = self._config_mgr.config
+        lang = cfg.resolved_language
+        hk_label = cfg.hotkey_keyboard.upper()
 
-        self._act_capture = QAction(f"立即截屏鉴宝 ({hk_label})", menu)
-        # Delay 180ms when clicked from menu so the context menu itself closes before grabbing screen
-        self._act_capture.triggered.connect(
+        self._menu.clear()
+
+        act_capture = QAction(tr(lang, "menu_capture", hotkey=hk_label), self._menu)
+        act_capture.triggered.connect(
             lambda: QTimer.singleShot(180, lambda: self.trigger_signal.emit("tray_menu"))
         )
-        menu.addAction(self._act_capture)
+        self._menu.addAction(act_capture)
 
-        menu.addSeparator()
+        self._menu.addSeparator()
 
-        act_open_cfg = QAction("打开配置文件 (config.json)", menu)
+        # Language switcher submenu
+        lang_menu = self._menu.addMenu(tr(lang, "menu_language"))
+        lang_group = QActionGroup(lang_menu)
+        lang_group.setExclusive(True)
+
+        lang_options = [
+            ("auto", tr(lang, "menu_lang_auto")),
+            ("zh-CN", "简体中文 (zh-CN)"),
+            ("zh-TW", "繁體中文 (zh-TW)"),
+            ("en", "English (en)"),
+        ]
+        for code, label in lang_options:
+            act_lang = QAction(label, lang_menu)
+            act_lang.setCheckable(True)
+            act_lang.setChecked(cfg.language == code)
+            act_lang.triggered.connect(lambda _checked=False, c=code: self._switch_language(c))
+            lang_group.addAction(act_lang)
+            lang_menu.addAction(act_lang)
+
+        self._menu.addSeparator()
+
+        act_open_cfg = QAction(tr(lang, "menu_open_config"), self._menu)
         act_open_cfg.triggered.connect(lambda: open_external_file(self._config_mgr.config_path))
-        menu.addAction(act_open_cfg)
+        self._menu.addAction(act_open_cfg)
 
-        act_open_rules = QAction("打开鉴宝规则 (rules.md)", menu)
+        act_open_rules = QAction(tr(lang, "menu_open_rules"), self._menu)
         act_open_rules.triggered.connect(lambda: open_external_file(self._config_mgr.rules_path))
-        menu.addAction(act_open_rules)
+        self._menu.addAction(act_open_rules)
 
-        act_reload = QAction("重新加载配置", menu)
+        act_reload = QAction(tr(lang, "menu_reload"), self._menu)
         act_reload.triggered.connect(self._reload_configuration)
-        menu.addAction(act_reload)
+        self._menu.addAction(act_reload)
 
-        act_open_log = QAction("查看运行日志 (app.log)", menu)
+        act_open_log = QAction(tr(lang, "menu_open_log"), self._menu)
         act_open_log.triggered.connect(lambda: open_external_file(get_log_path(self._config_mgr.base_dir)))
-        menu.addAction(act_open_log)
+        self._menu.addAction(act_open_log)
 
-        menu.addSeparator()
+        self._menu.addSeparator()
 
-        act_quit = QAction("退出", menu)
+        act_quit = QAction(tr(lang, "menu_quit"), self._menu)
         act_quit.triggered.connect(self.shutdown)
-        menu.addAction(act_quit)
+        self._menu.addAction(act_quit)
 
-        self._tray.setContextMenu(menu)
-        self._menu = menu
+        self._tray.setContextMenu(self._menu)
 
     def _on_tray_activated(self, reason: QSystemTrayIcon.ActivationReason) -> None:
         if reason == QSystemTrayIcon.ActivationReason.DoubleClick:
             open_external_file(self._config_mgr.config_path)
 
+    def _switch_language(self, lang_code: str) -> None:
+        try:
+            self._config_mgr.set_language(lang_code)
+            self._apply_reloaded_config()
+        except Exception as exc:
+            logger.error("Language switch to '%s' failed: %s", lang_code, exc)
+
     def _reload_configuration(self) -> None:
         try:
-            cfg, _ = self._config_mgr.load()
-            self._act_capture.setText(f"立即截屏鉴宝 ({cfg.hotkey_keyboard.upper()})")
-            self._hotkey_listener.update_hotkey(cfg.hotkey_keyboard)
-            self._gamepad_listener.update_config(
-                combo_enabled=cfg.gamepad_combo_enabled,
-                touchpad_long_press_sec=cfg.gamepad_touchpad_long_press_sec,
-            )
-            self._overlay.update_preferences(
-                overlay_position=cfg.overlay_position,
-                overlay_width=cfg.overlay_width,
-                display_seconds=4.5,
-            )
-            self._overlay.show_appraisal(
-                AppraisalCardData(
-                    verdict="KEEP",
-                    item_name="配置热重载成功",
-                    one_liner="最新的 config.json 与 rules.md 已即时生效！",
-                    bullets=[
-                        f"模型：{cfg.model} | API Key：{'已配置' if cfg.has_valid_api_key else '未配置'}",
-                        f"热键：{cfg.hotkey_keyboard.upper()} | 停留：{cfg.display_seconds:.0f}s | 位置：{cfg.overlay_position}",
-                        f"手柄组合键：{'开启' if cfg.gamepad_combo_enabled else '关闭'} | 触摸板长按：{cfg.gamepad_touchpad_long_press_sec:.1f}s",
-                    ],
-                )
-            )
-            self._overlay.update_preferences(
-                overlay_position=cfg.overlay_position,
-                overlay_width=cfg.overlay_width,
-                display_seconds=cfg.display_seconds,
-            )
+            self._config_mgr.load()
+            self._apply_reloaded_config()
         except Exception as exc:
             logger.error("Hot-reload failed: %s", exc)
+            lang = self._config_mgr.config.resolved_language
             self._overlay.show_appraisal(
                 AppraisalCardData(
                     verdict="CLOWN",
-                    item_name="配置文件格式有误",
-                    one_liner="config.json 语法写劈叉了，检查下是不是少了逗号或引号！",
+                    item_name=tr(lang, "reload_err_title"),
+                    one_liner=tr(lang, "reload_err_oneliner"),
                     bullets=[
-                        f"解析报错：{exc}",
-                        "已保留上一次正常配置继续运行",
-                        "修复 config.json 保存后再次点击「重新加载配置」即可",
+                        tr(lang, "reload_err_b1", err=exc),
+                        tr(lang, "reload_err_b2"),
+                        tr(lang, "reload_err_b3"),
                     ],
                 )
             )
 
+    def _apply_reloaded_config(self) -> None:
+        cfg = self._config_mgr.config
+        lang = cfg.resolved_language
+        self._rebuild_tray_menu()
+        self._hotkey_listener.update_hotkey(cfg.hotkey_keyboard)
+        self._gamepad_listener.update_config(
+            combo_enabled=cfg.gamepad_combo_enabled,
+            touchpad_long_press_sec=cfg.gamepad_touchpad_long_press_sec,
+        )
+        self._overlay.update_preferences(
+            overlay_position=cfg.overlay_position,
+            overlay_width=cfg.overlay_width,
+            display_seconds=4.5,
+            language=lang,
+        )
+        self._overlay.show_appraisal(
+            AppraisalCardData(
+                verdict="KEEP",
+                item_name=tr(lang, "reload_ok_title"),
+                one_liner=tr(lang, "reload_ok_oneliner"),
+                bullets=[
+                    tr(
+                        lang,
+                        "reload_ok_b1",
+                        model=cfg.model,
+                        thinking=cfg.thinking_level,
+                        key_state=tr(lang, "state_configured" if cfg.has_valid_api_key else "state_missing"),
+                    ),
+                    tr(
+                        lang,
+                        "reload_ok_b2",
+                        hotkey=cfg.hotkey_keyboard.upper(),
+                        sec=cfg.display_seconds,
+                        pos=cfg.overlay_position,
+                        lang=lang,
+                    ),
+                    tr(
+                        lang,
+                        "reload_ok_b3",
+                        combo=tr(lang, "state_on" if cfg.gamepad_combo_enabled else "state_off"),
+                        tp=cfg.gamepad_touchpad_long_press_sec,
+                    ),
+                ],
+            )
+        )
+        self._overlay.update_preferences(
+            overlay_position=cfg.overlay_position,
+            overlay_width=cfg.overlay_width,
+            display_seconds=cfg.display_seconds,
+            language=lang,
+        )
+
     def _on_escape_main_thread(self) -> None:
-        """Immediately hide card (and cancel any in-flight appraisal) ONLY if overlay is active."""
         if self._overlay.is_card_active:
             logger.info("Esc pressed while overlay active -> dismissing card immediately.")
-            self._session_id += 1  # Invalidate any in-flight request
+            self._session_id += 1
             self._overlay.dismiss_immediately()
 
     def _on_trigger_main_thread(self, source: str) -> None:
-        """Capture clean screen (~10ms), pop instant `🔍 正在鉴宝...` strip (<50ms), and spawn AI worker."""
         self._session_id += 1
         req_id = self._session_id
         logger.info("Appraisal session #%d triggered by [%s]", req_id, source)
 
-        # Hide any previously displayed card before grabbing pixels (belt-and-suspenders alongside WDA_EXCLUDEFROMCAPTURE)
         if self._overlay.isVisible():
             self._overlay.dismiss_immediately()
             QApplication.processEvents()
+
+        cfg = self._config_mgr.config
+        lang = cfg.resolved_language
 
         try:
             raw_shot = grab_raw_screen()
@@ -258,22 +312,21 @@ class ClownRadarController(QObject):
             self._overlay.show_appraisal(
                 AppraisalCardData(
                     verdict="CLOWN",
-                    item_name="截屏失败",
-                    one_liner="没抓到游戏画面，请检查屏幕权限或无边框窗口模式！",
+                    item_name=tr(lang, "cap_err_title"),
+                    one_liner=tr(lang, "cap_err_oneliner"),
                     bullets=[
-                        f"底层报错：{exc}",
-                        "建议在暗黑2视频设置中使用「无边框窗口化」或「窗口化」模式",
+                        tr(lang, "cap_err_b1", err=exc),
+                        tr(lang, "cap_err_b2"),
                     ],
                 )
             )
             return
 
-        # Stage 1 (<50ms): Show instant corner mini strip
-        cfg = self._config_mgr.config
         self._overlay.update_preferences(
             overlay_position=cfg.overlay_position,
             overlay_width=cfg.overlay_width,
             display_seconds=cfg.display_seconds,
+            language=lang,
         )
         self._overlay.show_scanning(region=raw_shot.region, source=raw_shot.source)
 
@@ -293,6 +346,7 @@ class ClownRadarController(QObject):
         cfg,
         system_instruction: str,
     ) -> None:
+        lang = cfg.resolved_language
         try:
             payload = encode_raw_screenshot(raw_shot)
             result = self._judge.appraise_screenshot(
@@ -304,9 +358,9 @@ class ClownRadarController(QObject):
             logger.exception("Unexpected worker error on session #%d: %s", req_id, exc)
             result = AppraisalCardData(
                 verdict="CLOWN",
-                item_name="鉴宝内部异常",
-                one_liner="后台处理出了点岔子，详情已写入 app.log。",
-                bullets=[str(exc)[:120], "可右键托盘查看 app.log 排查具体原因"],
+                item_name=tr(lang, "worker_err_title"),
+                one_liner=tr(lang, "worker_err_oneliner"),
+                bullets=[str(exc)[:120], tr(lang, "worker_err_b2")],
             )
 
         self.appraisal_ready_signal.emit(req_id, result)

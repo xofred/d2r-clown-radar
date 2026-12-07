@@ -1,15 +1,4 @@
-"""Diablo II-styled non-focus, click-through PySide6 overlay card.
-
-Features:
-- Strict focus-preservation flags (`FramelessWindowHint | WindowStaysOnTopHint | Tool |
-  WindowDoesNotAcceptFocus | WindowTransparentForInput`) + Win32 `WS_EX_NOACTIVATE |
-  WS_EX_TRANSPARENT | WS_EX_LAYERED` + `WDA_EXCLUDEFROMCAPTURE`.
-- Two-stage UX:
-  1. Instant (<50ms) mini corner badge: `🔍 正在鉴宝...`
-  2. Smooth expansion into verdict card (`UPGRADE` / `KEEP` / `STASH` / `CLOWN`)
-     with item name, witty one-liner, 3-4 concise bullet reasons, countdown bar,
-     and smooth fade-out after `display_seconds`.
-"""
+"""Diablo II-styled non-focus, click-through PySide6 overlay card (`zh-CN` / `zh-TW` / `en`)."""
 
 from __future__ import annotations
 
@@ -27,7 +16,6 @@ from PySide6.QtCore import (
 )
 from PySide6.QtGui import (
     QColor,
-    QFont,
     QGuiApplication,
     QLinearGradient,
     QPainter,
@@ -45,16 +33,21 @@ from PySide6.QtWidgets import (
 )
 
 from src.gemini_judge import AppraisalCardData
+from src.i18n import tr
 from src.win32_helper import apply_overlay_win32_styles
 
 logger = logging.getLogger(__name__)
 
-FONT_FAMILY_CSS = '"Microsoft YaHei UI", "Microsoft YaHei", "PingFang SC", "Noto Sans CJK SC", sans-serif'
+FONT_FAMILY_CSS = (
+    '"Microsoft YaHei UI", "Microsoft JhengHei UI", "Segoe UI", '
+    '"Microsoft YaHei", "Microsoft JhengHei", "PingFang SC", "PingFang TC", '
+    '"Noto Sans CJK SC", "Noto Sans CJK TC", sans-serif'
+)
 
 
 @dataclass(frozen=True, slots=True)
 class VerdictPalette:
-    badge_text: str
+    verdict_key: str
     text_hex: str
     badge_bg_rgba: str
     badge_border_hex: str
@@ -64,7 +57,7 @@ class VerdictPalette:
 
 VERDICT_PALETTES: dict[str, VerdictPalette] = {
     "UPGRADE": VerdictPalette(
-        badge_text="【直接换上！】",
+        verdict_key="verdict_UPGRADE",
         text_hex="#46FF86",
         badge_bg_rgba="rgba(20, 92, 44, 225)",
         badge_border_hex="#39E875",
@@ -72,7 +65,7 @@ VERDICT_PALETTES: dict[str, VerdictPalette] = {
         top_glow_color=QColor(46, 204, 102, 52),
     ),
     "KEEP": VerdictPalette(
-        badge_text="【留！好货】",
+        verdict_key="verdict_KEEP",
         text_hex="#F5CA6E",
         badge_bg_rgba="rgba(86, 62, 18, 228)",
         badge_border_hex="#D9AE55",
@@ -80,7 +73,7 @@ VERDICT_PALETTES: dict[str, VerdictPalette] = {
         top_glow_color=QColor(214, 170, 76, 48),
     ),
     "STASH": VerdictPalette(
-        badge_text="【备胎锁箱】",
+        verdict_key="verdict_STASH",
         text_hex="#75BFFF",
         badge_bg_rgba="rgba(24, 58, 98, 225)",
         badge_border_hex="#56A3EB",
@@ -88,7 +81,7 @@ VERDICT_PALETTES: dict[str, VerdictPalette] = {
         top_glow_color=QColor(76, 148, 230, 44),
     ),
     "CLOWN": VerdictPalette(
-        badge_text="【小丑卖店】",
+        verdict_key="verdict_CLOWN",
         text_hex="#FF6B63",
         badge_bg_rgba="rgba(84, 24, 24, 225)",
         badge_border_hex="#CC4740",
@@ -124,21 +117,17 @@ class DiabloCardSurface(QWidget):
         path = QPainterPath()
         path.addRoundedRect(rect, radius, radius)
 
-        # Deep Diablo obsidian translucent fill: rgba(18, 16, 15, 228)
         painter.fillPath(path, QColor(18, 16, 15, 228))
 
-        # Subtle top verdict aura gradient
         glow_grad = QLinearGradient(rect.topLeft(), QPoint(int(rect.left()), int(rect.top() + 68)))
         glow_grad.setColorAt(0.0, self._glow_color)
         glow_grad.setColorAt(1.0, QColor(18, 16, 15, 0))
         painter.fillPath(path, glow_grad)
 
-        # Outer dark-gold / verdict border
         pen_outer = QPen(self._border_color, 1.4)
         painter.setPen(pen_outer)
         painter.drawPath(path)
 
-        # Subtle inner inset hairline for classic D2R tooltip feel
         inner_rect = rect.adjusted(3.0, 3.0, -3.0, -3.0)
         if inner_rect.width() > 12 and inner_rect.height() > 12:
             inner_path = QPainterPath()
@@ -158,17 +147,18 @@ class ClownRadarOverlay(QWidget):
         overlay_position: str = "top_right",
         overlay_width: int = 440,
         display_seconds: float = 12.0,
+        language: str = "zh-CN",
     ) -> None:
         super().__init__(None)
 
         self._overlay_position = overlay_position
         self._overlay_width = overlay_width
         self._display_seconds = display_seconds
+        self._language = language
         self._anchor_region: tuple[int, int, int, int] | None = None
         self._anchor_source: str = "primary_monitor"
         self._is_active_session: bool = False
 
-        # Strict non-focus & click-through Qt flags
         self.setWindowFlags(
             Qt.WindowType.FramelessWindowHint
             | Qt.WindowType.WindowStaysOnTopHint
@@ -183,7 +173,6 @@ class ClownRadarOverlay(QWidget):
         self._build_ui()
         self._setup_timers_and_animations()
 
-        # Pre-initialize native HWND and apply Win32 extended styles before first show()
         hwnd = int(self.winId())
         apply_overlay_win32_styles(hwnd, exclude_from_capture=True)
 
@@ -196,10 +185,13 @@ class ClownRadarOverlay(QWidget):
         overlay_position: str,
         overlay_width: int,
         display_seconds: float,
+        language: str | None = None,
     ) -> None:
         self._overlay_position = overlay_position
         self._overlay_width = overlay_width
         self._display_seconds = display_seconds
+        if language is not None:
+            self._language = language
         if self.isVisible() and self._full_box.isVisible():
             self._apply_full_card_geometry()
 
@@ -215,31 +207,30 @@ class ClownRadarOverlay(QWidget):
         surface_layout.setContentsMargins(16, 12, 16, 12)
         surface_layout.setSpacing(8)
 
-        # --- Stage 1: Instant Mini Scanning Strip ---
+        # Stage 1: Instant Mini Scanning Strip
         self._mini_box = QWidget(self._surface)
         mini_layout = QHBoxLayout(self._mini_box)
         mini_layout.setContentsMargins(2, 0, 2, 0)
         mini_layout.setSpacing(8)
 
-        self._mini_label = QLabel("🔍 正在鉴宝...", self._mini_box)
+        self._mini_label = QLabel(f"{tr(self._language, 'scanning')}...", self._mini_box)
         self._mini_label.setStyleSheet(
             f"color: #E8C97A; font-family: {FONT_FAMILY_CSS}; font-size: 14px; font-weight: 600;"
         )
         mini_layout.addWidget(self._mini_label)
         surface_layout.addWidget(self._mini_box)
 
-        # --- Stage 2: Expanded Verdict Card ---
+        # Stage 2: Expanded Verdict Card
         self._full_box = QWidget(self._surface)
         full_layout = QVBoxLayout(self._full_box)
         full_layout.setContentsMargins(0, 2, 0, 2)
         full_layout.setSpacing(8)
 
-        # Header row: Verdict Badge + Latency/Hint meta
         header_row = QHBoxLayout()
         header_row.setContentsMargins(0, 0, 0, 0)
         header_row.setSpacing(8)
 
-        self._verdict_badge = QLabel("【留！好货】", self._full_box)
+        self._verdict_badge = QLabel("", self._full_box)
         self._verdict_badge.setAlignment(Qt.AlignmentFlag.AlignCenter)
         header_row.addWidget(self._verdict_badge, 0, Qt.AlignmentFlag.AlignLeft)
 
@@ -252,7 +243,6 @@ class ClownRadarOverlay(QWidget):
         header_row.addWidget(self._meta_label, 0, Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
         full_layout.addLayout(header_row)
 
-        # Item Name (Diablo Unique Gold)
         self._item_name_label = QLabel("", self._full_box)
         self._item_name_label.setWordWrap(True)
         self._item_name_label.setStyleSheet(
@@ -260,7 +250,6 @@ class ClownRadarOverlay(QWidget):
         )
         full_layout.addWidget(self._item_name_label)
 
-        # One-Liner Roast Callout
         self._one_liner_label = QLabel("", self._full_box)
         self._one_liner_label.setWordWrap(True)
         self._one_liner_label.setStyleSheet(
@@ -272,14 +261,12 @@ class ClownRadarOverlay(QWidget):
         )
         full_layout.addWidget(self._one_liner_label)
 
-        # Divider line
         divider = QFrame(self._full_box)
         divider.setFrameShape(QFrame.Shape.HLine)
         divider.setFixedHeight(1)
         divider.setStyleSheet("background-color: rgba(199, 166, 98, 65); border: none;")
         full_layout.addWidget(divider)
 
-        # Bullets container
         self._bullets_label = QLabel("", self._full_box)
         self._bullets_label.setWordWrap(True)
         self._bullets_label.setTextFormat(Qt.TextFormat.RichText)
@@ -288,7 +275,6 @@ class ClownRadarOverlay(QWidget):
         )
         full_layout.addWidget(self._bullets_label)
 
-        # Subtle auto-hide countdown bar
         self._countdown_bar = QProgressBar(self._full_box)
         self._countdown_bar.setRange(0, 1000)
         self._countdown_bar.setValue(1000)
@@ -313,27 +299,23 @@ class ClownRadarOverlay(QWidget):
         surface_layout.addWidget(self._full_box)
 
     def _setup_timers_and_animations(self) -> None:
-        # Pulsing dots timer during Stage 1 scanning
         self._dots_step = 0
         self._scan_dots_timer = QTimer(self)
         self._scan_dots_timer.setInterval(260)
         self._scan_dots_timer.timeout.connect(self._tick_scanning_dots)
 
-        # Display countdown timer during Stage 2
         self._remaining_ms = 0
         self._total_ms = 12_000
         self._countdown_timer = QTimer(self)
         self._countdown_timer.setInterval(self.COUNTDOWN_INTERVAL_MS)
         self._countdown_timer.timeout.connect(self._tick_countdown)
 
-        # Smooth windowOpacity fade animation (Win32 layered-window friendly)
         self._fade_anim = QPropertyAnimation(self, b"windowOpacity", self)
         self._fade_anim.setDuration(420)
         self._fade_anim.setEasingCurve(QEasingCurve.Type.OutCubic)
         self._fade_anim.finished.connect(self._on_fade_finished)
         self._fading_out = False
 
-        # Smooth geometry expansion animation from mini strip -> full card
         self._geom_anim = QPropertyAnimation(self, b"geometry", self)
         self._geom_anim.setDuration(190)
         self._geom_anim.setEasingCurve(QEasingCurve.Type.OutCubic)
@@ -345,7 +327,7 @@ class ClownRadarOverlay(QWidget):
     def _tick_scanning_dots(self) -> None:
         self._dots_step = (self._dots_step + 1) % 4
         dots = "." * (self._dots_step if self._dots_step > 0 else 3)
-        self._mini_label.setText(f"🔍 正在鉴宝{dots}")
+        self._mini_label.setText(f"{tr(self._language, 'scanning')}{dots}")
 
     def _tick_countdown(self) -> None:
         self._remaining_ms -= self.COUNTDOWN_INTERVAL_MS
@@ -365,14 +347,12 @@ class ClownRadarOverlay(QWidget):
         self._fading_out = False
 
     def _resolve_logical_anchor_rect(self) -> QRect:
-        """Convert physical capture bounds (or primary monitor) into safe Qt logical coordinates."""
         primary: QScreen | None = QGuiApplication.primaryScreen()
         if primary is None:
             return QRect(0, 0, 1920, 1080)
 
         if self._anchor_source == "d2r_window" and self._anchor_region is not None:
             px, py, pw, ph = self._anchor_region
-            # Match screen whose physical/scaled geometry best overlaps D2R center
             chosen_screen = primary
             dpr = chosen_screen.devicePixelRatio() or 1.0
             cand = QRect(
@@ -413,11 +393,10 @@ class ClownRadarOverlay(QWidget):
         elif pos == "bottom_left":
             x = bounds.left() + m
             y = bounds.bottom() - height - m + 1
-        else:  # default: top_right
+        else:
             x = bounds.right() - width - m + 1
             y = bounds.top() + m
 
-        # Clamp strictly inside bounds so high-DPI or tall cards never clip off-screen
         x = max(bounds.left() + 8, min(x, bounds.right() - width - 8))
         y = max(bounds.top() + 8, min(y, bounds.bottom() - height - 8))
         return QRect(x, y, width, height)
@@ -427,7 +406,7 @@ class ClownRadarOverlay(QWidget):
         region: tuple[int, int, int, int] | None = None,
         source: str = "primary_monitor",
     ) -> None:
-        """Stage 1 (<50ms): Immediately pop the mini `🔍 正在鉴宝...` status badge."""
+        """Stage 1 (<50ms): Immediately pop the localized mini scanning badge."""
         self._stop_all_animations()
         self._is_active_session = True
         if region is not None:
@@ -436,7 +415,7 @@ class ClownRadarOverlay(QWidget):
 
         self._surface.set_accent(SCANNING_BORDER_COLOR, SCANNING_GLOW_COLOR)
         self._full_box.hide()
-        self._mini_label.setText("🔍 正在鉴宝...")
+        self._mini_label.setText(f"{tr(self._language, 'scanning')}...")
         self._mini_box.show()
 
         self.setMinimumWidth(0)
@@ -444,7 +423,7 @@ class ClownRadarOverlay(QWidget):
         self._surface.layout().activate()
         self.layout().activate()
         hint = self.sizeHint()
-        mini_w = max(176, hint.width() + 8)
+        mini_w = max(180, hint.width() + 8)
         mini_h = max(44, hint.height())
 
         target_rect = self._compute_corner_rect(mini_w, mini_h)
@@ -464,7 +443,8 @@ class ClownRadarOverlay(QWidget):
         palette = VERDICT_PALETTES.get(data.verdict.upper(), VERDICT_PALETTES["CLOWN"])
         self._surface.set_accent(palette.card_border_color, palette.top_glow_color)
 
-        self._verdict_badge.setText(palette.badge_text)
+        badge_text = tr(self._language, palette.verdict_key)
+        self._verdict_badge.setText(badge_text)
         self._verdict_badge.setStyleSheet(
             f"color: {palette.text_hex};"
             f"background-color: {palette.badge_bg_rgba};"
@@ -476,13 +456,16 @@ class ClownRadarOverlay(QWidget):
             "padding: 4px 10px;"
         )
 
+        esc_hint = tr(self._language, "esc_close")
         if data.latency_sec > 0:
-            self._meta_label.setText(f"⚡ {data.latency_sec:.1f}s · Esc 关闭")
+            self._meta_label.setText(f"⚡ {data.latency_sec:.1f}s · {esc_hint}")
         else:
-            self._meta_label.setText("Esc 关闭")
+            self._meta_label.setText(esc_hint)
 
         self._item_name_label.setText(data.item_name)
-        self._one_liner_label.setText(f"“{data.one_liner}”")
+        q_open = tr(self._language, "quote_open")
+        q_close = tr(self._language, "quote_close")
+        self._one_liner_label.setText(f"{q_open}{data.one_liner}{q_close}")
 
         bullet_html_items = []
         for bullet in data.bullets:
@@ -514,7 +497,6 @@ class ClownRadarOverlay(QWidget):
             self._geom_anim.setEndValue(target_rect)
             self._geom_anim.start()
 
-        # Start auto-dismiss countdown
         self._total_ms = max(1000, int(self._display_seconds * 1000))
         self._remaining_ms = self._total_ms
         self._countdown_bar.setValue(1000)
@@ -534,7 +516,6 @@ class ClownRadarOverlay(QWidget):
         self.adjustSize()
 
         h = max(160, self.sizeHint().height())
-        # Unlock fixed width constraint gently so QPropertyAnimation on geometry can interpolate smoothly
         self.setMinimumSize(160, 40)
         self.setMaximumSize(16777215, 16777215)
 
@@ -544,7 +525,6 @@ class ClownRadarOverlay(QWidget):
         return target_rect
 
     def fade_out(self) -> None:
-        """Smoothly fade out the overlay card without touching OS window focus."""
         if not self.isVisible():
             self._is_active_session = False
             return
@@ -557,7 +537,6 @@ class ClownRadarOverlay(QWidget):
         self._fade_anim.start()
 
     def dismiss_immediately(self) -> None:
-        """Immediately hide card (e.g., on `Esc` press or right before fallback re-screenshot)."""
         self._stop_all_animations()
         self._is_active_session = False
         self.hide()

@@ -1,4 +1,4 @@
-"""D2R ClownRadar - 《暗黑破坏神2：重制版》桌面悬浮窗 AI 毒舌鉴宝工具."""
+"""D2R ClownRadar - Diablo II: Resurrected AI Loot Appraisal Overlay."""
 
 __app_name__ = "D2R ClownRadar"
-__version__ = "1.0.0"
+__version__ = "1.1.0"

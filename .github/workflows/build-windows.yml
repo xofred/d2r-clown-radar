@@ -87,8 +87,8 @@ jobs:
           Copy-Item "dist/D2R-ClownRadar.exe" "$stageDir/D2R-ClownRadar.exe"
           Copy-Item "config.example.json" "$stageDir/config.json"
           Copy-Item "rules.md" "$stageDir/rules.md"
-          Copy-Item "README.md" "$stageDir/README.md"
-          Copy-Item "CHANGELOG.md" "$stageDir/CHANGELOG.md"
+          Copy-Item "README*.md" "$stageDir/"
+          Copy-Item "CHANGELOG*.md" "$stageDir/"
           Get-ChildItem $stageDir | Select-Object Name, Length
 
       - name: Upload Windows Portable Artifact

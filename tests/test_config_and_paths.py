@@ -24,7 +24,10 @@ def test_auto_generates_default_config_and_rules(tmp_path: Path) -> None:
     assert cfg.display_seconds == 12.0
     assert cfg.has_valid_api_key is False
 
-    # Verify anti-hallucination core rules are present in system instruction
+    # Verify anti-hallucination core rules are present regardless of host OS locale,
+    # and explicitly verify zh-CN keywords after switching to zh-CN.
+    assert cfg.resolved_language in {"zh-CN", "zh-TW", "en"}
+    mgr.set_language("zh-CN")
     sys_prompt = mgr.build_system_instruction()
     assert "波形刀" in sys_prompt
     assert "马赛克" in sys_prompt

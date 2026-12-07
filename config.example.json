@@ -1,5 +1,6 @@
 {
   "api_key": "YOUR_GEMINI_API_KEY_HERE",
+  "language": "auto",
   "model": "gemini-4-hydrogen",
   "thinking_level": "medium",
   "hotkey_keyboard": "f9",
