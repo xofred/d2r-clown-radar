@@ -37,7 +37,7 @@
      "gamepad_touchpad_long_press_sec": 0.6,
      "overlay_position": "top_right",
      "overlay_width": 440,
-     "display_seconds": 12,
+     "display_seconds": 24,
      "account_profile": "..."
    }
    ```
@@ -61,7 +61,7 @@
 | `gamepad_touchpad_long_press_sec` | `0.6` | PS 手柄触摸板按键长按触发秒数（设为 `0` 可单独关闭触摸板触发） |
 | `overlay_position` | `"top_right"` | 悬浮窗角落位置：`top_right` / `top_left` / `bottom_right` / `bottom_left` |
 | `overlay_width` | `440` | 鉴宝卡片宽度（像素，范围 `320`～`820`） |
-| `display_seconds` | `12` | 卡片自动淡出前的停留秒数 |
+| `display_seconds` | `24` | 卡片自动淡出前的停留秒数 |
 | `account_profile` | *(多号自强档案)* | 你的主力大号、佣兵配装与储备小号说明，AI 会据此判断装备真实价值 |
 
 ---

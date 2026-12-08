@@ -146,7 +146,7 @@ class ClownRadarOverlay(QWidget):
         self,
         overlay_position: str = "top_right",
         overlay_width: int = 440,
-        display_seconds: float = 12.0,
+        display_seconds: float = 24.0,
         language: str = "zh-CN",
     ) -> None:
         super().__init__(None)
@@ -305,13 +305,13 @@ class ClownRadarOverlay(QWidget):
         self._scan_dots_timer.timeout.connect(self._tick_scanning_dots)
 
         self._remaining_ms = 0
-        self._total_ms = 12_000
+        self._total_ms = 24_000
         self._countdown_timer = QTimer(self)
         self._countdown_timer.setInterval(self.COUNTDOWN_INTERVAL_MS)
         self._countdown_timer.timeout.connect(self._tick_countdown)
 
         self._fade_anim = QPropertyAnimation(self, b"windowOpacity", self)
-        self._fade_anim.setDuration(420)
+        self._fade_anim.setDuration(840)
         self._fade_anim.setEasingCurve(QEasingCurve.Type.OutCubic)
         self._fade_anim.finished.connect(self._on_fade_finished)
         self._fading_out = False

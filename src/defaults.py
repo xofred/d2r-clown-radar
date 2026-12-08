@@ -24,7 +24,7 @@ FALLBACK_CONFIG_DICT: dict[str, Any] = {
     "gamepad_touchpad_long_press_sec": 0.6,
     "overlay_position": "top_right",
     "overlay_width": 440,
-    "display_seconds": 12,
+    "display_seconds": 24,
     "account_profile": DEFAULT_ACCOUNT_PROFILES["zh-CN"],
 }
 

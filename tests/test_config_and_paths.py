@@ -21,7 +21,7 @@ def test_auto_generates_default_config_and_rules(tmp_path: Path) -> None:
     assert cfg.gamepad_touchpad_long_press_sec == 0.6
     assert cfg.overlay_position == "top_right"
     assert cfg.overlay_width == 440
-    assert cfg.display_seconds == 12.0
+    assert cfg.display_seconds == 24.0
     assert cfg.has_valid_api_key is False
 
     # Verify anti-hallucination core rules are present regardless of host OS locale,

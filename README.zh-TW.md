@@ -37,7 +37,7 @@
      "gamepad_touchpad_long_press_sec": 0.6,
      "overlay_position": "top_right",
      "overlay_width": 440,
-     "display_seconds": 12,
+     "display_seconds": 24,
      "account_profile": "..."
    }
    ```
@@ -61,7 +61,7 @@
 | `gamepad_touchpad_long_press_sec` | `0.6` | PS 手把觸控板按鍵長按觸發秒數（設為 `0` 可單獨關閉觸控板觸發） |
 | `overlay_position` | `"top_right"` | 懸浮窗角落位置：`top_right` / `top_left` / `bottom_right` / `bottom_left` |
 | `overlay_width` | `440` | 鑑寶卡片寬度（像素，範圍 `320`～`820`） |
-| `display_seconds` | `12` | 卡片自動淡出前的停留秒數 |
+| `display_seconds` | `24` | 卡片自動淡出前的停留秒數 |
 | `account_profile` | *(多號自強檔案)* | 你的主力大號、傭兵配裝與儲備小號說明，AI 會據此判斷裝備真實價值 |
 
 ---

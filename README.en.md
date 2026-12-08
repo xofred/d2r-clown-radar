@@ -37,7 +37,7 @@ Hover over any item in-game, press **`L3 + R3`** on your controller (or **`F9`**
      "gamepad_touchpad_long_press_sec": 0.6,
      "overlay_position": "top_right",
      "overlay_width": 440,
-     "display_seconds": 12,
+     "display_seconds": 24,
      "account_profile": "..."
    }
    ```
@@ -61,7 +61,7 @@ Hover over any item in-game, press **`L3 + R3`** on your controller (or **`F9`**
 | `gamepad_touchpad_long_press_sec` | `0.6` | Hold duration (seconds) for PS Touchpad button (`0` disables touchpad trigger) |
 | `overlay_position` | `"top_right"` | Screen corner: `top_right` / `top_left` / `bottom_right` / `bottom_left` |
 | `overlay_width` | `440` | Overlay card width in logical pixels (`320`–`820`) |
-| `display_seconds` | `12` | Auto-fade display duration in seconds |
+| `display_seconds` | `24` | Auto-fade display duration in seconds |
 | `account_profile` | *(SSF roster profile)* | Your main characters, merc setups, and planned alts for tailored advice |
 
 ---
