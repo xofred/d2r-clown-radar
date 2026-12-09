@@ -176,10 +176,25 @@ SKILL_TAB_NAMES_I18N: dict[tuple[int, int], tuple[str, str, str]] = {
 }
 
 CTC_SKILLS_I18N: dict[int, tuple[str, str, str]] = {
+    7: ("火焰箭", "火焰箭", "Fire Arrow"),
+    9: ("致命攻击", "致命攻擊", "Critical Strike"),
+    10: ("戳刺", "戳刺", "Jab"),
+    11: ("冰冷箭", "冰冷箭", "Cold Arrow"),
+    12: ("多重箭", "多重箭", "Multiple Shot"),
+    14: ("威力一击", "威力一擊", "Power Strike"),
+    15: ("剧毒标枪", "劇毒標槍", "Poison Javelin"),
+    16: ("爆裂箭", "爆裂箭", "Exploding Arrow"),
     17: ("内视", "內視", "Inner Sight"),
+    20: ("闪电球", "閃電球", "Lightning Bolt"),
+    21: ("急冻箭", "急凍箭", "Ice Arrow"),
     22: ("导引箭", "導引箭", "Guided Arrow"),
+    24: ("充能一击", "充能一擊", "Charged Strike"),
+    25: ("瘟疫标枪", "瘟疫標槍", "Plague Javelin"),
+    26: ("炮轰", "砲轟", "Strafe"),
+    27: ("献祭之箭", "獻祭之箭", "Immolation Arrow"),
     28: ("诱饵", "誘餌", "Decoy"),
     31: ("冻结之箭", "凍結之箭", "Freezing Arrow"),
+    34: ("闪电强击", "閃電強擊", "Lightning Strike"),
     38: ("充能弹", "充能彈", "Charged Bolt"),
     42: ("静态力场", "靜態力場", "Static Field"),
     43: ("心灵传动", "心靈傳動", "Telekinesis"),
@@ -192,16 +207,27 @@ CTC_SKILLS_I18N: dict[int, tuple[str, str, str]] = {
     59: ("暴风雪", "暴風雪", "Blizzard"),
     64: ("冰封球", "冰封球", "Frozen Orb"),
     66: ("伤害加深", "傷害加深", "Amplify Damage"),
+    67: ("牙齿", "牙齒", "Teeth"),
     68: ("白骨装甲", "白骨裝甲", "Bone Armor"),
     71: ("微暗灵视", "微暗靈視", "Dim Vision"),
     72: ("削弱", "削弱", "Weaken"),
+    74: ("尸体爆炸", "屍體爆炸", "Corpse Explosion"),
     77: ("恐惧", "恐懼", "Terror"),
     78: ("骨墙", "骨牆", "Bone Wall"),
     82: ("偷取生命", "偷取生命", "Life Tap"),
+    84: ("骨矛", "骨矛", "Bone Spear"),
     87: ("衰老", "衰老", "Decrepify"),
+    88: ("骨牢", "骨牢", "Bone Prison"),
     91: ("降低抵抗", "降低抵抗", "Lower Resist"),
+    93: ("白骨之魂", "白骨之魂", "Bone Spirit"),
+    96: ("牺牲", "犧牲", "Sacrifice"),
+    106: ("白热", "白熱", "Zeal"),
+    111: ("复仇", "復仇", "Vengeance"),
+    126: ("重击", "重擊", "Bash"),
+    139: ("击晕", "擊暈", "Stun"),
+    144: ("专心", "專心", "Concentrate"),
     225: ("火焰风暴", "火焰風暴", "Firestorm"),
-    240: ("旋风", "旋風", "Twister"),
+    240: ("小旋风", "小旋風", "Twister"),
     245: ("龙卷风", "龍捲風", "Tornado"),
     273: ("心灵爆震", "心靈爆震", "Mind Blast"),
     278: ("淬毒", "淬毒", "Venom"),
@@ -380,7 +406,7 @@ def _format_item_affixes(item: DecodedItem, lang: str) -> tuple[list[tuple[str, 
         if item.body_loc in (4, 5):
             metrics["weapon_ed"] = ed_val
         lbl = (f"+{ed_val}%增伤", f"+{ed_val}%增傷", f"+{ed_val}% ED")[li]
-        tier = "mega" if ed_val >= 200 else ("good" if ed_val >= 120 else "normal")
+        tier = "mega" if ed_val >= 180 else ("good" if ed_val >= 100 else "normal")
         chips.append((lbl, tier))
 
     # 2. CTC Procs (195..201) — Put right at the front so procs shine!
@@ -411,30 +437,14 @@ def _format_item_affixes(item: DecodedItem, lang: str) -> tuple[list[tuple[str, 
             if skill_id in (66, 87):
                 metrics["amp_or_decrep"] = 1
                 chips.insert(0, (txt, "mega"))
-            elif skill_id in (44, 42, 82, 91, 48):
+            elif skill_id in (44, 42, 82, 91):
                 if skill_id == 44:
                     metrics["frost_nova"] = 1
                 chips.insert(0, (txt, "good"))
             else:
-                chips.append((txt, "good"))
+                chips.append((txt, "normal"))
 
-    # 3. Class Skills (83), Skill Tabs (188), & Per-Level Fool's / MaxDmg / AR (214..225)
-    for layer, val in by_id.pop(83, []):
-        cls_txt = _pick_i18n(CLASS_NAMES_I18N.get(layer, (f"职业#{layer}", f"職業#{layer}", f"Class#{layer}")), lang)
-        chips.insert(0, (f"+{val}{cls_txt}" if lang != "en" else f"+{val} {cls_txt}", "mega" if val >= 2 else "good"))
-
-    for layer, val in by_id.pop(188, []):
-        cls_id, tab_idx = layer // 8, layer % 8
-        tab_triple = SKILL_TAB_NAMES_I18N.get((cls_id, tab_idx))
-        if tab_triple is not None:
-            tab_txt = _pick_i18n(tab_triple, lang)
-        else:
-            cls_txt = _pick_i18n(CLASS_NAMES_I18N.get(cls_id, (f"职业{cls_id}", f"職業{cls_id}", f"Cls{cls_id}")), lang)
-            tab_txt = f"{cls_txt}系#{tab_idx}" if lang != "en" else f"{cls_txt} Tab#{tab_idx}"
-        # Amazon Passive/Jav tabs actually benefit Valkyrie synergies/stats; off-class tabs are normal rolls
-        tab_tier = "good" if cls_id == 0 else "normal"
-        chips.append((f"+{val}{tab_txt}" if lang != "en" else f"+{val} {tab_txt}", tab_tier))
-
+    # 3. Per-Level Fool's / MaxDmg / AR / Def / Life (214..225) — Real combat stats on Valkyrie!
     for per_id, per_names in (
         (225, ("愚人词缀(最大伤+准确率/级)", "愚人詞綴(最大傷+準確率/級)", "Fool's Mod (Max+AR/lvl)")),
         (218, ("最大伤/级", "最大傷/級", "+Max/lvl")),
@@ -445,6 +455,23 @@ def _format_item_affixes(item: DecodedItem, lang: str) -> tuple[list[tuple[str, 
         for _, val in by_id.pop(per_id, []):
             tier = "mega" if per_id in (225, 224, 218) else "good"
             chips.append((_pick_i18n(per_names, lang), tier))
+
+    # 3b. Class Skills (83) & Skill Tabs (188):
+    # Valkyrie is a `UNIT_MONSTER` using Normal Attack only (no Jab, no spells, no PlayerClass struct),
+    # so `+2 Barbarian`, `+2 Warlock`, `+2 Jav/Spear`, etc. are hilarious 0-effect cosmetic rolls -> `useless`!
+    for layer, val in by_id.pop(83, []):
+        cls_txt = _pick_i18n(CLASS_NAMES_I18N.get(layer, (f"职业#{layer}", f"職業#{layer}", f"Class#{layer}")), lang)
+        chips.append((f"+{val}{cls_txt}" if lang != "en" else f"+{val} {cls_txt}", "useless"))
+
+    for layer, val in by_id.pop(188, []):
+        cls_id, tab_idx = layer // 8, layer % 8
+        tab_triple = SKILL_TAB_NAMES_I18N.get((cls_id, tab_idx))
+        if tab_triple is not None:
+            tab_txt = _pick_i18n(tab_triple, lang)
+        else:
+            cls_txt = _pick_i18n(CLASS_NAMES_I18N.get(cls_id, (f"职业{cls_id}", f"職業{cls_id}", f"Cls{cls_id}")), lang)
+            tab_txt = f"{cls_txt}系#{tab_idx}" if lang != "en" else f"{cls_txt} Tab#{tab_idx}"
+        chips.append((f"+{val}{tab_txt}" if lang != "en" else f"+{val} {tab_txt}", "useless"))
 
     # 4. Resistances (combine into All Res if 39==41==43==45 > 0)
     fr = by_id.get(39, [(0, 0)])[0][1] if 39 in by_id else 0
@@ -504,7 +531,7 @@ def _format_item_affixes(item: DecodedItem, lang: str) -> tuple[list[tuple[str, 
         if 160 in by_id and by_id[160][0][1] == max_ref:
             by_id.pop(160, None)
 
-    # 7b. Charged Skills (204: layer = (skill_id << 6) | slvl, val = (max_charges << 8) | cur_charges)
+    # 7b. Charged Skills (204): Valkyrie AI never casts item charges -> dimmed `useless` tier!
     for layer, raw_val in by_id.pop(204, []):
         if layer <= 0:
             continue
@@ -520,10 +547,13 @@ def _format_item_affixes(item: DecodedItem, lang: str) -> tuple[list[tuple[str, 
             sk_name = (f"技能#{sk_id}", f"技能#{sk_id}", f"Skill#{sk_id}")[li]
         c_str = f"{cur_c}/{max_c}" if max_c > 0 else str(cur_c)
         if lang == "en":
-            chips.append((f"L{slvl} {sk_name} ({c_str}chg)", "normal"))
+            chips.append((f"L{slvl} {sk_name} ({c_str}chg)", "useless"))
         else:
             chg_word = "聚气" if lang == "zh-CN" else "聚氣"
-            chips.append((f"Lv{slvl}{sk_name}({c_str}{chg_word})", "normal"))
+            chips.append((f"Lv{slvl}{sk_name}({c_str}{chg_word})", "useless"))
+
+    # 0-effect stats on Valkyrie (no mana pool, no spells, no stamina bar, no item durability loss)
+    useless_valk_stats = {1, 9, 11, 27, 28, 62, 79, 89, 105, 114, 138, 152, 154, 252, 253}
 
     # 8. Remaining simple stats
     for stat_id in sorted(by_id.keys()):
@@ -545,13 +575,24 @@ def _format_item_affixes(item: DecodedItem, lang: str) -> tuple[list[tuple[str, 
                 txt = f"Stat#{stat_id}:{val}" if layer == 0 else f"Stat#{stat_id}[{layer}]:{val}"
 
             tier = "normal"
-            if stat_id in {127, 153} or (stat_id in {93, 96} and val >= 20):
+            if stat_id in useless_valk_stats:
+                tier = "useless"
+            elif stat_id == 93 and val >= 20:
+                # +20% IAS jumps War Pike normal attack from 22f -> 18f (+16.7% attack frequency!)
+                tier = "mega"
+            elif stat_id == 93 and val >= 9:
+                # +9% IAS hits first War Pike breakpoint (22f -> 20f)
                 tier = "good"
-            elif stat_id in {39, 41, 43, 45} and val >= 30:
+            elif stat_id in {60, 127, 153}:
+                # Life Leech, +All Skills (boosts inherited CS/D/A/E), Cannot Be Frozen
                 tier = "good"
-            elif stat_id == 7 and val >= 25:
+            elif (stat_id == 96 and val >= 20) or (stat_id == 99 and val >= 17):
                 tier = "good"
-            elif stat_id == 80 and val >= 15:
+            elif stat_id in {39, 41, 43, 45} and val >= 25:
+                tier = "good"
+            elif (stat_id == 7 and val >= 25) or (stat_id == 34 and val >= 10):
+                tier = "good"
+            elif stat_id == 80 and val >= 18:
                 tier = "good"
             elif stat_id in {135, 136, 141} and val >= 10:
                 tier = "good"
@@ -623,6 +664,8 @@ def format_valkyrie_gossip_card(snap: ValkyrieSnapshot, lang: str = "zh-CN") -> 
                 chip_spans.append(
                     f'<span style="color:#7EE8FA; font-weight:600;">★ {esc}</span>'
                 )
+            elif c_tier == "useless":
+                chip_spans.append(f'<span style="color:#7A7267;">{esc}</span>')
             else:
                 chip_spans.append(f'<span style="color:#D8D0C2;">{esc}</span>')
 

@@ -17,7 +17,15 @@ Hover over any item in-game, press **`L3 + R3`** on your controller (or **`F9`**
   - **Native PlayStation Mode**: Long-press the **`Touchpad` button for `0.6s`** (DualShock 4 / DualSense via SDL2 HIDAPI), coexisting cleanly with short-tap map toggles.
   - Automatic USB / Bluetooth wake-up hotplug detection.
 - **📊 Full-Screen Live Stats Panel Fusion**: Open your **Character Sheet** and **Advanced Stats Panel** alongside the item tooltip—Cyber Deckard Cain reads your live Level, Str/Dex, 4 Resistances, and total IAS / FCR / FHR / Leech / Absorb to calculate exact **frame breakpoint shifts** (live on-screen stats 100% override static profile text!).
+- **🏹 Offline SSF Exclusive: Top-Right Bow Ammo Mini-HUD & `F10` Local Valkyrie Gear Inspector** *(New in v1.2, disabled by default, strictly for Offline Single-Player)*:
+  - **Collision-Free Bow/Crossbow Ammo Counter**: Live **`🏹 488 (+80)`** pill (equipped quiver + backpack reserve quivers) anchored neatly in the top-right safe zone—clear of Area/Difficulty text, clear of official low-ammo/low-durability icons, and clear of the controller inventory border. Features `<=120` amber and `<=40` (or `0` empty!) pulsing crimson alerts, and auto-hides on non-bow characters.
+  - **Zero-Cost Instant `F10` Valkyrie Gear Gossip**: Instantly pops your living summoned Valkyrie's real server HP, all 7 hidden rolled Rare/Magic items in authentic Diablo quality colors, computed 2H damage/defense, and highlighted jackpot affixes (`★` Amplify Damage, Decrepify, Frost Nova, Fool's Mod, Cruel ED%, Charged Skills, Res, FRW, MF).
 - **⚙️ External Hot-Reloadable Config & Anti-Hallucination Rules**: Edit `config.json` (model, hotkeys, SSF roster profile) and `rules.md` (7 D2R mechanical iron laws: dagger 3os caps, `-30` WSM Mosaic claws, eth caster weapons, 16-slot exceptional belts, SSF realism) and reload live from the tray without recompiling.
+
+> [!WARNING]
+> **⚠️ Battle.net Online Safety Notice (Do NOT Enable Memory Probe Online!)**
+> - **By default (`memory_probe_enabled: false`), D2R ClownRadar is 100% a pure desktop screenshot tool**—it never calls `OpenProcess` and never touches `D2R.exe` process memory.
+> - **The Bow Ammo HUD & `F10` Valkyrie Gear Inspector read local game memory**: Even though they strictly use `PROCESS_VM_READ` read-only access (zero memory writes, zero hooks, zero DLL injection), online anti-cheat (Battle.net Warden) may flag any third-party process reading game memory. **Keep `memory_probe_enabled: false` whenever playing on Battle.net Online—enable it strictly for Offline Single-Player (SSF) fun!**
 
 ---
 
@@ -62,8 +70,14 @@ Hover over any item in-game, press **`L3 + R3`** on your controller (or **`F9`**
 | `overlay_position` | `"top_right"` | Screen corner: `top_right` / `top_left` / `bottom_right` / `bottom_left` |
 | `overlay_width` | `440` | Overlay card width in logical pixels (`320`–`820`) |
 | `display_seconds` | `24` | Auto-fade display duration in seconds |
-| `memory_probe_enabled` | `false` | **(Experimental · Offline SSF Only)** Enable strict read-only memory probe (dumps quiver arrow count & summoned Valkyrie rolled gear into `memory_probe.log`) |
-| `memory_probe_hotkey` | `"f10"` | Hotkey to trigger a read-only memory probe snapshot when enabled |
+| `memory_probe_enabled` | `false` | **(⚠️ Offline Single-Player ONLY! Never enable on Battle.net Online)** Enable strict read-only memory HUD (top-right Bow Ammo counter & `F10` Valkyrie Gear Inspector; also toggleable via System Tray checkbox) |
+| `memory_probe_hotkey` | `"f10"` | Hotkey to pop the instant local Valkyrie Rolled Gear card (zero AI cost) when memory mode is enabled |
+| `ammo_hud_enabled` | `true` | Automatically display the top-right Bow/Crossbow Ammo mini-HUD when `memory_probe_enabled` is `true` |
+| `ammo_hud_poll_ms` | `500` | Background read-only ammo polling interval in ms (`200`–`5000`, `<4ms` per poll) |
+| `ammo_hud_margin_right` | `140` | Right margin offset in logical px (clears D2R's official low-ammo/low-durability icon column) |
+| `ammo_hud_margin_top` | `108` | Top margin offset in logical px (clears D2R's top-right Area/Difficulty text) |
+| `ammo_low_warning` | `120` | Amber-yellow warning threshold for remaining equipped arrows/bolts |
+| `ammo_critical_warning` | `40` | Pulsing crimson alert threshold (including `0` when quiver runs dry) |
 | `account_profile` | *(SSF roster profile)* | Your main characters, merc setups, and planned alts for tailored advice |
 
 ---
