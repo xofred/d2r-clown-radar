@@ -26,6 +26,7 @@ import logging
 from pathlib import Path
 import struct
 import sys
+import threading
 import time
 from typing import Protocol
 
@@ -64,9 +65,10 @@ OFFSET_UNIT_INVENTORY = 0x90  # uintptr_t (Inventory*)
 OFFSET_CLIENT_NEXT = 0x150    # uintptr_t (Client UnitHashTable next pointer)
 OFFSET_SERVER_NEXT = 0x158    # uintptr_t (Server pGame UnitTable next pointer)
 
-# StatListEx internal array offsets (D2R 3.x x64)
-OFFSET_STATLIST_BASE_ARR = 0x30   # (uintptr_t firstStat, uint64 count)
-OFFSET_STATLIST_EXTRA_ARR = 0x80  # (uintptr_t firstStat, uint64 count)
+# StatListEx internal array offsets (D2R 3.4.29496.0 x64: 24-byte `<QQQ` `D2StatArrayStrc`)
+OFFSET_STATLIST_BASE_ARR = 0x30   # BaseStats: (uintptr_t pStat, uint64 nStatCount, uint64 nStatCap)
+OFFSET_STATLIST_EXTRA_ARR = 0x80  # Legacy/synthetic extra array slot
+OFFSET_STATLIST_FULL_ARR = 0xE8   # Verified D2R 3.4 FullStats (<QQQ> at +0xE8..+0xFF)
 
 # Server pGame internal UnitHashTable offsets (D2R 3.x x64, 128 * 8 = 0x400 stride each)
 OFFSET_PGAME_PLAYERS = 0x2230
@@ -77,6 +79,21 @@ OFFSET_PGAME_MISSILES = 0x3230
 
 # Classic Monster txtFileNo IDs (monstats.txt)
 TXT_VALKYRIE = 357
+
+# Verified Quiver, Bow, and Crossbow txtFileNo IDs (D2R 3.4.29496.0 weapons.txt & misc.txt)
+TXT_ARROWS = 541
+TXT_BOLTS = 543
+BOW_TXT_IDS: frozenset[int] = frozenset(
+    set(range(68, 76))      # Normal Bows (Short Bow .. Long War Bow)
+    | set(range(161, 169))  # Exceptional Bows (Edge Bow .. Gothic Bow)
+    | set(range(264, 272))  # Elite Bows (Spider Bow .. Hydra Bow; Diamond Bow=268)
+    | {282, 283, 292, 293, 302, 303}  # Amazon Bows (Stag/Reflex, Ashwood/Ceremonial, Matriarchal=302/GMB=303)
+)
+CROSSBOW_TXT_IDS: frozenset[int] = frozenset(
+    set(range(76, 80))      # Normal Crossbows
+    | set(range(169, 173))  # Exceptional Crossbows
+    | set(range(272, 276))  # Elite Crossbows
+)
 KNOWN_SUMMON_OR_MERC_TXT: dict[int, str] = {
     271: "Act 1 Rogue Mercenary (罗格佣兵)",
     338: "Act 2 Desert Mercenary (米山/沙漠佣兵)",
@@ -450,6 +467,36 @@ class DecodedItem:
     item_level: int
     quantity: int | None
     stats: list[DecodedStat] = field(default_factory=list)
+    base_stats: list[DecodedStat] = field(default_factory=list)
+    affix_stats: list[DecodedStat] = field(default_factory=list)
+    full_stats: list[DecodedStat] = field(default_factory=list)
+
+
+@dataclass(frozen=True, slots=True)
+class BowAmmoSnapshot:
+    """Lightweight live Bow/Crossbow ammo snapshot polled every 500ms."""
+
+    attached: bool = False
+    in_game: bool = False
+    should_show: bool = False
+    ammo_kind: str = "arrows"  # "arrows" | "bolts"
+    equipped_qty: int = 0
+    reserve_qty: int = 0
+    character_name: str = ""
+
+
+@dataclass(slots=True)
+class ValkyrieSnapshot:
+    """Live snapshot of the active summoned Valkyrie and her rolled items."""
+
+    attached: bool = False
+    in_game: bool = False
+    found: bool = False
+    unit_id: int = 0
+    hp: int | None = None
+    max_hp: int | None = None
+    items: list[DecodedItem] = field(default_factory=list)
+    error_detail: str = ""
 
 
 @dataclass(slots=True)
@@ -905,21 +952,35 @@ class D2RMemoryAnalyzer:
         arr_off: int,
         allow_zero_cap: bool = False,
     ) -> tuple[int, int]:
-        """Parse D2 `StatArray` (`uintptr_t pFirstStat`, `uint16 wCount`, `uint16 wCapacity`)."""
+        """Parse D2R x64 `D2StatArrayStrc`.
+
+        Verified from live D2R 3.4.29496.0 memory dump (`BaseStats @ +0x30`, `FullStats @ +0xE8`):
+        Real D2R 3.4 `D2StatArrayStrc` is 24 bytes `<QQQ` (`uintptr_t pStat`, `uint64 nStatCount`,
+        `uint64 nStatCapacity`). Also supports legacy/synthetic 16-byte `<QHH` layouts seamlessly.
+        """
         if arr_off + 12 > len(sl_raw):
             return 0, 0
-        first_ptr, w_count, w_cap = struct.unpack_from("<QHH", sl_raw, arr_off)
+        (first_ptr,) = struct.unpack_from("<Q", sl_raw, arr_off)
         if not self.is_heap_ptr(first_ptr):
             return 0, 0
-        if w_count == 0 or w_count > MAX_STATS_PER_ARRAY:
-            return 0, 0
-        if allow_zero_cap:
-            if w_cap != 0 and (w_cap < w_count or w_cap > 1024):
-                return 0, 0
-        else:
-            if w_cap < w_count or w_cap > 1024:
-                return 0, 0
-        return first_ptr, int(w_count)
+
+        # Check 16-byte `<QHH` layout (`uint16 wCount`, `uint16 wCap` where `wCap > 0`)
+        w_count, w_cap = struct.unpack_from("<HH", sl_raw, arr_off + 8)
+        if 0 < w_count <= MAX_STATS_PER_ARRAY and w_cap >= w_count and w_cap <= 1024:
+            return first_ptr, int(w_count)
+
+        # Check verified D2R 3.4 24-byte `<QQQ` layout (`uint64 qCount`, `uint64 qCap`)
+        if arr_off + 24 <= len(sl_raw):
+            q_count, q_cap = struct.unpack_from("<QQ", sl_raw, arr_off + 8)
+            if 0 < q_count <= MAX_STATS_PER_ARRAY:
+                if q_cap >= q_count and q_cap <= 1024:
+                    return first_ptr, int(q_count)
+                if allow_zero_cap and q_cap == 0:
+                    return first_ptr, int(q_count)
+
+        if allow_zero_cap and 0 < w_count <= MAX_STATS_PER_ARRAY and w_cap == 0:
+            return first_ptr, int(w_count)
+        return 0, 0
 
     def _statlist_owner_info(self, sl_raw: bytes) -> tuple[int, int]:
         """Extract `(dwOwnerType, dwOwnerId)` from a D2R 3.4 x64 `StatList` header.
@@ -1084,6 +1145,92 @@ class D2RMemoryAnalyzer:
                     depth=depth + 1,
                 )
 
+    def read_item_stat_layers(
+        self,
+        unit_addr: int,
+        unit_id: int = 0,
+    ) -> tuple[list[DecodedStat], list[DecodedStat], list[DecodedStat], list[DecodedStat]]:
+        """Read `(merged_stats, base_stats, affix_stats, full_stats)` for an Item (`UNIT_ITEM`).
+
+        Keeping `base_stats (+0x30)`, child `affix_stats (+0xD0/+0xD8)`, and `full_stats (+0xE8)`
+        distinct prevents flat `+Min/+Max Damage` affixes from clobbering the weapon's base white
+        damage while still capturing Unique/Set/Runeword merged `FullStats`!
+        """
+        snap = self.r.read_bytes(unit_addr, 0xC0)
+        if not snap or len(snap) < 0x98:
+            return [], [], [], []
+
+        statlist_ptr = 0
+        for off in (OFFSET_UNIT_STATS, 0x80, 0x98):
+            if off + 8 <= len(snap):
+                (cand,) = struct.unpack_from("<Q", snap, off)
+                if self.is_heap_ptr(cand):
+                    sl_hdr = self.r.read_bytes(cand, 0x28)
+                    if sl_hdr and len(sl_hdr) >= 0x20 and self._statlist_matches_owner(sl_hdr, UNIT_ITEM, unit_id):
+                        statlist_ptr = cand
+                        break
+        if not statlist_ptr:
+            (fallback_cand,) = struct.unpack_from("<Q", snap, OFFSET_UNIT_STATS)
+            if self.is_heap_ptr(fallback_cand):
+                statlist_ptr = fallback_cand
+
+        if not statlist_ptr:
+            return [], [], [], []
+
+        root_raw = self._read_struct_prefix(statlist_ptr, max_size=0x240, min_size=0x48)
+        base_map: dict[tuple[int, int], int] = {}
+        full_map: dict[tuple[int, int], int] = {}
+        affix_map: dict[tuple[int, int], int] = {}
+
+        if root_raw and len(root_raw) >= 0x48:
+            self._read_stat_array_entries(root_raw, OFFSET_STATLIST_BASE_ARR, base_map)
+            dw_f18, dw_f1c = struct.unpack_from("<II", root_raw, 0x18) if len(root_raw) >= 0x20 else (0, 0)
+            if ((dw_f18 | dw_f1c) & 0x80000000) != 0:
+                # Check verified D2R 3.4 FullStats (+0xE8) first, then fallback sweep
+                if len(root_raw) >= OFFSET_STATLIST_FULL_ARR + 16:
+                    self._read_stat_array_entries(
+                        root_raw, OFFSET_STATLIST_FULL_ARR, full_map, require_strict_stat_id=True
+                    )
+                if not full_map and len(root_raw) >= OFFSET_STATLIST_EXTRA_ARR + 12:
+                    self._read_stat_array_entries(
+                        root_raw, OFFSET_STATLIST_EXTRA_ARR, full_map, require_strict_stat_id=True
+                    )
+
+                # Walk child affix StatLists (depth >= 1) into `affix_map`
+                visited_children: set[int] = {statlist_ptr}
+                for link_off in range(0x40, len(root_raw) - 7, 8):
+                    (next_sl,) = struct.unpack_from("<Q", root_raw, link_off)
+                    if not self.is_heap_ptr(next_sl) or next_sl in visited_children:
+                        continue
+                    child_hdr = self._read_struct_prefix(next_sl, max_size=0x88, min_size=0x20)
+                    if child_hdr and len(child_hdr) >= 0x20 and self._statlist_is_child_of_item(
+                        child_hdr, unit_id, statlist_ptr
+                    ):
+                        self._collect_item_statlist_tree(
+                            next_sl,
+                            unit_id,
+                            statlist_ptr,
+                            affix_map,
+                            visited_children,
+                            is_root=False,
+                            depth=1,
+                        )
+
+        # If item had no separate child affix list matched (e.g. Unique/Runeword/synthetic FullStats),
+        # populate affix_map with non-base entries from full_map
+        if not affix_map and full_map:
+            for k, v in full_map.items():
+                if base_map.get(k) != v:
+                    affix_map[k] = v
+
+        merged_map: dict[tuple[int, int], int] = {}
+        merged_map.update(base_map)
+        merged_map.update(full_map)
+        merged_map.update(affix_map)
+
+        to_list = lambda d: [format_stat_entry(sid, lay, v) for (sid, lay), v in sorted(d.items())]
+        return to_list(merged_map), to_list(base_map), to_list(affix_map), to_list(full_map)
+
     def read_unit_stats(
         self,
         unit_addr: int,
@@ -1091,34 +1238,13 @@ class D2RMemoryAnalyzer:
         unit_id: int = 0,
     ) -> list[DecodedStat]:
         """Read stats for either an Actor (`Player`/`Monster`) or an `Item` (`UNIT_ITEM`)."""
+        if unit_type == UNIT_ITEM:
+            merged_stats, _, _, _ = self.read_item_stat_layers(unit_addr, unit_id=unit_id)
+            return merged_stats
+
         snap = self.r.read_bytes(unit_addr, 0xC0)
         if not snap or len(snap) < 0x98:
             return []
-
-        if unit_type == UNIT_ITEM:
-            statlist_ptr = 0
-            for off in (OFFSET_UNIT_STATS, 0x80, 0x98):
-                if off + 8 <= len(snap):
-                    (cand,) = struct.unpack_from("<Q", snap, off)
-                    if self.is_heap_ptr(cand):
-                        sl_hdr = self.r.read_bytes(cand, 0x28)
-                        if sl_hdr and len(sl_hdr) >= 0x20 and self._statlist_matches_owner(sl_hdr, UNIT_ITEM, unit_id):
-                            statlist_ptr = cand
-                            break
-            if not statlist_ptr:
-                (fallback_cand,) = struct.unpack_from("<Q", snap, OFFSET_UNIT_STATS)
-                if self.is_heap_ptr(fallback_cand):
-                    statlist_ptr = fallback_cand
-
-            if not statlist_ptr:
-                return []
-
-            merged: dict[tuple[int, int], int] = {}
-            visited: set[int] = set()
-            self._collect_item_statlist_tree(
-                statlist_ptr, unit_id, statlist_ptr, merged, visited, is_root=True, depth=0
-            )
-            return [format_stat_entry(sid, lay, v) for (sid, lay), v in sorted(merged.items())]
 
         # Actor (Player / Monster): read full 0x240 StatListEx (Base @ +0x30 and FullStats in +0x80..+0x230)
         (actor_sl,) = struct.unpack_from("<Q", snap, OFFSET_UNIT_STATS)
@@ -1220,16 +1346,29 @@ class D2RMemoryAnalyzer:
                         ilvl = cand_lvl
                         break
 
-                # BodyLoc (0..12) + InvPage (0, 3, 4, 0xFF) sit side-by-side around +0x44..+0x5C in x64
-                for bloc_off in (0x54, 0x58, 0x44, 0x50, 0x48, 0x4C):
+                # Verified in live D2R 3.4.29496.0:
+                # ItemData + 0x54 = BodyLoc (1..12 when equipped, 0 when in grid)
+                # ItemData + 0x55 = InvPage (0xFF when equipped, 0=Backpack, 3=Cube, 4=Stash)
+                # Requiring `i_page == 0xFF` for `1 <= b_loc <= 12` prevents backpack charms' grid X/Y
+                # bytes at +0x44/+0x48 from ever being mistaken for equipped armor/weapon slots!
+                matched_loc = False
+                for bloc_off in (0x54, 0x58, 0x50):
                     if bloc_off + 2 <= len(idata):
                         b_loc = idata[bloc_off]
                         i_page = idata[bloc_off + 1]
-                        if b_loc <= 12 and i_page in {0, 1, 2, 3, 4, 0xFF}:
+                        if 1 <= b_loc <= 12 and i_page == 0xFF:
                             body_loc = b_loc
                             inv_page = i_page
-                            if 1 <= b_loc <= 12:
-                                break
+                            matched_loc = True
+                            break
+                        if b_loc == 0 and i_page in {0, 1, 2, 3, 4, 0xFF}:
+                            body_loc = 0
+                            inv_page = i_page
+                            matched_loc = True
+                            break
+                if not matched_loc and 0x56 <= len(idata):
+                    body_loc = 0
+                    inv_page = idata[0x55]
 
                 # Scan pointer slots +0x58..+0x98 in ItemData for pNodeInv and pNextItem (UnitType==4)
                 for ptr_off in range(0x58, len(idata) - 7, 8):
@@ -1242,7 +1381,7 @@ class D2RMemoryAnalyzer:
                     elif target_d0 == UNIT_ITEM:
                         next_candidates.append(p_val)
 
-        stats = self.read_unit_stats(item_addr, unit_type=UNIT_ITEM, unit_id=u_id)
+        stats, base_stats, affix_stats, full_stats = self.read_item_stat_layers(item_addr, unit_id=u_id)
         qty: int | None = None
         for st in stats:
             if st.stat_id == 70:
@@ -1261,6 +1400,9 @@ class D2RMemoryAnalyzer:
             item_level=ilvl,
             quantity=qty,
             stats=stats,
+            base_stats=base_stats,
+            affix_stats=affix_stats,
+            full_stats=full_stats,
         )
         return item, owner_id, owner_inv_ptr, next_candidates
 
@@ -1350,6 +1492,28 @@ class Win32ProcessMemoryReader:
         self._base_address = base_address
         self._image_size = image_size
         self._exe_path = exe_path
+        self._rpm_fn = None
+        self._ctypes = None
+        self._wintypes = None
+        if IS_WINDOWS:
+            try:
+                import ctypes
+                from ctypes import wintypes
+
+                k32 = ctypes.windll.kernel32
+                k32.ReadProcessMemory.argtypes = [
+                    wintypes.HANDLE,
+                    ctypes.c_void_p,
+                    ctypes.c_void_p,
+                    ctypes.c_size_t,
+                    ctypes.POINTER(ctypes.c_size_t),
+                ]
+                k32.ReadProcessMemory.restype = wintypes.BOOL
+                self._rpm_fn = k32.ReadProcessMemory
+                self._ctypes = ctypes
+                self._wintypes = wintypes
+            except Exception:
+                pass
 
     @property
     def pid(self) -> int:
@@ -1491,25 +1655,14 @@ class Win32ProcessMemoryReader:
         )
 
     def read_bytes(self, address: int, size: int) -> bytes | None:
-        if not self._handle or size <= 0 or not is_valid_user_ptr(address):
+        if not self._handle or size <= 0 or not is_valid_user_ptr(address) or self._rpm_fn is None:
             return None
         try:
-            import ctypes
-            from ctypes import wintypes
-
-            kernel32 = ctypes.windll.kernel32
-            kernel32.ReadProcessMemory.argtypes = [
-                wintypes.HANDLE,
-                ctypes.c_void_p,
-                ctypes.c_void_p,
-                ctypes.c_size_t,
-                ctypes.POINTER(ctypes.c_size_t),
-            ]
-            kernel32.ReadProcessMemory.restype = wintypes.BOOL
-
+            ctypes = self._ctypes
+            wintypes = self._wintypes
             buf = ctypes.create_string_buffer(size)
             bytes_read = ctypes.c_size_t(0)
-            ok = kernel32.ReadProcessMemory(
+            ok = self._rpm_fn(
                 wintypes.HANDLE(self._handle),
                 ctypes.c_void_p(address),
                 buf,
@@ -1577,8 +1730,8 @@ class Win32ProcessMemoryReader:
                 and (protect & 0xFF) != 0
             )
             if readable and reg_end > reg_start:
-                # Read in 512KB chunks for ~8x faster cold scan, falling back to 4KB pages if a boundary fails
-                chunk_size = 0x80000
+                # Read in proven 64KB chunks (with pre-bound _rpm_fn this scans 25MB in ~60ms!)
+                chunk_size = 0x10000
                 pos = reg_start
                 while pos < reg_end:
                     step = min(chunk_size, reg_end - pos)
@@ -2100,3 +2253,320 @@ def execute_live_d2r_memory_probe(base_dir: Path | None = None) -> ProbeSummary:
     finally:
         if reader is not None:
             reader.close()
+
+
+# ---------------------------------------------------------------------------
+# Phase 2B Fast Live Snapshot Engine (500ms Bow Ammo HUD & F10 Valkyrie Gossip)
+# ---------------------------------------------------------------------------
+
+
+def resolve_or_cache_tables(reader: ProcessMemoryReader) -> tuple[int, int]:
+    """Return `(client_table_addr, ppgame_ptr_addr)` for `reader`, using `_PATTERN_CACHE` after first scan."""
+    analyzer = D2RMemoryAnalyzer(reader)
+    cache_key = (reader.pid, reader.base_address)
+    cached = _PATTERN_CACHE.get(cache_key)
+    if cached is not None:
+        c_tbl, _, ppgame_ptr, _ = cached
+        if c_tbl or ppgame_ptr:
+            return c_tbl, ppgame_ptr
+
+    image_bytes, _ = reader.read_module_image()
+    sections = parse_pe_sections_from_image(image_bytes)
+    scan_buf = image_bytes
+    scan_base_rva = 0
+    for sec in sections:
+        if sec.name == ".text" and sec.virtual_address + sec.virtual_size <= len(image_bytes):
+            scan_buf = image_bytes[sec.virtual_address : sec.virtual_address + sec.virtual_size]
+            scan_base_rva = sec.virtual_address
+            break
+
+    best_client_table = 0
+    best_client_score = 0
+    best_client_name = ""
+    best_pgame_score = 0
+    best_pgame_name = ""
+    winning_ppgame_ptr = 0
+
+    for spec in CANDIDATE_PATTERNS:
+        pat = parse_ida_pattern(spec.signature)
+        rel_hits = scan_pattern_offsets(scan_buf, pat, max_matches=16)
+        rva_hits = [scan_base_rva + h for h in rel_hits]
+        for rva in rva_hits[:12]:
+            target = resolve_pattern_target(image_bytes, reader.base_address, rva, spec)
+            if target is None:
+                continue
+            if spec.category == "client_unit_table":
+                score, _ = analyzer.validate_client_unit_table(target)
+                if score > best_client_score or (best_client_table == 0 and len(rva_hits) == 1):
+                    best_client_score = score
+                    best_client_table = target
+                    best_client_name = spec.name
+            elif spec.category == "server_pgame":
+                _, _, score, _ = analyzer.validate_server_pgame(target)
+                if score > best_pgame_score or (winning_ppgame_ptr == 0 and len(rva_hits) == 1):
+                    best_pgame_score = score
+                    best_pgame_name = spec.name
+                    winning_ppgame_ptr = target
+
+    if best_client_table or winning_ppgame_ptr:
+        _PATTERN_CACHE[cache_key] = (
+            best_client_table,
+            best_client_name,
+            winning_ppgame_ptr,
+            best_pgame_name,
+        )
+    return best_client_table, winning_ppgame_ptr
+
+
+def _select_active_player_unit(
+    analyzer: D2RMemoryAnalyzer,
+    players: list[tuple[int, int, int, int]],
+) -> tuple[int, int, int, str] | None:
+    """Pick the real active player character (ignoring `Mode == 0` D2R stash tab pseudo-players)."""
+    if not players:
+        return None
+    scored: list[tuple[int, int, int, int, str]] = []
+    for p_addr, p_txt, p_uid, p_mode in players:
+        p_name = analyzer.read_player_name(p_addr)
+        inv_addr, _ = analyzer.find_unit_inventory(p_addr)
+        rank = 0
+        if p_mode != 0:
+            rank += 100
+        if p_uid == 1:
+            rank += 40
+        if inv_addr:
+            rank += 20
+        if p_name:
+            rank += 10
+        scored.append((rank, -p_uid, p_addr, p_txt, p_name))
+    scored.sort(reverse=True)
+    best = scored[0]
+    return best[2], best[3], -best[1], best[4]
+
+
+def extract_bow_ammo_snapshot_from_reader(reader: ProcessMemoryReader) -> BowAmmoSnapshot:
+    """Fast `<1ms` read-only poll returning the active character's Bow/Crossbow ammo state."""
+    analyzer = D2RMemoryAnalyzer(reader)
+    client_table, ppgame_ptr = resolve_or_cache_tables(reader)
+
+    players_table = 0
+    next_off = OFFSET_SERVER_NEXT
+    items_table = 0
+
+    if ppgame_ptr:
+        pgame, p_off, g_score, _ = analyzer.validate_server_pgame(ppgame_ptr)
+        if pgame and g_score > 0:
+            players_table = pgame + p_off
+            items_table = pgame + (p_off + 0xC00)
+            next_off = OFFSET_SERVER_NEXT
+
+    if not players_table and client_table:
+        c_score, _ = analyzer.validate_client_unit_table(client_table)
+        if c_score > 0:
+            players_table = client_table + UNIT_PLAYER * 0x400
+            items_table = client_table + UNIT_ITEM * 0x400
+            next_off = OFFSET_CLIENT_NEXT
+
+    if not players_table:
+        return BowAmmoSnapshot(attached=True, in_game=False, should_show=False)
+
+    players = analyzer.enumerate_units_in_table(players_table, UNIT_PLAYER, next_off, max_total=32)
+    chosen = _select_active_player_unit(analyzer, players)
+    if chosen is None:
+        return BowAmmoSnapshot(attached=True, in_game=False, should_show=False)
+
+    p_addr, _, p_uid, p_name = chosen
+    inv_addr, _ = analyzer.find_unit_inventory(p_addr)
+    if not inv_addr:
+        return BowAmmoSnapshot(
+            attached=True,
+            in_game=True,
+            should_show=False,
+            character_name=p_name,
+        )
+
+    # Walk player's pInventory linked list first (fast ~50 items); only fall back to items_table if empty
+    p_items = analyzer.collect_inventory_items(UNIT_PLAYER, p_uid, inv_addr, [])
+    if not p_items and items_table:
+        raw_items = analyzer.enumerate_units_in_table(items_table, UNIT_ITEM, next_off)
+        p_items = analyzer.collect_inventory_items(UNIT_PLAYER, p_uid, inv_addr, raw_items)
+
+    equipped_quiver_kind: str | None = None
+    equipped_qty = 0
+    holding_bow_kind: str | None = None
+    reserve_arrows = 0
+    reserve_bolts = 0
+
+    for it in p_items:
+        # Active weapon hands: RightArm (4) & LeftArm (5) with InvPage == 0xFF
+        if it.body_loc in (4, 5):
+            if it.txt_file_no == TXT_ARROWS:
+                equipped_quiver_kind = "arrows"
+                equipped_qty += it.quantity or 0
+            elif it.txt_file_no == TXT_BOLTS:
+                equipped_quiver_kind = "bolts"
+                equipped_qty += it.quantity or 0
+            elif it.txt_file_no in BOW_TXT_IDS:
+                holding_bow_kind = "arrows"
+            elif it.txt_file_no in CROSSBOW_TXT_IDS:
+                holding_bow_kind = "bolts"
+        elif it.body_loc == 0 and it.inv_page == 0:
+            # Strictly count only Player Backpack (inv_page == 0) spare quivers, never town Stash (4)!
+            if it.txt_file_no == TXT_ARROWS and it.quantity:
+                reserve_arrows += it.quantity
+            elif it.txt_file_no == TXT_BOLTS and it.quantity:
+                reserve_bolts += it.quantity
+
+    active_kind = equipped_quiver_kind or holding_bow_kind
+    if active_kind is None:
+        return BowAmmoSnapshot(
+            attached=True,
+            in_game=True,
+            should_show=False,
+            character_name=p_name,
+        )
+
+    reserve_qty = reserve_arrows if active_kind == "arrows" else reserve_bolts
+    return BowAmmoSnapshot(
+        attached=True,
+        in_game=True,
+        should_show=True,
+        ammo_kind=active_kind,
+        equipped_qty=equipped_qty,
+        reserve_qty=reserve_qty,
+        character_name=p_name,
+    )
+
+
+def extract_valkyrie_snapshot_from_reader(reader: ProcessMemoryReader) -> ValkyrieSnapshot:
+    """Read the currently alive summoned Valkyrie (`txtFileNo == 357`) and her 7 rolled items from Server `pGame`."""
+    analyzer = D2RMemoryAnalyzer(reader)
+    _, ppgame_ptr = resolve_or_cache_tables(reader)
+    if not ppgame_ptr:
+        return ValkyrieSnapshot(attached=True, in_game=False, found=False)
+
+    pgame, p_off, g_score, _ = analyzer.validate_server_pgame(ppgame_ptr)
+    if not pgame or g_score <= 0:
+        return ValkyrieSnapshot(attached=True, in_game=False, found=False)
+
+    monsters_table = pgame + (p_off + 0x400)
+    items_table = pgame + (p_off + 0xC00)
+    monsters = analyzer.enumerate_units_in_table(monsters_table, UNIT_MONSTER, OFFSET_SERVER_NEXT)
+    all_items: list[tuple[int, int, int, int]] | None = None
+
+    # Evaluate all `txtFileNo == 357` Valkyrie records and pick the alive one (`mode != 12` & `len(items) > 0`)
+    candidates: list[tuple[int, int, int, int | None, int | None, list[DecodedItem]]] = []
+    for m_addr, m_txt, m_uid, m_mode in monsters:
+        if m_txt != TXT_VALKYRIE:
+            continue
+        inv_addr, _ = analyzer.find_unit_inventory(m_addr)
+        if not inv_addr:
+            continue
+        if all_items is None:
+            all_items = analyzer.enumerate_units_in_table(items_table, UNIT_ITEM, OFFSET_SERVER_NEXT)
+        v_items = analyzer.collect_inventory_items(UNIT_MONSTER, m_uid, inv_addr, all_items)
+        equipped_items = [it for it in v_items if 1 <= it.body_loc <= 12]
+        if not equipped_items and v_items:
+            equipped_items = v_items
+        if not equipped_items or m_mode == 12:  # MONMODE_DEAD == 12
+            continue
+
+        m_stats = analyzer.read_unit_stats(m_addr, unit_type=UNIT_MONSTER, unit_id=m_uid)
+        hp_val = next((s.value >> 8 for s in m_stats if s.stat_id == 6), None)
+        max_hp_val = next((s.value >> 8 for s in m_stats if s.stat_id == 7), None)
+        if hp_val is not None and hp_val <= 0:
+            continue
+
+        rank = len(equipped_items) * 1000 + m_uid
+        candidates.append((rank, m_uid, m_mode, hp_val, max_hp_val, equipped_items))
+
+    if not candidates:
+        return ValkyrieSnapshot(attached=True, in_game=True, found=False)
+
+    candidates.sort(key=lambda x: x[0], reverse=True)
+    _, best_uid, _, best_hp, best_max_hp, best_items = candidates[0]
+    return ValkyrieSnapshot(
+        attached=True,
+        in_game=True,
+        found=True,
+        unit_id=best_uid,
+        hp=best_hp,
+        max_hp=best_max_hp,
+        items=best_items,
+    )
+
+
+class D2RLiveMemorySession:
+    """Thread-safe persistent read-only Win32 memory session for 500ms Bow Ammo & F10 Valkyrie Gossip."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._reader: Win32ProcessMemoryReader | None = None
+
+    def close(self) -> None:
+        with self._lock:
+            if self._reader is not None:
+                self._reader.close()
+                self._reader = None
+
+    def _ensure_reader_locked(self) -> Win32ProcessMemoryReader | None:
+        if not IS_WINDOWS:
+            return None
+        if self._reader is not None:
+            # Quick liveness check: read MZ magic (`0x5A4D`) at module base
+            mz = self._reader.read_bytes(self._reader.base_address, 2)
+            if mz == b"MZ":
+                return self._reader
+            self._reader.close()
+            self._reader = None
+
+        try:
+            self._reader = Win32ProcessMemoryReader.attach_d2r()
+            return self._reader
+        except Exception:
+            return None
+
+    def poll_bow_ammo(self) -> BowAmmoSnapshot:
+        """Thread-safe 500ms Bow/Crossbow ammo poll (returns `attached=False` quietly if D2R is closed)."""
+        with self._lock:
+            reader = self._ensure_reader_locked()
+            if reader is None:
+                return BowAmmoSnapshot(attached=False, in_game=False, should_show=False)
+            try:
+                return extract_bow_ammo_snapshot_from_reader(reader)
+            except Exception as exc:
+                logger.debug("Bow ammo poll transient read error: %s", exc)
+                self._reader.close()
+                self._reader = None
+                return BowAmmoSnapshot(attached=False, in_game=False, should_show=False)
+
+    def read_valkyrie_snapshot(self) -> ValkyrieSnapshot:
+        """Thread-safe on-demand Valkyrie rolled equipment snapshot (`F10` / tray menu)."""
+        if not IS_WINDOWS:
+            return ValkyrieSnapshot(
+                attached=False,
+                in_game=False,
+                found=False,
+                error_detail="non_windows",
+            )
+        with self._lock:
+            reader = self._ensure_reader_locked()
+            if reader is None:
+                return ValkyrieSnapshot(
+                    attached=False,
+                    in_game=False,
+                    found=False,
+                    error_detail="d2r_not_running",
+                )
+            try:
+                return extract_valkyrie_snapshot_from_reader(reader)
+            except Exception as exc:
+                logger.warning("Valkyrie snapshot read failed: %s", exc)
+                self._reader.close()
+                self._reader = None
+                return ValkyrieSnapshot(
+                    attached=False,
+                    in_game=False,
+                    found=False,
+                    error_detail=str(exc),
+                )

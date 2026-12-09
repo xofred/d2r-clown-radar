@@ -15,19 +15,25 @@ from PySide6.QtWidgets import QApplication, QMenu, QSystemTrayIcon
 
 from assets.icon import create_tray_qicon
 from src import __app_name__, __version__
+from src.ammo_hud import BowAmmoHudOverlay
 from src.config_manager import ConfigManager
 from src.gamepad_listener import GamepadListener
 from src.gemini_judge import AppraisalCardData, GeminiJudge
 from src.hotkey_listener import GlobalHotkeyListener
 from src.i18n import tr
 from src.memory_probe import (
+    BowAmmoSnapshot,
+    D2RLiveMemorySession,
     ProbeSummary,
+    ValkyrieSnapshot,
     execute_live_d2r_memory_probe,
     get_memory_probe_log_path,
 )
 from src.overlay_window import ClownRadarOverlay
 from src.paths import get_log_path
 from src.screen_capture import RawScreenShot, encode_raw_screenshot, grab_raw_screen
+from src.valkyrie_gossip import format_valkyrie_gossip_card
+from src.win32_helper import find_d2r_client_rect
 
 logger = logging.getLogger(__name__)
 
@@ -53,9 +59,12 @@ class ClownRadarController(QObject):
     """Coordinates tray icon, hotkey/gamepad listeners, screen capture, Gemini API, memory probe, and overlay UI."""
 
     trigger_signal = Signal(str)
+    valkyrie_trigger_signal = Signal(str)
     probe_trigger_signal = Signal(str)
     escape_signal = Signal()
     appraisal_ready_signal = Signal(int, object)
+    valkyrie_ready_signal = Signal(object)
+    ammo_snapshot_signal = Signal(object)
     probe_ready_signal = Signal(object)
 
     def __init__(self, app: QApplication, config_mgr: ConfigManager) -> None:
@@ -65,6 +74,12 @@ class ClownRadarController(QObject):
         self._judge = GeminiJudge()
         self._session_id: int = 0
         self._probe_running: bool = False
+        self._valk_running: bool = False
+        self._shutting_down: bool = False
+
+        self._live_mem = D2RLiveMemorySession()
+        self._ammo_wake_event = threading.Event()
+        self._ammo_worker_thread: threading.Thread | None = None
 
         cfg = self._config_mgr.config
         self._overlay = ClownRadarOverlay(
@@ -73,11 +88,26 @@ class ClownRadarController(QObject):
             display_seconds=cfg.display_seconds,
             language=cfg.resolved_language,
         )
+        self._ammo_hud = BowAmmoHudOverlay(
+            margin_right=cfg.ammo_hud_margin_right,
+            margin_top=cfg.ammo_hud_margin_top,
+            low_warning=cfg.ammo_low_warning,
+            critical_warning=cfg.ammo_critical_warning,
+            language=cfg.resolved_language,
+        )
+        self._overlay.set_visibility_callback(
+            lambda vis: self._ammo_hud.set_suppressed_by_card(
+                vis and self._config_mgr.config.overlay_position == "top_right"
+            )
+        )
 
         self.trigger_signal.connect(self._on_trigger_main_thread)
+        self.valkyrie_trigger_signal.connect(self._on_valkyrie_trigger_main_thread)
         self.probe_trigger_signal.connect(self._on_probe_trigger_main_thread)
         self.escape_signal.connect(self._on_escape_main_thread)
         self.appraisal_ready_signal.connect(self._on_appraisal_ready)
+        self.valkyrie_ready_signal.connect(self._on_valkyrie_ready)
+        self.ammo_snapshot_signal.connect(self._ammo_hud.apply_snapshot)
         self.probe_ready_signal.connect(self._on_probe_ready)
 
         self._tray = QSystemTrayIcon(create_tray_qicon(), self)
@@ -93,7 +123,7 @@ class ClownRadarController(QObject):
             on_escape=lambda: self.escape_signal.emit(),
             probe_hotkey_spec=cfg.memory_probe_hotkey,
             probe_enabled=cfg.memory_probe_enabled,
-            on_probe_trigger=lambda src: self.probe_trigger_signal.emit(src),
+            on_probe_trigger=lambda src: self.valkyrie_trigger_signal.emit(src),
         )
 
         self._gamepad_listener = GamepadListener(
@@ -105,11 +135,17 @@ class ClownRadarController(QObject):
         self._gamepad_timer.setInterval(16)
         self._gamepad_timer.timeout.connect(self._gamepad_listener.poll)
 
+        self._ammo_poll_timer = QTimer(self)
+        self._ammo_poll_timer.setInterval(cfg.ammo_hud_poll_ms)
+        self._ammo_poll_timer.timeout.connect(self._ammo_wake_event.set)
+
     def start(self) -> None:
-        """Start keyboard & gamepad listeners and display brief localized startup status."""
+        """Start keyboard & gamepad listeners, background 500ms ammo poller, and startup status."""
         self._hotkey_listener.start()
         self._gamepad_listener.start()
         self._gamepad_timer.start()
+        self._start_ammo_worker_if_needed()
+        self._sync_ammo_polling_state()
 
         cfg = self._config_mgr.config
         lang = cfg.resolved_language
@@ -149,13 +185,63 @@ class ClownRadarController(QObject):
 
     def shutdown(self) -> None:
         logger.info("Shutting down %s...", __app_name__)
+        self._shutting_down = True
         self._session_id += 1
+        self._ammo_poll_timer.stop()
+        self._ammo_wake_event.set()
         self._gamepad_timer.stop()
         self._hotkey_listener.stop()
         self._gamepad_listener.stop()
+        self._ammo_hud.hide()
         self._overlay.dismiss_immediately()
+        self._live_mem.close()
         self._tray.hide()
         self._app.quit()
+
+    def _start_ammo_worker_if_needed(self) -> None:
+        if self._ammo_worker_thread is not None and self._ammo_worker_thread.is_alive():
+            return
+
+        def _ammo_loop() -> None:
+            while not self._shutting_down:
+                self._ammo_wake_event.wait()
+                self._ammo_wake_event.clear()
+                if self._shutting_down:
+                    break
+                cfg = self._config_mgr.config
+                if not (cfg.memory_probe_enabled and cfg.ammo_hud_enabled):
+                    continue
+                snap = self._live_mem.poll_bow_ammo()
+                if not self._shutting_down:
+                    self.ammo_snapshot_signal.emit(snap)
+
+        self._ammo_worker_thread = threading.Thread(
+            target=_ammo_loop,
+            name="d2r-ammo-poller",
+            daemon=True,
+        )
+        self._ammo_worker_thread.start()
+
+    def _sync_ammo_polling_state(self) -> None:
+        cfg = self._config_mgr.config
+        self._ammo_hud.update_preferences(
+            margin_right=cfg.ammo_hud_margin_right,
+            margin_top=cfg.ammo_hud_margin_top,
+            low_warning=cfg.ammo_low_warning,
+            critical_warning=cfg.ammo_critical_warning,
+            language=cfg.resolved_language,
+        )
+        self._ammo_poll_timer.setInterval(cfg.ammo_hud_poll_ms)
+        if cfg.memory_probe_enabled and cfg.ammo_hud_enabled:
+            self._start_ammo_worker_if_needed()
+            if not self._ammo_poll_timer.isActive():
+                self._ammo_poll_timer.start()
+            self._ammo_wake_event.set()
+        else:
+            self._ammo_poll_timer.stop()
+            self._ammo_hud.apply_snapshot(BowAmmoSnapshot())
+            if not cfg.memory_probe_enabled:
+                self._live_mem.close()
 
     def _rebuild_tray_menu(self) -> None:
         cfg = self._config_mgr.config
@@ -172,11 +258,21 @@ class ClownRadarController(QObject):
 
         self._menu.addSeparator()
 
-        # Phase 2A Read-only Memory Probe items
-        probe_label = tr(lang, "menu_probe_run")
-        if cfg.memory_probe_enabled and cfg.memory_probe_hotkey:
-            probe_label = f"{probe_label} [{cfg.memory_probe_hotkey.upper()}]"
-        act_probe = QAction(probe_label, self._menu)
+        # Phase 2B Offline Read-only Memory HUD & Valkyrie Gossip items
+        act_mem_toggle = QAction(tr(lang, "menu_memory_toggle"), self._menu)
+        act_mem_toggle.setCheckable(True)
+        act_mem_toggle.setChecked(cfg.memory_probe_enabled)
+        act_mem_toggle.triggered.connect(self._toggle_memory_features)
+        self._menu.addAction(act_mem_toggle)
+
+        valk_label = tr(lang, "menu_valkyrie_gossip")
+        if cfg.memory_probe_hotkey:
+            valk_label = f"🛡️ {valk_label} [{cfg.memory_probe_hotkey.upper()}]"
+        act_valk = QAction(valk_label, self._menu)
+        act_valk.triggered.connect(lambda: self.valkyrie_trigger_signal.emit("tray_menu"))
+        self._menu.addAction(act_valk)
+
+        act_probe = QAction(tr(lang, "menu_probe_run"), self._menu)
         act_probe.triggered.connect(lambda: self.probe_trigger_signal.emit("tray_menu"))
         self._menu.addAction(act_probe)
 
@@ -247,6 +343,13 @@ class ClownRadarController(QObject):
             self._apply_reloaded_config()
         except Exception as exc:
             logger.error("Language switch to '%s' failed: %s", lang_code, exc)
+
+    def _toggle_memory_features(self, checked: bool) -> None:
+        try:
+            self._config_mgr.set_memory_probe_enabled(checked)
+            self._apply_reloaded_config()
+        except Exception as exc:
+            logger.error("Toggling memory_probe_enabled to %s failed: %s", checked, exc)
 
     def _reload_configuration(self) -> None:
         try:
@@ -320,12 +423,111 @@ class ClownRadarController(QObject):
             display_seconds=cfg.display_seconds,
             language=lang,
         )
+        self._sync_ammo_polling_state()
 
     def _on_escape_main_thread(self) -> None:
         if self._overlay.is_card_active:
             logger.info("Esc pressed while overlay active -> dismissing card immediately.")
             self._session_id += 1
             self._overlay.dismiss_immediately()
+
+    def _on_valkyrie_trigger_main_thread(self, source: str) -> None:
+        """Handle `F10` / tray menu local Valkyrie rolled equipment gossip card."""
+        cfg = self._config_mgr.config
+        lang = cfg.resolved_language
+
+        if not cfg.memory_probe_enabled:
+            logger.info("Valkyrie gossip requested via [%s], but memory_probe_enabled is false.", source)
+            self._overlay.update_preferences(cfg.overlay_position, cfg.overlay_width, 5.0, lang)
+            self._overlay.show_appraisal(
+                AppraisalCardData(
+                    verdict="STASH",
+                    item_name=tr(lang, "probe_disabled_title"),
+                    one_liner=tr(lang, "probe_disabled_oneliner"),
+                    bullets=[
+                        tr(lang, "probe_disabled_b1"),
+                        tr(lang, "probe_disabled_b2", hotkey=cfg.memory_probe_hotkey.upper()),
+                    ],
+                )
+            )
+            self._overlay.update_preferences(cfg.overlay_position, cfg.overlay_width, cfg.display_seconds, lang)
+            return
+
+        if self._valk_running:
+            return
+        self._valk_running = True
+        self._session_id += 1
+        logger.info("Reading live Valkyrie rolled gear triggered by [%s]...", source)
+
+        def _valk_worker() -> None:
+            try:
+                snap = self._live_mem.read_valkyrie_snapshot()
+            except Exception as exc:
+                logger.exception("Valkyrie snapshot worker unexpected error: %s", exc)
+                snap = ValkyrieSnapshot(error_detail=str(exc))
+            finally:
+                self._valk_running = False
+            self.valkyrie_ready_signal.emit(snap)
+
+        threading.Thread(target=_valk_worker, name="d2r-valk-gossip", daemon=True).start()
+
+    def _on_valkyrie_ready(self, result: object) -> None:
+        if not isinstance(result, ValkyrieSnapshot):
+            return
+        cfg = self._config_mgr.config
+        lang = cfg.resolved_language
+        d2r_rect = find_d2r_client_rect()
+        anchor_src = "d2r_window" if d2r_rect is not None else "primary_monitor"
+
+        if not result.attached:
+            self._overlay.update_preferences(cfg.overlay_position, cfg.overlay_width, 6.0, lang)
+            self._overlay.show_appraisal(
+                AppraisalCardData(
+                    verdict="STASH",
+                    item_name=tr(lang, "valk_not_running_title"),
+                    one_liner=tr(lang, "valk_not_running_oneliner"),
+                    bullets=[tr(lang, "valk_not_running_b1")],
+                )
+            )
+            self._overlay.update_preferences(cfg.overlay_position, cfg.overlay_width, cfg.display_seconds, lang)
+            return
+
+        if not result.in_game:
+            self._overlay.update_preferences(cfg.overlay_position, cfg.overlay_width, 6.0, lang)
+            self._overlay.show_appraisal(
+                AppraisalCardData(
+                    verdict="STASH",
+                    item_name=tr(lang, "valk_not_ingame_title"),
+                    one_liner=tr(lang, "valk_not_ingame_oneliner"),
+                    bullets=[tr(lang, "valk_not_ingame_b1")],
+                )
+            )
+            self._overlay.update_preferences(cfg.overlay_position, cfg.overlay_width, cfg.display_seconds, lang)
+            return
+
+        if not result.found or not result.items:
+            self._overlay.update_preferences(cfg.overlay_position, cfg.overlay_width, 6.0, lang)
+            self._overlay.show_appraisal(
+                AppraisalCardData(
+                    verdict="STASH",
+                    item_name=tr(lang, "valk_none_title"),
+                    one_liner=tr(lang, "valk_none_oneliner"),
+                    bullets=[tr(lang, "valk_none_b1", hotkey=cfg.memory_probe_hotkey.upper())],
+                )
+            )
+            self._overlay.update_preferences(cfg.overlay_position, cfg.overlay_width, cfg.display_seconds, lang)
+            return
+
+        view = format_valkyrie_gossip_card(result, lang=lang)
+        self._overlay.update_preferences(cfg.overlay_position, cfg.overlay_width, cfg.display_seconds, lang)
+        self._overlay.show_valkyrie_gossip(
+            title=view.title,
+            one_liner=view.one_liner,
+            html_body=view.html_body,
+            has_jackpot=view.has_jackpot,
+            region=d2r_rect,
+            source=anchor_src,
+        )
 
     def _on_probe_trigger_main_thread(self, source: str) -> None:
         """Handle read-only memory probe trigger from tray menu or `F10` hotkey."""
@@ -441,6 +643,7 @@ class ClownRadarController(QObject):
             display_seconds=cfg.display_seconds,
             language=lang,
         )
+        self._sync_ammo_polling_state()
         self._overlay.show_scanning(region=raw_shot.region, source=raw_shot.source)
 
         system_instruction = self._config_mgr.build_system_instruction()

@@ -27,6 +27,12 @@ FALLBACK_CONFIG_DICT: dict[str, Any] = {
     "display_seconds": 24,
     "memory_probe_enabled": False,
     "memory_probe_hotkey": "f10",
+    "ammo_hud_enabled": True,
+    "ammo_hud_poll_ms": 500,
+    "ammo_hud_margin_right": 140,
+    "ammo_hud_margin_top": 108,
+    "ammo_low_warning": 120,
+    "ammo_critical_warning": 40,
     "account_profile": DEFAULT_ACCOUNT_PROFILES["zh-CN"],
 }
 

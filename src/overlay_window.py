@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
 import logging
 
@@ -88,6 +89,14 @@ VERDICT_PALETTES: dict[str, VerdictPalette] = {
         card_border_color=QColor(168, 72, 66, 215),
         top_glow_color=QColor(196, 56, 48, 42),
     ),
+    "VALKYRIE": VerdictPalette(
+        verdict_key="verdict_VALKYRIE",
+        text_hex="#FFE082",
+        badge_bg_rgba="rgba(68, 52, 16, 232)",
+        badge_border_hex="#E5B95C",
+        card_border_color=QColor(218, 176, 92, 232),
+        top_glow_color=QColor(126, 216, 248, 48),
+    ),
 }
 
 SCANNING_BORDER_COLOR = QColor(199, 166, 98, 215)
@@ -158,6 +167,8 @@ class ClownRadarOverlay(QWidget):
         self._anchor_region: tuple[int, int, int, int] | None = None
         self._anchor_source: str = "primary_monitor"
         self._is_active_session: bool = False
+        self._active_width_override: int | None = None
+        self._on_visibility_changed: Callable[[bool], None] | None = None
 
         self.setWindowFlags(
             Qt.WindowType.FramelessWindowHint
@@ -179,6 +190,13 @@ class ClownRadarOverlay(QWidget):
     @property
     def is_card_active(self) -> bool:
         return self._is_active_session and self.isVisible()
+
+    def set_visibility_callback(self, callback: Callable[[bool], None] | None) -> None:
+        self._on_visibility_changed = callback
+
+    def _notify_visibility(self, visible: bool) -> None:
+        if self._on_visibility_changed is not None:
+            self._on_visibility_changed(visible)
 
     def update_preferences(
         self,
@@ -430,6 +448,7 @@ class ClownRadarOverlay(QWidget):
         self.setGeometry(target_rect)
         self.setWindowOpacity(0.98)
         self.show()
+        self._notify_visibility(True)
         apply_overlay_win32_styles(int(self.winId()), exclude_from_capture=True)
 
         self._dots_step = 0
@@ -439,6 +458,7 @@ class ClownRadarOverlay(QWidget):
         """Stage 2: Smoothly expand mini strip into the full Diablo appraisal card."""
         self._stop_all_animations()
         self._is_active_session = True
+        self._active_width_override = None
 
         palette = VERDICT_PALETTES.get(data.verdict.upper(), VERDICT_PALETTES["CLOWN"])
         self._surface.set_accent(palette.card_border_color, palette.top_glow_color)
@@ -490,6 +510,7 @@ class ClownRadarOverlay(QWidget):
         self.setWindowOpacity(1.0)
         if not self.isVisible():
             self.show()
+        self._notify_visibility(True)
         apply_overlay_win32_styles(int(self.winId()), exclude_from_capture=True)
 
         if start_rect is not None and start_rect != target_rect:
@@ -502,8 +523,60 @@ class ClownRadarOverlay(QWidget):
         self._countdown_bar.setValue(1000)
         self._countdown_timer.start()
 
+    def show_valkyrie_gossip(
+        self,
+        title: str,
+        one_liner: str,
+        html_body: str,
+        has_jackpot: bool = False,
+        region: tuple[int, int, int, int] | None = None,
+        source: str = "primary_monitor",
+    ) -> None:
+        """Pop the pure-local 7-slot Valkyrie rolled equipment gossip card."""
+        self._stop_all_animations()
+        self._is_active_session = True
+        self._active_width_override = max(self._overlay_width, 500)
+        if region is not None:
+            self._anchor_region = region
+            self._anchor_source = source
+
+        palette = VERDICT_PALETTES["UPGRADE" if has_jackpot else "VALKYRIE"]
+        valk_badge = VERDICT_PALETTES["VALKYRIE"]
+        self._surface.set_accent(palette.card_border_color, palette.top_glow_color)
+
+        self._verdict_badge.setText(tr(self._language, valk_badge.verdict_key))
+        self._verdict_badge.setStyleSheet(
+            f"color: {valk_badge.text_hex};"
+            f"background-color: {valk_badge.badge_bg_rgba};"
+            f"border: 1.5px solid {valk_badge.badge_border_hex};"
+            f"font-family: {FONT_FAMILY_CSS};"
+            "font-size: 15px;"
+            "font-weight: 800;"
+            "border-radius: 5px;"
+            "padding: 4px 10px;"
+        )
+        self._meta_label.setText(tr(self._language, "esc_close"))
+        self._item_name_label.setText(title)
+        self._one_liner_label.setText(one_liner)
+        self._bullets_label.setText(html_body)
+
+        self._mini_box.hide()
+        self._full_box.show()
+        self._apply_full_card_geometry(apply_immediately=True)
+
+        self.setWindowOpacity(1.0)
+        if not self.isVisible():
+            self.show()
+        self._notify_visibility(True)
+        apply_overlay_win32_styles(int(self.winId()), exclude_from_capture=True)
+
+        self._total_ms = max(1000, int(self._display_seconds * 1000))
+        self._remaining_ms = self._total_ms
+        self._countdown_bar.setValue(1000)
+        self._countdown_timer.start()
+
     def _apply_full_card_geometry(self, apply_immediately: bool = True) -> QRect:
-        w = self._overlay_width
+        w = self._active_width_override or self._overlay_width
         inner_text_w = max(240, w - 36)
         self._item_name_label.setFixedWidth(inner_text_w)
         self._one_liner_label.setFixedWidth(inner_text_w)
@@ -539,11 +612,15 @@ class ClownRadarOverlay(QWidget):
     def dismiss_immediately(self) -> None:
         self._stop_all_animations()
         self._is_active_session = False
+        self._active_width_override = None
         self.hide()
+        self._notify_visibility(False)
 
     def _on_fade_finished(self) -> None:
         if self._fading_out:
             self._fading_out = False
             self._is_active_session = False
+            self._active_width_override = None
             self.hide()
             self.setWindowOpacity(1.0)
+            self._notify_visibility(False)

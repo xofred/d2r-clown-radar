@@ -11,5 +11,11 @@
   "display_seconds": 24,
   "memory_probe_enabled": false,
   "memory_probe_hotkey": "f10",
+  "ammo_hud_enabled": true,
+  "ammo_hud_poll_ms": 500,
+  "ammo_hud_margin_right": 140,
+  "ammo_hud_margin_top": 108,
+  "ammo_low_warning": 120,
+  "ammo_critical_warning": 40,
   "account_profile": "单机/自强多号玩家（繁体中文界面，含术士DLC）。当前角色：92+大号术士（常备副手切盾，负责高物等赌博）；87级物理弓马（主手迷雾、蚀肉骑士、按手礼、头戴盗贼皇冠5%吸蓝［箱子备有巨骷髅］，带A1佣兵佩吉用升级版狂巫之弦破免/抗性）；未来储备角色：电法、纯电陷阱/双马赛克武学刺客、风/火元素德鲁伊、纯招死灵。偏好：只留真正好用或高性价比过渡货，厌恶占格子的垃圾玩具。"
 }

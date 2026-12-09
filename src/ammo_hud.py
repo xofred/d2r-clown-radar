@@ -1,0 +1,304 @@
+"""Top-right non-focus, click-through Diablo II Bow/Crossbow Ammo Mini-HUD (`src/ammo_hud.py`).
+
+Positioned by default at `(right_margin=140px, top_margin=108px)` inside the D2R client window:
+- Sits cleanly BELOW D2R's top-right Area Name / Difficulty / Terror Zone text (`top 12..95px`), and
+- Sits cleanly LEFT of D2R's official yellow/red Low-Ammo & Low-Durability icons (`right 18..118px`),
+  so the player's eyes check the exact same top-right corner without any UI collision!
+"""
+
+from __future__ import annotations
+
+import logging
+
+from PySide6.QtCore import QPoint, QRect, QRectF, Qt
+from PySide6.QtGui import (
+    QColor,
+    QGuiApplication,
+    QLinearGradient,
+    QPainter,
+    QPainterPath,
+    QPen,
+    QScreen,
+)
+from PySide6.QtWidgets import QHBoxLayout, QLabel, QWidget
+
+from src.memory_probe import BowAmmoSnapshot
+from src.overlay_window import FONT_FAMILY_CSS
+from src.win32_helper import apply_overlay_win32_styles, find_d2r_client_rect
+
+logger = logging.getLogger(__name__)
+
+
+class AmmoPillSurface(QWidget):
+    """Compact custom-painted Diablo II obsidian + metallic border pill for Bow Ammo."""
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._border_color = QColor(199, 166, 98, 210)
+        self._glow_color = QColor(199, 166, 98, 32)
+        self._bg_color = QColor(16, 14, 13, 216)
+
+    def set_palette(self, border: QColor, glow: QColor, bg: QColor) -> None:
+        self._border_color = border
+        self._glow_color = glow
+        self._bg_color = bg
+        self.update()
+
+    def paintEvent(self, _event) -> None:
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+
+        rect = QRectF(self.rect()).adjusted(1.0, 1.0, -1.0, -1.0)
+        radius = 6.5
+
+        path = QPainterPath()
+        path.addRoundedRect(rect, radius, radius)
+        painter.fillPath(path, self._bg_color)
+
+        glow_grad = QLinearGradient(rect.topLeft(), QPoint(int(rect.left()), int(rect.bottom())))
+        glow_grad.setColorAt(0.0, self._glow_color)
+        glow_grad.setColorAt(1.0, QColor(16, 14, 13, 0))
+        painter.fillPath(path, glow_grad)
+
+        painter.setPen(QPen(self._border_color, 1.35))
+        painter.drawPath(path)
+
+
+class BowAmmoHudOverlay(QWidget):
+    """Click-through, non-activating top-right Bow/Crossbow ammo counter."""
+
+    def __init__(
+        self,
+        margin_right: int = 140,
+        margin_top: int = 108,
+        low_warning: int = 120,
+        critical_warning: int = 40,
+        language: str = "zh-CN",
+    ) -> None:
+        super().__init__(None)
+        self._margin_right = margin_right
+        self._margin_top = margin_top
+        self._low_warning = low_warning
+        self._critical_warning = critical_warning
+        self._language = language
+
+        self._last_snapshot = BowAmmoSnapshot()
+        self._suppressed_by_card = False
+        self._pulse_phase = False
+        self._last_render_key: tuple[object, ...] | None = None
+
+        self.setWindowFlags(
+            Qt.WindowType.FramelessWindowHint
+            | Qt.WindowType.WindowStaysOnTopHint
+            | Qt.WindowType.Tool
+            | Qt.WindowType.WindowDoesNotAcceptFocus
+            | Qt.WindowType.WindowTransparentForInput
+        )
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+
+        self._build_ui()
+        apply_overlay_win32_styles(int(self.winId()), exclude_from_capture=True)
+
+    @property
+    def current_severity(self) -> str:
+        """Return `'hidden'`, `'normal'`, `'low'`, or `'critical'`."""
+        if not self._last_snapshot.should_show:
+            return "hidden"
+        qty = self._last_snapshot.equipped_qty
+        if qty <= self._critical_warning:
+            return "critical"
+        if qty <= self._low_warning:
+            return "low"
+        return "normal"
+
+    def _build_ui(self) -> None:
+        root = QHBoxLayout(self)
+        root.setContentsMargins(0, 0, 0, 0)
+        root.setSpacing(0)
+
+        self._surface = AmmoPillSurface(self)
+        root.addWidget(self._surface)
+
+        inner = QHBoxLayout(self._surface)
+        inner.setContentsMargins(10, 4, 10, 4)
+        inner.setSpacing(5)
+
+        self._icon_label = QLabel("🏹", self._surface)
+        self._icon_label.setStyleSheet(
+            f"font-family: {FONT_FAMILY_CSS}; font-size: 13.5px; background: transparent;"
+        )
+        inner.addWidget(self._icon_label)
+
+        self._qty_label = QLabel("0", self._surface)
+        inner.addWidget(self._qty_label)
+
+        self._reserve_label = QLabel("", self._surface)
+        inner.addWidget(self._reserve_label)
+
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        apply_overlay_win32_styles(int(self.winId()), exclude_from_capture=True)
+
+    def update_preferences(
+        self,
+        margin_right: int,
+        margin_top: int,
+        low_warning: int,
+        critical_warning: int,
+        language: str | None = None,
+    ) -> None:
+        self._margin_right = margin_right
+        self._margin_top = margin_top
+        self._critical_warning = critical_warning
+        self._low_warning = max(critical_warning, low_warning)
+        if language is not None:
+            self._language = language
+        self._last_render_key = None
+        self.apply_snapshot(self._last_snapshot)
+
+    def set_suppressed_by_card(self, suppressed: bool) -> None:
+        """Temporarily hide mini ammo HUD while a large top-right card is open to avoid overlap."""
+        if self._suppressed_by_card == suppressed:
+            return
+        self._suppressed_by_card = suppressed
+        if suppressed:
+            if self.isVisible():
+                self.hide()
+        else:
+            self._last_render_key = None
+            self.apply_snapshot(self._last_snapshot)
+
+    def _resolve_d2r_or_screen_bounds(self) -> QRect:
+        primary: QScreen | None = QGuiApplication.primaryScreen()
+        if primary is None:
+            return QRect(0, 0, 1920, 1080)
+
+        client_rect = find_d2r_client_rect()
+        if client_rect is not None:
+            px, py, pw, ph = client_rect
+            for scr in QGuiApplication.screens():
+                s_dpr = scr.devicePixelRatio() or 1.0
+                cand = QRect(
+                    int(round(px / s_dpr)),
+                    int(round(py / s_dpr)),
+                    int(round(pw / s_dpr)),
+                    int(round(ph / s_dpr)),
+                )
+                if scr.geometry().intersects(cand):
+                    clamped = cand.intersected(scr.availableGeometry())
+                    if clamped.width() >= 300 and clamped.height() >= 200:
+                        return clamped
+
+        return primary.availableGeometry()
+
+    def compute_target_geometry(self, width: int, height: int) -> QRect:
+        bounds = self._resolve_d2r_or_screen_bounds()
+        x = bounds.right() - width - self._margin_right + 1
+        y = bounds.top() + self._margin_top
+        x = max(bounds.left() + 6, min(x, bounds.right() - width - 6))
+        y = max(bounds.top() + 6, min(y, bounds.bottom() - height - 6))
+        return QRect(x, y, width, height)
+
+    def apply_snapshot(self, snap: BowAmmoSnapshot) -> None:
+        """Update visibility, colors, text, and top-right position from `BowAmmoSnapshot`."""
+        self._last_snapshot = snap
+
+        if not snap.should_show or self._suppressed_by_card:
+            if self.isVisible():
+                self.hide()
+            self._last_render_key = None
+            return
+
+        qty = max(0, snap.equipped_qty)
+        reserve = max(0, snap.reserve_qty)
+        severity = self.current_severity
+
+        if severity == "critical":
+            self._pulse_phase = not self._pulse_phase
+        else:
+            self._pulse_phase = False
+
+        bounds = self._resolve_d2r_or_screen_bounds()
+        render_key = (
+            snap.ammo_kind,
+            qty,
+            reserve,
+            severity,
+            self._pulse_phase,
+            bounds.x(),
+            bounds.y(),
+            bounds.width(),
+            bounds.height(),
+            self._margin_right,
+            self._margin_top,
+        )
+        if render_key == self._last_render_key and self.isVisible():
+            return
+        self._last_render_key = render_key
+
+        # Apply Diablo II severity color palette
+        if severity == "critical":
+            border_alpha = 248 if self._pulse_phase else 185
+            glow_alpha = 78 if self._pulse_phase else 38
+            self._surface.set_palette(
+                border=QColor(255, 86, 78, border_alpha),
+                glow=QColor(220, 44, 38, glow_alpha),
+                bg=QColor(28, 12, 12, 228),
+            )
+            qty_hex = "#FF5E57"
+            res_hex = "#E09A96"
+        elif severity == "low":
+            self._surface.set_palette(
+                border=QColor(245, 196, 66, 235),
+                glow=QColor(230, 172, 36, 52),
+                bg=QColor(24, 19, 11, 224),
+            )
+            qty_hex = "#FFD24C"
+            res_hex = "#D4BA7A"
+        else:
+            self._surface.set_palette(
+                border=QColor(199, 166, 98, 205),
+                glow=QColor(199, 166, 98, 28),
+                bg=QColor(16, 14, 13, 214),
+            )
+            qty_hex = "#F5EAD0"
+            res_hex = "#B5A892"
+
+        bolt_tag = ""
+        if snap.ammo_kind == "bolts":
+            bolt_tag = "弩 " if self._language != "en" else "Bolts "
+        self._icon_label.setText(f"🏹{bolt_tag}".strip())
+        self._icon_label.setStyleSheet(
+            f"color: {qty_hex}; font-family: {FONT_FAMILY_CSS}; font-size: 13px; font-weight: 600; background: transparent;"
+        )
+
+        self._qty_label.setText(str(qty))
+        self._qty_label.setStyleSheet(
+            f"color: {qty_hex}; font-family: {FONT_FAMILY_CSS}; font-size: 15px; font-weight: 800; background: transparent;"
+        )
+
+        if reserve > 0:
+            self._reserve_label.setText(f"(+{reserve})")
+            self._reserve_label.setStyleSheet(
+                f"color: {res_hex}; font-family: {FONT_FAMILY_CSS}; font-size: 12px; font-weight: 600; background: transparent;"
+            )
+            self._reserve_label.show()
+        else:
+            self._reserve_label.clear()
+            self._reserve_label.hide()
+
+        self._surface.layout().activate()
+        self.layout().activate()
+        self.adjustSize()
+        hint = self.sizeHint()
+        w = max(78, hint.width() + 2)
+        h = max(28, hint.height())
+        target = self.compute_target_geometry(w, h)
+        self.setGeometry(target)
+
+        if not self.isVisible():
+            self.setWindowOpacity(0.96)
+            self.show()
+            apply_overlay_win32_styles(int(self.winId()), exclude_from_capture=True)

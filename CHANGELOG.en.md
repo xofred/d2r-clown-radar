@@ -6,14 +6,18 @@ This project adheres to Semantic Versioning.
 
 ---
 
-## [v1.2.0] - 2026-12-09 — Phase 2A Offline Read-Only Memory Probe (Bow Ammo & Valkyrie Gear Inspector)
+## [v1.2.0] - 2026-12-10 — Offline Read-Only Memory HUD: Top-Right Bow Ammo Counter & Local Valkyrie Gear Inspector
 
 ### ✨ Added & Improved
-- **Offline Read-Only Memory Probe (`src/memory_probe.py`, disabled by default via `memory_probe_enabled: false`)**:
-  - Strictly uses `OpenProcess(PROCESS_VM_READ | PROCESS_QUERY_INFORMATION)` and `ReadProcessMemory`—zero memory writes, zero hooks, zero DLL injection.
-  - **Dual-Table Discovery (`Client UnitHashTable` + Single-Player Local `Server pGame`)**: Combines D2R 3.x module-base-relative (`[r14 + rax*8 + RVA]`) and RIP-relative AOB scanners with live bucket-chain scoring—crucial because summoned **Valkyrie** rolled Rare/Magic items reside only on the Server `UnitAny` rather than Client UI replicas.
-  - Self-verifies `Inventory` magic signature (`0x01020304`), extracts Player quiver `Stat#70 Quantity` and full Valkyrie/Mercenary `StatList` affixes (including decoded Chance-to-Cast skill IDs like Amplify Damage & Decrepify) into `memory_probe.log`.
-  - Added System Tray actions (`Probe D2R Memory`, `View Memory Log`) and optional `F10` hotkey.
+- **Collision-Free Top-Right Bow/Crossbow Ammo Mini-HUD (`src/ammo_hud.py`)**:
+  - Anchored by default to `(ammo_hud_margin_right: 140, ammo_hud_margin_top: 108)` inside the D2R window—cleanly below the top-right Area/Difficulty/Terror Zone text and just left of D2R's official yellow/red Low-Ammo & Low-Durability paperdoll icons.
+  - Non-blocking 500ms background polling (`< 1ms` per poll, click-through, non-focus-stealing, `WDA_EXCLUDEFROMCAPTURE`) displaying **`🏹 500 (+438)`** (equipped quiver + backpack reserve quivers, automatically excluding town stash quivers).
+  - Three-tier Diablo color alerts (antique ivory normal, `<=120` amber warning, `<=40` or `0` pulsing crimson); auto-hides on non-bow characters (Warlock, Sorceress, etc.) or in lobby, and steps aside automatically whenever a full top-right card opens.
+- **Instant Zero-Cost `F10` Local Valkyrie Gear Gossip Card (`src/valkyrie_gossip.py`)**:
+  - Press `F10` or use the System Tray menu to inspect the active summoned Valkyrie's real server HP (`3826 / 3784`), all 7 rolled Rare/Magic items in authentic Diablo quality colors, computed 2H damage/defense, converted poison damage over seconds, jackpot highlights (`★` Amplify Damage, Decrepify, Frost Nova, Cruel ED%, FRW, Res, MF), and a local archetype verdict.
+- **D2R `3.4.29496.0` (Warlock DLC) Read-Only Memory Engine (`src/memory_probe.py`)**:
+  - Strictly read-only `PROCESS_VM_READ | PROCESS_QUERY_INFORMATION`, disabled by default (`memory_probe_enabled: false`) with a 1-click System Tray toggle for offline single-player users.
+  - Decodes D2R 3.4's expanded `0x240`-byte `D2StatListExStrc` and 24-byte `<QQQ` `D2StatArrayStrc` (`BaseStats`, child `pMyLastList` affixes, and `+0xE8 FullStats`) with zero cross-item bleed.
 - **UX Tuning**: Doubled default card display time to `24s` with a smoother `840ms` fade-out transition.
 
 ---

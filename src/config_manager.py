@@ -58,6 +58,12 @@ class AppConfig:
     display_seconds: float
     memory_probe_enabled: bool
     memory_probe_hotkey: str
+    ammo_hud_enabled: bool
+    ammo_hud_poll_ms: int
+    ammo_hud_margin_right: int
+    ammo_hud_margin_top: int
+    ammo_low_warning: int
+    ammo_critical_warning: int
     account_profile: str
 
     @property
@@ -124,6 +130,8 @@ class AppConfig:
             thinking_lvl = "medium"
         hotkey = _str("hotkey_keyboard").lower() or "f9"
         probe_hotkey = _str("memory_probe_hotkey").lower() or "f10"
+        crit_warn = _int("ammo_critical_warning", 0, 500)
+        low_warn = max(crit_warn, _int("ammo_low_warning", 1, 500))
 
         return cls(
             api_key=_str("api_key"),
@@ -138,6 +146,12 @@ class AppConfig:
             display_seconds=_float("display_seconds", 3.0, 120.0),
             memory_probe_enabled=_bool("memory_probe_enabled"),
             memory_probe_hotkey=probe_hotkey,
+            ammo_hud_enabled=_bool("ammo_hud_enabled"),
+            ammo_hud_poll_ms=_int("ammo_hud_poll_ms", 200, 5000),
+            ammo_hud_margin_right=_int("ammo_hud_margin_right", 8, 1600),
+            ammo_hud_margin_top=_int("ammo_hud_margin_top", 8, 1200),
+            ammo_low_warning=low_warn,
+            ammo_critical_warning=crit_warn,
             account_profile=_str("account_profile"),
         )
 
@@ -249,6 +263,23 @@ class ConfigManager:
             except Exception as exc:
                 logger.warning("Could not update default rules.md language: %s", exc)
 
+        return self.load()
+
+    def set_memory_probe_enabled(self, enabled: bool) -> tuple[AppConfig, str]:
+        """Persist `memory_probe_enabled` toggle to `config.json` and hot-reload."""
+        self.ensure_files_exist()
+        try:
+            data = json.loads(self.config_path.read_text(encoding="utf-8-sig"))
+            if not isinstance(data, dict):
+                data = get_default_config_dict(self.config.language)
+        except Exception:
+            data = get_default_config_dict(self.config.language)
+
+        data["memory_probe_enabled"] = bool(enabled)
+        self.config_path.write_text(
+            json.dumps(data, ensure_ascii=False, indent=2) + "\n",
+            encoding="utf-8",
+        )
         return self.load()
 
     def build_system_instruction(self) -> str:
