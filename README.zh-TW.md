@@ -62,6 +62,8 @@
 | `overlay_position` | `"top_right"` | 懸浮窗角落位置：`top_right` / `top_left` / `bottom_right` / `bottom_left` |
 | `overlay_width` | `440` | 鑑寶卡片寬度（像素，範圍 `320`～`820`） |
 | `display_seconds` | `24` | 卡片自動淡出前的停留秒數 |
+| `memory_probe_enabled` | `false` | **（實驗性·僅限單機離線模式）** 是否啟用唯讀記憶體探針（讀取弓箭彈藥數 & 八卦女武神隱藏裝備至 `memory_probe.log`） |
+| `memory_probe_hotkey` | `"f10"` | 啟用記憶體探針後的手動探測快捷鍵 |
 | `account_profile` | *(多號自強檔案)* | 你的主力大號、傭兵配裝與儲備小號說明，AI 會據此判斷裝備真實價值 |
 
 ---

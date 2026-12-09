@@ -25,6 +25,8 @@ FALLBACK_CONFIG_DICT: dict[str, Any] = {
     "overlay_position": "top_right",
     "overlay_width": 440,
     "display_seconds": 24,
+    "memory_probe_enabled": False,
+    "memory_probe_hotkey": "f10",
     "account_profile": DEFAULT_ACCOUNT_PROFILES["zh-CN"],
 }
 

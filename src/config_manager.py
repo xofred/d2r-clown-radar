@@ -56,6 +56,8 @@ class AppConfig:
     overlay_position: str
     overlay_width: int
     display_seconds: float
+    memory_probe_enabled: bool
+    memory_probe_hotkey: str
     account_profile: str
 
     @property
@@ -121,6 +123,7 @@ class AppConfig:
             logger.warning("Unknown thinking_level '%s'; falling back to 'medium'.", thinking_lvl)
             thinking_lvl = "medium"
         hotkey = _str("hotkey_keyboard").lower() or "f9"
+        probe_hotkey = _str("memory_probe_hotkey").lower() or "f10"
 
         return cls(
             api_key=_str("api_key"),
@@ -133,6 +136,8 @@ class AppConfig:
             overlay_position=pos,
             overlay_width=_int("overlay_width", 320, 820),
             display_seconds=_float("display_seconds", 3.0, 120.0),
+            memory_probe_enabled=_bool("memory_probe_enabled"),
+            memory_probe_hotkey=probe_hotkey,
             account_profile=_str("account_profile"),
         )
 

@@ -62,6 +62,8 @@ Hover over any item in-game, press **`L3 + R3`** on your controller (or **`F9`**
 | `overlay_position` | `"top_right"` | Screen corner: `top_right` / `top_left` / `bottom_right` / `bottom_left` |
 | `overlay_width` | `440` | Overlay card width in logical pixels (`320`–`820`) |
 | `display_seconds` | `24` | Auto-fade display duration in seconds |
+| `memory_probe_enabled` | `false` | **(Experimental · Offline SSF Only)** Enable strict read-only memory probe (dumps quiver arrow count & summoned Valkyrie rolled gear into `memory_probe.log`) |
+| `memory_probe_hotkey` | `"f10"` | Hotkey to trigger a read-only memory probe snapshot when enabled |
 | `account_profile` | *(SSF roster profile)* | Your main characters, merc setups, and planned alts for tailored advice |
 
 ---

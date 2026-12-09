@@ -1,4 +1,4 @@
-"""System tray controller with live `zh-CN` / `zh-TW` / `en` switching and async appraisal."""
+"""System tray controller with live `zh-CN` / `zh-TW` / `en` switching, async appraisal, and Phase 2A memory probe."""
 
 from __future__ import annotations
 
@@ -20,6 +20,11 @@ from src.gamepad_listener import GamepadListener
 from src.gemini_judge import AppraisalCardData, GeminiJudge
 from src.hotkey_listener import GlobalHotkeyListener
 from src.i18n import tr
+from src.memory_probe import (
+    ProbeSummary,
+    execute_live_d2r_memory_probe,
+    get_memory_probe_log_path,
+)
 from src.overlay_window import ClownRadarOverlay
 from src.paths import get_log_path
 from src.screen_capture import RawScreenShot, encode_raw_screenshot, grab_raw_screen
@@ -45,11 +50,13 @@ def open_external_file(path: Path) -> None:
 
 
 class ClownRadarController(QObject):
-    """Coordinates tray icon, hotkey/gamepad listeners, screen capture, Gemini API, and overlay UI."""
+    """Coordinates tray icon, hotkey/gamepad listeners, screen capture, Gemini API, memory probe, and overlay UI."""
 
     trigger_signal = Signal(str)
+    probe_trigger_signal = Signal(str)
     escape_signal = Signal()
     appraisal_ready_signal = Signal(int, object)
+    probe_ready_signal = Signal(object)
 
     def __init__(self, app: QApplication, config_mgr: ConfigManager) -> None:
         super().__init__()
@@ -57,6 +64,7 @@ class ClownRadarController(QObject):
         self._config_mgr = config_mgr
         self._judge = GeminiJudge()
         self._session_id: int = 0
+        self._probe_running: bool = False
 
         cfg = self._config_mgr.config
         self._overlay = ClownRadarOverlay(
@@ -67,8 +75,10 @@ class ClownRadarController(QObject):
         )
 
         self.trigger_signal.connect(self._on_trigger_main_thread)
+        self.probe_trigger_signal.connect(self._on_probe_trigger_main_thread)
         self.escape_signal.connect(self._on_escape_main_thread)
         self.appraisal_ready_signal.connect(self._on_appraisal_ready)
+        self.probe_ready_signal.connect(self._on_probe_ready)
 
         self._tray = QSystemTrayIcon(create_tray_qicon(), self)
         self._tray.setToolTip(f"{__app_name__} v{__version__}")
@@ -81,6 +91,9 @@ class ClownRadarController(QObject):
             hotkey_spec=cfg.hotkey_keyboard,
             on_trigger=lambda src: self.trigger_signal.emit(src),
             on_escape=lambda: self.escape_signal.emit(),
+            probe_hotkey_spec=cfg.memory_probe_hotkey,
+            probe_enabled=cfg.memory_probe_enabled,
+            on_probe_trigger=lambda src: self.probe_trigger_signal.emit(src),
         )
 
         self._gamepad_listener = GamepadListener(
@@ -159,6 +172,22 @@ class ClownRadarController(QObject):
 
         self._menu.addSeparator()
 
+        # Phase 2A Read-only Memory Probe items
+        probe_label = tr(lang, "menu_probe_run")
+        if cfg.memory_probe_enabled and cfg.memory_probe_hotkey:
+            probe_label = f"{probe_label} [{cfg.memory_probe_hotkey.upper()}]"
+        act_probe = QAction(probe_label, self._menu)
+        act_probe.triggered.connect(lambda: self.probe_trigger_signal.emit("tray_menu"))
+        self._menu.addAction(act_probe)
+
+        act_probe_log = QAction(tr(lang, "menu_probe_log"), self._menu)
+        act_probe_log.triggered.connect(
+            lambda: open_external_file(get_memory_probe_log_path(self._config_mgr.base_dir))
+        )
+        self._menu.addAction(act_probe_log)
+
+        self._menu.addSeparator()
+
         # Language switcher submenu
         lang_menu = self._menu.addMenu(tr(lang, "menu_language"))
         lang_group = QActionGroup(lang_menu)
@@ -182,6 +211,9 @@ class ClownRadarController(QObject):
 
         act_open_cfg = QAction(tr(lang, "menu_open_config"), self._menu)
         act_open_cfg.triggered.connect(lambda: open_external_file(self._config_mgr.config_path))
+        menu_actions = [
+            act_open_cfg,
+        ]
         self._menu.addAction(act_open_cfg)
 
         act_open_rules = QAction(tr(lang, "menu_open_rules"), self._menu)
@@ -201,6 +233,7 @@ class ClownRadarController(QObject):
         act_quit = QAction(tr(lang, "menu_quit"), self._menu)
         act_quit.triggered.connect(self.shutdown)
         self._menu.addAction(act_quit)
+        _ = menu_actions
 
         self._tray.setContextMenu(self._menu)
 
@@ -240,6 +273,7 @@ class ClownRadarController(QObject):
         lang = cfg.resolved_language
         self._rebuild_tray_menu()
         self._hotkey_listener.update_hotkey(cfg.hotkey_keyboard)
+        self._hotkey_listener.update_probe_hotkey(cfg.memory_probe_hotkey, cfg.memory_probe_enabled)
         self._gamepad_listener.update_config(
             combo_enabled=cfg.gamepad_combo_enabled,
             touchpad_long_press_sec=cfg.gamepad_touchpad_long_press_sec,
@@ -292,6 +326,85 @@ class ClownRadarController(QObject):
             logger.info("Esc pressed while overlay active -> dismissing card immediately.")
             self._session_id += 1
             self._overlay.dismiss_immediately()
+
+    def _on_probe_trigger_main_thread(self, source: str) -> None:
+        """Handle read-only memory probe trigger from tray menu or `F10` hotkey."""
+        cfg = self._config_mgr.config
+        lang = cfg.resolved_language
+
+        if not cfg.memory_probe_enabled:
+            logger.info("Memory probe requested via [%s], but memory_probe_enabled is false.", source)
+            self._overlay.update_preferences(cfg.overlay_position, cfg.overlay_width, 3.8, lang)
+            self._overlay.show_appraisal(
+                AppraisalCardData(
+                    verdict="STASH",
+                    item_name=tr(lang, "probe_disabled_title"),
+                    one_liner=tr(lang, "probe_disabled_oneliner"),
+                    bullets=[
+                        tr(lang, "probe_disabled_b1"),
+                        tr(lang, "probe_disabled_b2", hotkey=cfg.memory_probe_hotkey.upper()),
+                    ],
+                )
+            )
+            self._overlay.update_preferences(cfg.overlay_position, cfg.overlay_width, cfg.display_seconds, lang)
+            return
+
+        if self._probe_running:
+            logger.debug("Memory probe already in progress; ignoring duplicate trigger.")
+            return
+
+        self._probe_running = True
+        logger.info("Launching read-only D2R memory probe triggered by [%s]...", source)
+
+        def _probe_worker() -> None:
+            try:
+                summary = execute_live_d2r_memory_probe(self._config_mgr.base_dir)
+            except Exception as exc:
+                logger.exception("Memory probe worker unexpected error: %s", exc)
+                summary = ProbeSummary(
+                    success=False,
+                    pattern_hit=False,
+                    short_message=str(exc),
+                    log_path=get_memory_probe_log_path(self._config_mgr.base_dir),
+                )
+            finally:
+                self._probe_running = False
+            self.probe_ready_signal.emit(summary)
+
+        threading.Thread(target=_probe_worker, name="d2r-mem-probe", daemon=True).start()
+
+    def _on_probe_ready(self, result: object) -> None:
+        if not isinstance(result, ProbeSummary):
+            return
+        cfg = self._config_mgr.config
+        lang = cfg.resolved_language
+
+        self._overlay.update_preferences(cfg.overlay_position, cfg.overlay_width, 4.0, lang)
+        if result.success and result.pattern_hit:
+            self._overlay.show_appraisal(
+                AppraisalCardData(
+                    verdict="KEEP",
+                    item_name=tr(lang, "probe_hit_title"),
+                    one_liner=tr(lang, "probe_hit_oneliner"),
+                    bullets=[
+                        tr(lang, "probe_hit_b1", summary=result.short_message),
+                        tr(lang, "probe_hit_b2"),
+                    ],
+                )
+            )
+        else:
+            self._overlay.show_appraisal(
+                AppraisalCardData(
+                    verdict="STASH",
+                    item_name=tr(lang, "probe_miss_title"),
+                    one_liner=tr(lang, "probe_miss_oneliner"),
+                    bullets=[
+                        tr(lang, "probe_miss_b1", summary=result.short_message[:140]),
+                        tr(lang, "probe_miss_b2"),
+                    ],
+                )
+            )
+        self._overlay.update_preferences(cfg.overlay_position, cfg.overlay_width, cfg.display_seconds, lang)
 
     def _on_trigger_main_thread(self, source: str) -> None:
         self._session_id += 1

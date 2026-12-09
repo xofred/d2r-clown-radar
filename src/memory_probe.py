@@ -1,0 +1,1730 @@
+"""Phase 2A Offline Read-Only Memory Probe for Diablo II: Resurrected (3.4.95032 / Warlock DLC).
+
+ architectural highlights (Carbon Dual-Table Strategy):
+1. STRICT READ-ONLY: Uses only Win32 `OpenProcess(PROCESS_VM_READ | PROCESS_QUERY_INFORMATION)`
+   and `ReadProcessMemory` / `VirtualQueryEx`. Never requests write permissions or injects code.
+2. DUAL-TABLE DISCOVERY (Client + Single-Player Local Server):
+   - Client `UnitHashTable` (resolved via D2R 3.x Module-Base-Relative `[r14 + rax*8 + disp32]`
+     as well as legacy RIP-relative AOB patterns): holds local player & client-replicated items.
+   - Offline Server `pGame` (resolved via RIP-relative `currentGame` AOB patterns + structural
+     bucket scoring at `pGame + 0x2230..0x3230`): holds authoritative server-side `UnitAny`
+     entities—CRITICAL for summoned **Valkyrie**, whose rolled Rare/Magic items (`pInventory` +
+     full `StatList` affixes) exist only on the Server `UnitAny` and are not synced to Client UI!
+3. SELF-HEALING OFFSET DIAGNOSTICS:
+   - Automatically verifies Blizzard's `Inventory` magic signature (`0x01020304`) across
+     `UnitAny + 0x70..0xE0` in case patch 3.4 shifted `pInventory` from `+0x90`.
+   - Recovers owned items via BOTH `pInventory -> pFirstItem -> pNextItem` linked-list traversal
+     AND reverse owner-ID / owner-inventory matching across `UNIT_ITEM (4)` hash buckets.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from datetime import datetime
+import hashlib
+import logging
+from pathlib import Path
+import struct
+import sys
+import time
+from typing import Protocol
+
+from src.paths import get_app_dir
+
+logger = logging.getLogger(__name__)
+
+IS_WINDOWS = sys.platform == "win32"
+
+# User-mode valid canonical x64 pointer bounds on Windows
+MIN_USER_ADDR = 0x10000
+MAX_USER_ADDR = 0x7FFFFFFFFFFF
+
+# Classic & D2R 3.x constants
+INVENTORY_MAGIC_SIGNATURE = 0x01020304
+UNIT_PLAYER = 0
+UNIT_MONSTER = 1
+UNIT_OBJECT = 2
+UNIT_MISSILE = 3
+UNIT_ITEM = 4
+
+UNIT_HASH_BUCKETS = 128
+MAX_CHAIN_STEPS = 500
+MAX_STATS_PER_ARRAY = 256
+
+# Standard D2R 3.x UnitAny offsets (with runtime self-probing fallbacks)
+OFFSET_UNIT_TYPE = 0x00       # uint32
+OFFSET_UNIT_TXT = 0x04        # uint32 (dwTxtFileNo)
+OFFSET_UNIT_ID = 0x08         # uint32 (dwUnitId)
+OFFSET_UNIT_MODE = 0x0C       # uint32 (dwMode)
+OFFSET_UNIT_DATA = 0x10       # uintptr_t (PlayerData* / MonsterData* / ItemData*)
+OFFSET_UNIT_STATS = 0x88      # uintptr_t (StatListEx*)
+OFFSET_UNIT_INVENTORY = 0x90  # uintptr_t (Inventory*)
+OFFSET_CLIENT_NEXT = 0x150    # uintptr_t (Client UnitHashTable next pointer)
+OFFSET_SERVER_NEXT = 0x158    # uintptr_t (Server pGame UnitTable next pointer)
+
+# StatListEx internal array offsets (D2R 3.x x64)
+OFFSET_STATLIST_BASE_ARR = 0x30   # (uintptr_t firstStat, uint64 count)
+OFFSET_STATLIST_EXTRA_ARR = 0x80  # (uintptr_t firstStat, uint64 count)
+
+# Server pGame internal UnitHashTable offsets (D2R 3.x x64, 128 * 8 = 0x400 stride each)
+OFFSET_PGAME_PLAYERS = 0x2230
+OFFSET_PGAME_MONSTERS = 0x2630
+OFFSET_PGAME_OBJECTS = 0x2A30
+OFFSET_PGAME_ITEMS = 0x2E30
+OFFSET_PGAME_MISSILES = 0x3230
+
+# Classic Monster txtFileNo IDs (monstats.txt)
+TXT_VALKYRIE = 357
+KNOWN_SUMMON_OR_MERC_TXT: dict[int, str] = {
+    271: "Act 1 Rogue Mercenary (罗格佣兵)",
+    338: "Act 2 Desert Mercenary (米山/沙漠佣兵)",
+    356: "Decoy (诱饵)",
+    357: "Valkyrie (女武神)",
+    359: "Act 3 Iron Wolf Mercenary (铁狼佣兵)",
+    289: "Clay Golem (粘土石魔)",
+    290: "Blood Golem (鲜血石魔)",
+    291: "Iron Golem (钢铁石魔 - 带献祭装备!)",
+    292: "Fire Golem (火焰石魔)",
+    417: "Shadow Warrior (影子战士)",
+    418: "Shadow Master (影子大师 - 带随机装备!)",
+    560: "Act 5 Barbarian Mercenary (野蛮人佣兵)",
+    561: "Act 5 Barbarian Mercenary (双持野蛮人佣兵)",
+}
+
+PLAYER_CLASS_NAMES: dict[int, str] = {
+    0: "Amazon (亚马逊)",
+    1: "Sorceress (法师)",
+    2: "Necromancer (死灵法师)",
+    3: "Paladin (圣骑士)",
+    4: "Barbarian (野蛮人)",
+    5: "Druid (德鲁伊)",
+    6: "Assassin (刺客)",
+    7: "Warlock (术士 DLC)",
+}
+
+ITEM_QUALITY_NAMES: dict[int, str] = {
+    1: "Inferior (劣等的)",
+    2: "Normal (普通白板)",
+    3: "Superior (特等的)",
+    4: "Magic (蓝色魔法)",
+    5: "Set (绿色套装)",
+    6: "Rare (黄色稀有)",
+    7: "Unique (暗金独特)",
+    8: "Crafted (橙色手工)",
+    9: "Tempered (淬炼)",
+}
+
+BODY_LOC_NAMES: dict[int, str] = {
+    0: "None/Grid (背包或未穿戴)",
+    1: "Head (头盔)",
+    2: "Neck (项链)",
+    3: "Torso (盔甲)",
+    4: "RightArm (主手槽1 - 弓/武器/箭袋)",
+    5: "LeftArm (副手槽1 - 箭袋/盾/副武器)",
+    6: "RightRing (右戒指)",
+    7: "LeftRing (左戒指)",
+    8: "Belt (腰带)",
+    9: "Feet (鞋子)",
+    10: "Gloves (手套)",
+    11: "SwapRight (切手主槽2)",
+    12: "SwapLeft (切手副槽2)",
+}
+
+# Human-readable Diablo II StatID dictionary (ItemStatCost.txt)
+STAT_NAMES: dict[int, str] = {
+    0: "力量 (Strength)",
+    1: "精力 (Energy)",
+    2: "敏捷 (Dexterity)",
+    3: "体能 (Vitality)",
+    6: "当前生命 (HP>>8)",
+    7: "最大生命 (MaxHP>>8)",
+    8: "当前法力 (Mana>>8)",
+    9: "最大法力 (MaxMana>>8)",
+    16: "增强防御% (Enhanced Defense %)",
+    17: "增强最大伤害% (Enhanced Max Damage %)",
+    18: "增强最小伤害% (Enhanced Min Damage %)",
+    19: "攻击准确率 (Attack Rating)",
+    20: "格挡率% (Increased Blocking %)",
+    21: "最小单手伤害 (+Min 1H Dmg)",
+    22: "最大单手伤害 (+Max 1H Dmg)",
+    23: "最小双手伤害 (+Min 2H Dmg)",
+    24: "最大双手伤害 (+Max 2H Dmg)",
+    31: "基础防御 (+Defense)",
+    34: "物理伤害减免 (DR Flat)",
+    35: "魔法伤害减免 (MDR Flat)",
+    36: "物理伤害减免% (DR %)",
+    39: "火焰抗性% (Fire Res %)",
+    41: "闪电抗性% (Lightning Res %)",
+    43: "冰寒抗性% (Cold Res %)",
+    45: "毒素抗性% (Poison Res %)",
+    48: "附加火焰最小伤害 (Fire Min Dmg)",
+    49: "附加火焰最大伤害 (Fire Max Dmg)",
+    50: "附加闪电最小伤害 (Light Min Dmg)",
+    51: "附加闪电最大伤害 (Light Max Dmg)",
+    52: "附加魔法最小伤害 (Magic Min Dmg)",
+    53: "附加魔法最大伤害 (Magic Max Dmg)",
+    54: "附加冰寒最小伤害 (Cold Min Dmg)",
+    55: "附加冰寒最大伤害 (Cold Max Dmg)",
+    56: "冰冷持续帧数 (Cold Length Frames)",
+    57: "附加毒素最小伤害/帧 (Poison Min/Frame)",
+    58: "附加毒素最大伤害/帧 (Poison Max/Frame)",
+    59: "中毒持续帧数 (Poison Length Frames)",
+    60: "生命窃取% (Life Stolen %)",
+    62: "法力窃取% (Mana Stolen %)",
+    68: "攻击速度加成 (Skill IAS)",
+    70: "数量/弹药数 (Quantity)",
+    72: "当前耐久度 (Durability)",
+    73: "最大耐久度 (Max Durability)",
+    74: "生命回复 (Replenish Life)",
+    80: "寻获魔法物品率% (Magic Find %)",
+    81: "击退 (Knockback)",
+    91: "需求降低% (Requirements -%)",
+    92: "等级需求 (+Level Req)",
+    93: "提升攻击速度% (IAS %)",
+    96: "高跑/移速% (FRW %)",
+    99: "快速打击恢复% (FHR %)",
+    102: "快速格挡速度% (FBR %)",
+    105: "快速施法速度% (FCR %)",
+    107: "单一技能加成 (+Single Skill)",
+    110: "毒素持续时间减少% (PLR %)",
+    112: "击中使怪物逃跑% (Hit Causes Monster to Flee)",
+    113: "击中致盲目标 (Hit Blinds Target)",
+    115: "无视目标防御 (Ignore Target's Defense)",
+    116: "-目标防御% (-% Target Defense)",
+    117: "防止怪物自疗 (Prevent Monster Heal)",
+    118: "冰冻时间减半 (Half Freeze Duration)",
+    119: "攻击准确率加成% (Bonus to AR %)",
+    121: "对恶魔伤害% (+% Damage to Demons)",
+    122: "对不死生物伤害% (+% Damage to Undead)",
+    123: "对恶魔准确率 (+AR vs Demons)",
+    124: "对不死准确率 (+AR vs Undead)",
+    126: "元素技能等级 (+Elemental Skills)",
+    127: "所有技能等级 (+All Skills)",
+    128: "攻击者受到闪电伤害 (Attacker Takes Light Dmg)",
+    134: "冻结目标 (Freezes Target)",
+    135: "撕开伤口几率% (Open Wounds %)",
+    136: "粉碎性打击几率% (Crushing Blow %)",
+    141: "致命攻击几率% (Deadly Strike %)",
+    150: "减慢目标速度% (Slows Target %)",
+    152: "无法破坏 (Indestructible)",
+    153: "无法冰冻 (Cannot Be Frozen)",
+    156: "穿透攻击% (Piercing Attack %)",
+    188: "单系技能加成 (+Skill Tab)",
+    194: "镶孔数量 (Sockets)",
+    195: "攻击时触发技能 (CTC on Attack)",
+    196: "击杀时触发技能 (CTC on Kill)",
+    197: "阵亡时触发技能 (CTC on Death)",
+    198: "击中时触发技能 (CTC on Striking)",
+    199: "升级时触发技能 (CTC on Level-Up)",
+    201: "受击时触发技能 (CTC When Struck)",
+    214: "随角色等级增加防御 (+Def/clvl)",
+    216: "随角色等级增加生命 (+Life/clvl)",
+    218: "随角色等级增加最大伤害 (+MaxDmg/clvl - 愚人词缀一半)",
+    224: "随角色等级增加准确率 (+AR/clvl - 愚人词缀另一半)",
+    225: "随角色等级增加最大伤害&准确率 (Fool's Mod 愚人词缀!)",
+    252: "自动恢复耐久度 (Repairs Durability)",
+    253: "自动补充数量 (Replenishes Quantity)",
+}
+
+# Notable CTC skill IDs for Valkyrie / Mercenary gossip!
+CTC_SKILL_NAMES: dict[int, str] = {
+    38: "Charged Bolt (充能弹)",
+    42: "Static Field (静态力场)",
+    44: "Frost Nova (霜之新星)",
+    48: "Nova (新星)",
+    49: "Lightning (闪电)",
+    53: "Chain Lightning (连锁闪电)",
+    59: "Blizzard (暴风雪)",
+    64: "Frozen Orb (冰封球)",
+    66: "Amplify Damage (伤害加深 —— 神级破物免大奖!!)",
+    71: "Dim Vision (微暗灵视)",
+    72: "Weaken (削弱)",
+    76: "Iron Maiden (钢铁处女)",
+    77: "Terror (恐惧)",
+    78: "Bone Wall (骨墙)",
+    82: "Life Tap (偷取生命)",
+    87: "Decrepify (衰老 —— 控场破免大奖!!)",
+    91: "Lower Resist (降低抵抗)",
+    225: "Firestorm (火焰风暴)",
+    245: "Twister (小旋风)",
+    278: "Venom (淬毒)",
+}
+
+
+def is_valid_user_ptr(addr: int) -> bool:
+    """Return True if `addr` is within canonical Windows x64 user-mode virtual address bounds."""
+    return MIN_USER_ADDR < addr < MAX_USER_ADDR
+
+
+@dataclass(frozen=True, slots=True)
+class PatternSpec:
+    """AOB signature candidate definition."""
+
+    name: str
+    category: str          # "client_unit_table" | "server_pgame"
+    mode: str              # "module_relative" | "rip_relative"
+    signature: str         # IDA-style hex string e.g. "48 03 C7 49 8B 8C C6"
+    disp_offset: int       # Byte offset from pattern start to int32/uint32 displacement
+    instr_end_offset: int = 0   # For rip_relative: total instruction length (end of disp32)
+    addr_adjust: int = 0        # Optional constant added to resolved target
+
+
+# Candidate AOB signatures covering D2R 2.x, 3.x, and 3.4.95032 (Warlock DLC)
+CANDIDATE_PATTERNS: tuple[PatternSpec, ...] = (
+    # --- Group A: Client UnitHashTable ---
+    # 1. D2R 3.x MSVC ImageBase-relative (`add rax, rdi; mov rcx, [r14 + rax*8 + RVA]`)
+    PatternSpec(
+        name="client-unit-hash-v3-r14",
+        category="client_unit_table",
+        mode="module_relative",
+        signature="48 03 C7 49 8B 8C C6",
+        disp_offset=7,
+    ),
+    # 2. Variant register allocation (`add rax, r?; mov r?, [r12..r15 + rax*8 + RVA]`)
+    PatternSpec(
+        name="client-unit-hash-v3-altreg",
+        category="client_unit_table",
+        mode="module_relative",
+        signature="48 03 C7 49 8B ? C7",
+        disp_offset=7,
+    ),
+    # 3. Classic D2R 2.5-2.7 d2go / MapAssist module-relative (`48 03 C7 49 8B 8C C6` / `48 8D ...`)
+    PatternSpec(
+        name="client-unit-hash-2x-shift",
+        category="client_unit_table",
+        mode="module_relative",
+        signature="48 C1 E0 07 49 8B 8C 06",
+        disp_offset=8,
+    ),
+    # 4. RIP-relative LEA candidate (`lea rcx/rdx, [rip + disp32]` before `* 0x400` unit table index)
+    PatternSpec(
+        name="client-unit-hash-rip-lea-shl10",
+        category="client_unit_table",
+        mode="rip_relative",
+        signature="48 8D 0D ? ? ? ? 48 C1 E0 0A 48 03 C8",
+        disp_offset=3,
+        instr_end_offset=7,
+    ),
+    PatternSpec(
+        name="client-unit-hash-rip-lea-rdx",
+        category="client_unit_table",
+        mode="rip_relative",
+        signature="48 8D 15 ? ? ? ? 48 C1 E0 0A 48 03 D0",
+        disp_offset=3,
+        instr_end_offset=7,
+    ),
+    # --- Group B: Offline Single-Player Server `pGame` (`currentSinglePlayerGameAddress`) ---
+    # Essential for reading Valkyrie's server-authoritative rolled Rare/Magic items!
+    PatternSpec(
+        name="server-pgame-v1-strict",
+        category="server_pgame",
+        mode="rip_relative",
+        signature="48 89 05 ? ? ? ? 48 85 C0 0F 84 ? ? ? ? 44 8B C7",
+        disp_offset=3,
+        instr_end_offset=7,
+    ),
+    PatternSpec(
+        name="server-pgame-v2-branch",
+        category="server_pgame",
+        mode="rip_relative",
+        signature="48 89 05 ? ? ? ? 48 85 C0 0F 84 ? ? ? ?",
+        disp_offset=3,
+        instr_end_offset=7,
+    ),
+    PatternSpec(
+        name="server-pgame-v3-movtest",
+        category="server_pgame",
+        mode="rip_relative",
+        signature="48 89 05 ? ? ? ? 48 85 C0 74",
+        disp_offset=3,
+        instr_end_offset=7,
+    ),
+)
+
+
+class ProcessMemoryReader(Protocol):
+    """Abstract read-only memory reader (enables deterministic unit testing on macOS/Linux)."""
+
+    @property
+    def pid(self) -> int: ...
+
+    @property
+    def base_address(self) -> int: ...
+
+    @property
+    def image_size(self) -> int: ...
+
+    @property
+    def exe_path(self) -> str: ...
+
+    def read_bytes(self, address: int, size: int) -> bytes | None: ...
+
+    def read_module_image(self) -> tuple[bytes, int]: ...
+
+    def close(self) -> None: ...
+
+
+@dataclass(slots=True)
+class PeSectionInfo:
+    name: str
+    virtual_address: int
+    virtual_size: int
+    characteristics: int
+
+
+@dataclass(slots=True)
+class DecodedStat:
+    stat_id: int
+    layer: int
+    value: int
+    label: str
+
+
+@dataclass(slots=True)
+class DecodedItem:
+    unit_addr: int
+    unit_id: int
+    txt_file_no: int
+    quality: int
+    quality_name: str
+    body_loc: int
+    body_loc_name: str
+    inv_page: int
+    item_level: int
+    quantity: int | None
+    stats: list[DecodedStat] = field(default_factory=list)
+
+
+@dataclass(slots=True)
+class ValkyrieReport:
+    source_table: str  # "Server (pGame)" | "Client (UnitHashTable)"
+    unit_addr: int
+    unit_id: int
+    txt_file_no: int
+    monster_label: str
+    inventory_addr: int
+    inventory_offset_used: int
+    hp: int | None
+    max_hp: int | None
+    items: list[DecodedItem] = field(default_factory=list)
+
+
+@dataclass(slots=True)
+class ProbeSummary:
+    success: bool
+    pattern_hit: bool
+    short_message: str
+    log_path: Path
+    arrow_quantities: list[tuple[str, int]] = field(default_factory=list)
+    valkyrie_count: int = 0
+    valkyrie_item_count: int = 0
+
+
+def parse_ida_pattern(signature: str) -> list[int]:
+    """Parse an IDA-style AOB string (`'48 89 05 ? ? ? ?'`) into ints (`0..255`, or `-1` for wildcard)."""
+    tokens = signature.strip().split()
+    out: list[int] = []
+    for tok in tokens:
+        if "?" in tok:
+            out.append(-1)
+        else:
+            out.append(int(tok, 16) & 0xFF)
+    return out
+
+
+def scan_pattern_offsets(data: bytes, pattern: list[int], max_matches: int = 32) -> list[int]:
+    """Fast wildcard AOB scan returning matching byte offsets within `data`."""
+    if not data or not pattern or len(data) < len(pattern):
+        return []
+
+    pat_len = len(pattern)
+    # Find first concrete anchor byte so we can jump with `bytes.find()` in C speed!
+    anchor_idx = -1
+    anchor_byte = 0
+    for idx, val in enumerate(pattern):
+        if val >= 0:
+            anchor_idx = idx
+            anchor_byte = val
+            break
+
+    if anchor_idx < 0:
+        return [0]
+
+    matches: list[int] = []
+    limit = len(data) - pat_len
+    search_pos = anchor_idx
+    anchor_bytes = bytes([anchor_byte])
+
+    while search_pos <= limit + anchor_idx:
+        found_at = data.find(anchor_bytes, search_pos)
+        if found_at < 0:
+            break
+        cand_start = found_at - anchor_idx
+        if cand_start > limit:
+            break
+
+        ok = True
+        for j in range(pat_len):
+            pv = pattern[j]
+            if pv >= 0 and data[cand_start + j] != pv:
+                ok = False
+                break
+        if ok:
+            matches.append(cand_start)
+            if len(matches) >= max_matches:
+                break
+        search_pos = found_at + 1
+
+    return matches
+
+
+def resolve_pattern_target(
+    image: bytes,
+    module_base: int,
+    match_rva: int,
+    spec: PatternSpec,
+) -> int | None:
+    """Compute target virtual address from an AOB match using either Module-Relative or RIP-Relative math."""
+    disp_pos = match_rva + spec.disp_offset
+    if disp_pos < 0 or disp_pos + 4 > len(image):
+        return None
+
+    if spec.mode == "module_relative":
+        # Signed or unsigned 32-bit RVA added to module_base (e.g. `mov rcx, [r14 + rax*8 + RVA]`)
+        (rva_disp,) = struct.unpack_from("<i", image, disp_pos)
+        if rva_disp <= 0:
+            return None
+        return module_base + rva_disp + spec.addr_adjust
+
+    if spec.mode == "rip_relative":
+        (rel_disp,) = struct.unpack_from("<i", image, disp_pos)
+        instr_end = spec.instr_end_offset if spec.instr_end_offset > 0 else (spec.disp_offset + 4)
+        return module_base + match_rva + instr_end + rel_disp + spec.addr_adjust
+
+    return None
+
+
+def parse_pe_sections_from_image(image: bytes) -> list[PeSectionInfo]:
+    """Extract `.text`, `.rdata`, `.data` PE section headers from in-memory module bytes."""
+    sections: list[PeSectionInfo] = []
+    try:
+        if len(image) < 0x400 or image[:2] != b"MZ":
+            return sections
+        (e_lfanew,) = struct.unpack_from("<I", image, 0x3C)
+        if e_lfanew <= 0 or e_lfanew + 0x18 > len(image):
+            return sections
+        if image[e_lfanew : e_lfanew + 4] != b"PE\x00\x00":
+            return sections
+
+        (_, num_sections, _, _, _, size_opt_hdr, _) = struct.unpack_from(
+            "<HHIIIHH", image, e_lfanew + 4
+        )
+        sec_table_off = e_lfanew + 4 + 20 + size_opt_hdr
+        for i in range(min(num_sections, 24)):
+            off = sec_table_off + i * 40
+            if off + 40 > len(image):
+                break
+            raw_name = image[off : off + 8].split(b"\x00", 1)[0].decode("ascii", errors="replace")
+            (vsize, vaddr, _, _, _, _, _, _, chars) = struct.unpack_from("<IIIIIIHHI", image, off + 8)
+            sections.append(
+                PeSectionInfo(
+                    name=raw_name,
+                    virtual_address=vaddr,
+                    virtual_size=vsize,
+                    characteristics=chars,
+                )
+            )
+    except Exception as exc:
+        logger.debug("PE section parse skipped: %s", exc)
+    return sections
+
+
+def decode_ctc_stat(stat_id: int, layer: int, value: int) -> str:
+    """Decode Diablo II Chance-To-Cast `(layer, value)` encoding into human-readable skill & %."""
+    # In D2 ItemStatCost (stats 195..201): `value` = % chance; `layer` packs `(skill_id << 6) | slvl`
+    # (6 bits = 0..63 skill level, upper 10 bits = skill ID)!
+    slvl = layer & 0x3F
+    skill_id = layer >> 6
+    skill_name = CTC_SKILL_NAMES.get(skill_id, f"Skill#{skill_id}")
+    trigger_label = STAT_NAMES.get(stat_id, f"CTC#{stat_id}")
+    return f"{trigger_label}: {value}% 几率施放 {slvl} 级 【{skill_name}】"
+
+
+def format_stat_entry(stat_id: int, layer: int, value: int) -> DecodedStat:
+    """Format a raw `(stat_id, layer, value)` entry into a readable D2R description."""
+    if stat_id in {195, 196, 197, 198, 199, 201} and layer > 0:
+        desc = decode_ctc_stat(stat_id, layer, value)
+        return DecodedStat(stat_id=stat_id, layer=layer, value=value, label=desc)
+
+    base_name = STAT_NAMES.get(stat_id, f"Stat#{stat_id}")
+    if stat_id in {6, 7, 8, 9}:
+        desc = f"{base_name}: {value >> 8} (raw={value})"
+    elif stat_id in {214, 216, 218, 224, 225}:
+        per_lvl = value / 8.0
+        desc = f"{base_name}: +{per_lvl:.3g}/每级 (raw={value})"
+    elif layer != 0:
+        desc = f"{base_name} [layer={layer}]: {value}"
+    else:
+        desc = f"{base_name}: {value}"
+    return DecodedStat(stat_id=stat_id, layer=layer, value=value, label=desc)
+
+
+# ---------------------------------------------------------------------------
+# Reader Helpers Over `ProcessMemoryReader`
+# ---------------------------------------------------------------------------
+
+
+class D2RMemoryAnalyzer:
+    """Safe, crash-proof D2R memory structure inspector working over any `ProcessMemoryReader`."""
+
+    def __init__(self, reader: ProcessMemoryReader) -> None:
+        self.r = reader
+
+    def read_u32(self, addr: int) -> int | None:
+        if not is_valid_user_ptr(addr):
+            return None
+        b = self.r.read_bytes(addr, 4)
+        return struct.unpack("<I", b)[0] if b and len(b) == 4 else None
+
+    def read_i32(self, addr: int) -> int | None:
+        if not is_valid_user_ptr(addr):
+            return None
+        b = self.r.read_bytes(addr, 4)
+        return struct.unpack("<i", b)[0] if b and len(b) == 4 else None
+
+    def read_u64(self, addr: int) -> int | None:
+        if not is_valid_user_ptr(addr):
+            return None
+        b = self.r.read_bytes(addr, 8)
+        return struct.unpack("<Q", b)[0] if b and len(b) == 8 else None
+
+    def is_heap_ptr(self, addr: int) -> bool:
+        """Return True if `addr` is a canonical user pointer OUTSIDE the main `.exe` image."""
+        if not is_valid_user_ptr(addr):
+            return False
+        mod_start = self.r.base_address
+        mod_end = mod_start + self.r.image_size
+        return not (mod_start <= addr < mod_end)
+
+    def validate_client_unit_table(self, table_addr: int) -> tuple[int, dict[int, int]]:
+        """Score a candidate Client `UnitHashTable` address (`5 types * 128 buckets * 8 bytes`)."""
+        type_counts: dict[int, int] = {t: 0 for t in range(5)}
+        if not is_valid_user_ptr(table_addr):
+            return 0, type_counts
+
+        raw = self.r.read_bytes(table_addr, 5 * UNIT_HASH_BUCKETS * 8)
+        if not raw or len(raw) < 5 * UNIT_HASH_BUCKETS * 8:
+            return 0, type_counts
+
+        for utype in range(5):
+            base_off = utype * UNIT_HASH_BUCKETS * 8
+            for b_idx in range(UNIT_HASH_BUCKETS):
+                (ptr,) = struct.unpack_from("<Q", raw, base_off + b_idx * 8)
+                if ptr == 0:
+                    continue
+                if not self.is_heap_ptr(ptr):
+                    continue
+                hdr = self.r.read_bytes(ptr, 16)
+                if not hdr or len(hdr) < 16:
+                    continue
+                u_type, txt_no, u_id, _ = struct.unpack("<IIII", hdr)
+                if u_type == utype and u_id != 0xFFFFFFFF and txt_no < 200_000:
+                    type_counts[utype] += 1
+
+        score = (
+            type_counts[UNIT_PLAYER] * 25
+            + type_counts[UNIT_MONSTER] * 4
+            + type_counts[UNIT_ITEM] * 3
+            + type_counts[UNIT_OBJECT] * 2
+        )
+        return score, type_counts
+
+    def validate_server_pgame(self, pgame_ptr_addr: int) -> tuple[int, int, int, dict[int, int]]:
+        """Dereference `*pgame_ptr_addr -> pGame` and locate/score Server `UnitHashTable` base offset.
+
+        Also auto-scans `pGame + 0x1800..0x3A00` in 0x10 steps if patch 3.4 shifted `0x2230`!
+        Returns `(pGame_addr, players_table_offset, score, type_counts)`.
+        """
+        empty = {t: 0 for t in range(5)}
+        pgame = self.read_u64(pgame_ptr_addr)
+        if pgame is None or not self.is_heap_ptr(pgame):
+            return 0, 0, 0, empty
+
+        # Try known 3.x offset 0x2230 first, then sweep 0x1800..0x3A00 if 0x2230 scores 0
+        candidate_offsets = [OFFSET_PGAME_PLAYERS] + [
+            off for off in range(0x1800, 0x3A00, 0x10) if off != OFFSET_PGAME_PLAYERS
+        ]
+
+        for base_off in candidate_offsets:
+            # Server layout order in pGame: Players(+0x000), Monsters(+0x400), Objects(+0x800), Items(+0xC00), Missiles(+0x1000)
+            server_type_map = {
+                UNIT_PLAYER: base_off + 0x000,
+                UNIT_MONSTER: base_off + 0x400,
+                UNIT_OBJECT: base_off + 0x800,
+                UNIT_ITEM: base_off + 0xC00,
+                UNIT_MISSILE: base_off + 0x1000,
+            }
+            block = self.r.read_bytes(pgame + base_off, 5 * 0x400)
+            if not block or len(block) < 5 * 0x400:
+                if base_off == OFFSET_PGAME_PLAYERS:
+                    continue
+                break
+
+            counts: dict[int, int] = {t: 0 for t in range(5)}
+            invalid_buckets = 0
+            for utype, rel in server_type_map.items():
+                sub_off = rel - base_off
+                for b_idx in range(UNIT_HASH_BUCKETS):
+                    (ptr,) = struct.unpack_from("<Q", block, sub_off + b_idx * 8)
+                    if ptr == 0:
+                        continue
+                    if not self.is_heap_ptr(ptr):
+                        invalid_buckets += 1
+                        if invalid_buckets > 6:
+                            break
+                        continue
+                    hdr = self.r.read_bytes(ptr, 16)
+                    if not hdr or len(hdr) < 16:
+                        continue
+                    u_type, txt_no, u_id, _ = struct.unpack("<IIII", hdr)
+                    if u_type == utype and u_id != 0xFFFFFFFF and txt_no < 200_000:
+                        counts[utype] += 1
+                if invalid_buckets > 6:
+                    break
+
+            if invalid_buckets <= 6 and (counts[UNIT_PLAYER] > 0 or counts[UNIT_MONSTER] > 0):
+                score = (
+                    counts[UNIT_PLAYER] * 30
+                    + counts[UNIT_MONSTER] * 4
+                    + counts[UNIT_ITEM] * 3
+                    + counts[UNIT_OBJECT] * 2
+                )
+                if score >= 25:
+                    return pgame, base_off, score, counts
+
+        return pgame, OFFSET_PGAME_PLAYERS, 0, empty
+
+    def enumerate_units_in_table(
+        self,
+        table_addr: int,
+        expected_type: int,
+        next_offset: int,
+        max_total: int = 2048,
+    ) -> list[tuple[int, int, int, int]]:
+        """Traverse 128 hash buckets safely (max 500 nodes/chain).
+
+        Returns list of `(unit_addr, txt_file_no, unit_id, mode)`.
+        """
+        results: list[tuple[int, int, int, int]] = []
+        visited: set[int] = set()
+
+        raw_buckets = self.r.read_bytes(table_addr, UNIT_HASH_BUCKETS * 8)
+        if not raw_buckets or len(raw_buckets) < UNIT_HASH_BUCKETS * 8:
+            return results
+
+        for b_idx in range(UNIT_HASH_BUCKETS):
+            (curr,) = struct.unpack_from("<Q", raw_buckets, b_idx * 8)
+            steps = 0
+            while curr and self.is_heap_ptr(curr) and steps < MAX_CHAIN_STEPS and len(results) < max_total:
+                if curr in visited:
+                    break
+                visited.add(curr)
+                steps += 1
+
+                snap = self.r.read_bytes(curr, max(0x20, next_offset + 16))
+                if not snap or len(snap) < next_offset + 8:
+                    break
+
+                u_type, txt_no, u_id, u_mode = struct.unpack_from("<IIII", snap, 0x00)
+                if u_type == expected_type and u_id != 0xFFFFFFFF:
+                    results.append((curr, txt_no, u_id, u_mode))
+
+                # Follow linked-list next pointer (with automatic +-0x08 fallback if chain looks shifted)
+                (nxt,) = struct.unpack_from("<Q", snap, next_offset)
+                if nxt != 0 and not self.is_heap_ptr(nxt):
+                    alt_off = OFFSET_CLIENT_NEXT if next_offset == OFFSET_SERVER_NEXT else OFFSET_SERVER_NEXT
+                    if alt_off + 8 <= len(snap):
+                        (alt_nxt,) = struct.unpack_from("<Q", snap, alt_off)
+                        nxt = alt_nxt if self.is_heap_ptr(alt_nxt) else 0
+                curr = nxt
+
+        return results
+
+    def read_player_name(self, unit_addr: int) -> str:
+        """Read player character ASCII/UTF-8 name from `*(unit_addr + 0x10)` (`PlayerData.szName`)."""
+        pdata = self.read_u64(unit_addr + OFFSET_UNIT_DATA)
+        if not pdata or not self.is_heap_ptr(pdata):
+            return ""
+        raw = self.r.read_bytes(pdata, 32)
+        if not raw:
+            return ""
+        nul_split = raw.split(b"\x00", 1)[0]
+        if 1 <= len(nul_split) <= 24 and all(32 <= c < 127 for c in nul_split):
+            return nul_split.decode("ascii", errors="replace")
+        return ""
+
+    def find_unit_inventory(self, unit_addr: int) -> tuple[int, int]:
+        """Locate `(pInventory_addr, offset_on_UnitAny)` using `0x01020304` signature + owner back-ptr."""
+        snap = self.r.read_bytes(unit_addr, 0xE8)
+        if not snap or len(snap) < 0xA0:
+            return 0, 0
+
+        # Check standard +0x90 first, then sweep +0x70..+0xDF (8-byte aligned)
+        probe_order = [OFFSET_UNIT_INVENTORY] + [
+            off for off in range(0x70, 0xE0, 0x08) if off != OFFSET_UNIT_INVENTORY
+        ]
+        for off in probe_order:
+            if off + 8 > len(snap):
+                continue
+            (cand_ptr,) = struct.unpack_from("<Q", snap, off)
+            if not self.is_heap_ptr(cand_ptr):
+                continue
+            inv_hdr = self.r.read_bytes(cand_ptr, 0x48)
+            if not inv_hdr or len(inv_hdr) < 0x30:
+                continue
+            (sig,) = struct.unpack_from("<I", inv_hdr, 0x00)
+            if sig == INVENTORY_MAGIC_SIGNATURE:
+                return cand_ptr, off
+            # Fallback if signature changed: check owner back-pointer at +0x08 or +0x10 pointing to unit_addr
+            for owner_off in (0x08, 0x10):
+                (owner_ptr,) = struct.unpack_from("<Q", inv_hdr, owner_off)
+                if owner_ptr == unit_addr:
+                    return cand_ptr, off
+
+        return 0, 0
+
+    def dump_unit_pointer_neighborhood(self, unit_addr: int) -> list[str]:
+        """Diagnostic dump of all 8-byte aligned heap pointers in `UnitAny + 0x70..0xD0`."""
+        lines: list[str] = []
+        snap = self.r.read_bytes(unit_addr, 0xD8)
+        if not snap or len(snap) < 0xD8:
+            return ["    (无法读取 UnitAny +0x70..+0xD0 内存快照)"]
+
+        for off in range(0x70, 0xD8, 8):
+            (val,) = struct.unpack_from("<Q", snap, off)
+            if not self.is_heap_ptr(val):
+                lines.append(f"    +0x{off:02X}: 0x{val:016X} (non-heap/null)")
+                continue
+            peek = self.r.read_bytes(val, 24)
+            tag = "heap_ptr"
+            if peek and len(peek) >= 16:
+                d0, d1, q1 = struct.unpack_from("<IIQ", peek, 0)
+                if d0 == INVENTORY_MAGIC_SIGNATURE:
+                    tag = "MATCH: Inventory(sig=0x01020304)!"
+                elif q1 == unit_addr:
+                    tag = "owner_backref(==unit_addr)"
+                else:
+                    tag = f"first_dwords=(0x{d0:08X}, 0x{d1:08X})"
+            lines.append(f"    +0x{off:02X}: 0x{val:016X} -> {tag}")
+        return lines
+
+    def read_unit_stats(self, unit_addr: int) -> list[DecodedStat]:
+        """Read & merge `BaseStatArray (+0x30)` and `ExtraStatArray (+0x80)` from `UnitAny.pStatsListEx (+0x88)`."""
+        snap = self.r.read_bytes(unit_addr, 0xC0)
+        if not snap or len(snap) < 0x98:
+            return []
+
+        # Probe +0x88 first, then nearby 8-byte slots if +0x88 is null
+        statlist_ptr = 0
+        for off in (OFFSET_UNIT_STATS, 0x80, 0x90, 0x98):
+            if off + 8 <= len(snap):
+                (cand,) = struct.unpack_from("<Q", snap, off)
+                if self.is_heap_ptr(cand):
+                    # Verify it looks like a StatListEx (has valid stat array at +0x30 or +0x80)
+                    sl_raw = self.r.read_bytes(cand, 0xA0)
+                    if sl_raw and len(sl_raw) >= 0x90:
+                        for arr_off in (OFFSET_STATLIST_EXTRA_ARR, OFFSET_STATLIST_BASE_ARR):
+                            first_ptr, cnt = struct.unpack_from("<QQ", sl_raw, arr_off)
+                            if self.is_heap_ptr(first_ptr) and 0 < cnt <= MAX_STATS_PER_ARRAY:
+                                statlist_ptr = cand
+                                break
+                    if statlist_ptr:
+                        break
+
+        if not statlist_ptr:
+            return []
+
+        sl_raw = self.r.read_bytes(statlist_ptr, 0xA0)
+        if not sl_raw or len(sl_raw) < 0x90:
+            return []
+
+        # Prefer ExtraStatArray (+0x80, includes full item affixes & computed stats), supplemented by Base (+0x30)
+        merged: dict[tuple[int, int], int] = {}
+        for arr_off in (OFFSET_STATLIST_BASE_ARR, OFFSET_STATLIST_EXTRA_ARR):
+            first_ptr, count = struct.unpack_from("<QQ", sl_raw, arr_off)
+            if not self.is_heap_ptr(first_ptr) or count == 0 or count > MAX_STATS_PER_ARRAY:
+                continue
+            entries_raw = self.r.read_bytes(first_ptr, int(count) * 8)
+            if not entries_raw:
+                continue
+            actual = len(entries_raw) // 8
+            for i in range(actual):
+                layer, stat_id, val = struct.unpack_from("<HHi", entries_raw, i * 8)
+                if stat_id < 512:
+                    merged[(stat_id, layer)] = val
+
+        decoded = [format_stat_entry(sid, lay, v) for (sid, lay), v in sorted(merged.items())]
+        return decoded
+
+    def decode_item_unit(self, item_addr: int) -> tuple[DecodedItem | None, int, int, list[int]]:
+        """Decode an Item `UnitAny` (`dwType == 4`).
+
+        Returns `(DecodedItem | None, owner_unit_id, owner_inv_ptr, next_item_candidates)`.
+        """
+        hdr = self.r.read_bytes(item_addr, 0x30)
+        if not hdr or len(hdr) < 0x18:
+            return None, 0xFFFFFFFF, 0, []
+
+        u_type, txt_no, u_id, _ = struct.unpack_from("<IIII", hdr, 0x00)
+        if u_type != UNIT_ITEM:
+            return None, 0xFFFFFFFF, 0, []
+
+        (item_data_ptr,) = struct.unpack_from("<Q", hdr, OFFSET_UNIT_DATA)
+        quality = 0
+        owner_id = 0xFFFFFFFF
+        ilvl = 0
+        body_loc = 0
+        inv_page = 0xFF
+        owner_inv_ptr = 0
+        next_candidates: list[int] = []
+
+        if self.is_heap_ptr(item_data_ptr):
+            idata = self.r.read_bytes(item_data_ptr, 0xA8)
+            if idata and len(idata) >= 0x78:
+                (q_val,) = struct.unpack_from("<I", idata, 0x00)
+                if 1 <= q_val <= 9:
+                    quality = q_val
+                (owner_id,) = struct.unpack_from("<I", idata, 0x0C)
+
+                # ItemLevel is typically at +0x2C (classic/x64) or +0x34
+                for ilvl_off in (0x2C, 0x30, 0x34):
+                    (cand_lvl,) = struct.unpack_from("<I", idata, ilvl_off)
+                    if 1 <= cand_lvl <= 99:
+                        ilvl = cand_lvl
+                        break
+
+                # BodyLoc (0..12) + InvPage (0, 3, 4, 0xFF) sit side-by-side around +0x44..+0x5C in x64
+                for bloc_off in (0x54, 0x58, 0x44, 0x50, 0x48, 0x4C):
+                    if bloc_off + 2 <= len(idata):
+                        b_loc = idata[bloc_off]
+                        i_page = idata[bloc_off + 1]
+                        if b_loc <= 12 and i_page in {0, 1, 2, 3, 4, 0xFF}:
+                            body_loc = b_loc
+                            inv_page = i_page
+                            if 1 <= b_loc <= 12:
+                                break
+
+                # Scan pointer slots +0x58..+0x98 in ItemData for pNodeInv and pNextItem (UnitType==4)
+                for ptr_off in range(0x58, len(idata) - 7, 8):
+                    (p_val,) = struct.unpack_from("<Q", idata, ptr_off)
+                    if not self.is_heap_ptr(p_val) or p_val == item_addr:
+                        continue
+                    target_d0 = self.read_u32(p_val)
+                    if target_d0 == INVENTORY_MAGIC_SIGNATURE and owner_inv_ptr == 0:
+                        owner_inv_ptr = p_val
+                    elif target_d0 == UNIT_ITEM:
+                        next_candidates.append(p_val)
+
+        stats = self.read_unit_stats(item_addr)
+        qty: int | None = None
+        for st in stats:
+            if st.stat_id == 70:
+                qty = st.value
+                break
+
+        item = DecodedItem(
+            unit_addr=item_addr,
+            unit_id=u_id,
+            txt_file_no=txt_no,
+            quality=quality,
+            quality_name=ITEM_QUALITY_NAMES.get(quality, f"Unknown({quality})"),
+            body_loc=body_loc,
+            body_loc_name=BODY_LOC_NAMES.get(body_loc, f"Slot#{body_loc}"),
+            inv_page=inv_page,
+            item_level=ilvl,
+            quantity=qty,
+            stats=stats,
+        )
+        return item, owner_id, owner_inv_ptr, next_candidates
+
+    def collect_inventory_items(
+        self,
+        owner_unit_id: int,
+        inv_addr: int,
+        all_table_items: list[tuple[int, int, int, int]],
+    ) -> list[DecodedItem]:
+        """Collect all items belonging to `owner_unit_id` / `inv_addr` via dual strategy:
+        1. Direct `Inventory -> pFirstItem -> ItemData.pNextItem` linked list walk.
+        2. Cross-check against `UNIT_ITEM (4)` hash buckets matching `OwnerID` or `pNodeInv`.
+        """
+        discovered_addrs: list[int] = []
+        seen: set[int] = set()
+
+        # Path 1: Walk Inventory header pointers -> pFirstItem -> pNextItem
+        if inv_addr and self.is_heap_ptr(inv_addr):
+            inv_raw = self.r.read_bytes(inv_addr, 0x50)
+            if inv_raw and len(inv_raw) >= 0x28:
+                queue: list[int] = []
+                for off in range(0x08, len(inv_raw) - 7, 8):
+                    (ptr,) = struct.unpack_from("<Q", inv_raw, off)
+                    if self.is_heap_ptr(ptr) and self.read_u32(ptr) == UNIT_ITEM:
+                        queue.append(ptr)
+
+                steps = 0
+                while queue and steps < 200:
+                    curr_item = queue.pop(0)
+                    if curr_item in seen:
+                        continue
+                    seen.add(curr_item)
+                    steps += 1
+                    decoded, _, _, nxt_list = self.decode_item_unit(curr_item)
+                    if decoded is not None:
+                        discovered_addrs.append(curr_item)
+                        for nxt in nxt_list:
+                            if nxt not in seen:
+                                queue.append(nxt)
+
+        items_map: dict[int, DecodedItem] = {}
+        for addr in discovered_addrs:
+            dec, _, _, _ = self.decode_item_unit(addr)
+            if dec is not None:
+                items_map[dec.unit_id] = dec
+
+        # Path 2: Sweep global UNIT_ITEM table for any items matching owner_unit_id or inv_addr
+        for item_addr, _, _, _ in all_table_items:
+            if item_addr in seen:
+                continue
+            dec, o_id, o_inv, _ = self.decode_item_unit(item_addr)
+            if dec is None:
+                continue
+            if (owner_unit_id != 0xFFFFFFFF and o_id == owner_unit_id) or (
+                inv_addr != 0 and o_inv == inv_addr
+            ):
+                items_map.setdefault(dec.unit_id, dec)
+
+        return sorted(items_map.values(), key=lambda it: (it.body_loc == 0, it.body_loc, it.unit_id))
+
+
+# ---------------------------------------------------------------------------
+# Win32 Read-Only Implementation (`ctypes`)
+# ---------------------------------------------------------------------------
+
+
+class Win32ProcessMemoryReader:
+    """Strictly read-only Win32 `ReadProcessMemory` + `VirtualQueryEx` reader."""
+
+    PROCESS_QUERY_INFORMATION = 0x0400
+    PROCESS_VM_READ = 0x0010
+    MEM_COMMIT = 0x1000
+    PAGE_NOACCESS = 0x01
+    PAGE_GUARD = 0x100
+
+    def __init__(self, pid: int, handle: int, base_address: int, image_size: int, exe_path: str) -> None:
+        self._pid = pid
+        self._handle = handle
+        self._base_address = base_address
+        self._image_size = image_size
+        self._exe_path = exe_path
+
+    @property
+    def pid(self) -> int:
+        return self._pid
+
+    @property
+    def base_address(self) -> int:
+        return self._base_address
+
+    @property
+    def image_size(self) -> int:
+        return self._image_size
+
+    @property
+    def exe_path(self) -> str:
+        return self._exe_path
+
+    @classmethod
+    def attach_d2r(cls) -> Win32ProcessMemoryReader:
+        """Locate running `D2R.exe` and open with `PROCESS_VM_READ | PROCESS_QUERY_INFORMATION` ONLY."""
+        if not IS_WINDOWS:
+            raise RuntimeError("Win32ProcessMemoryReader is only supported on Windows.")
+
+        import ctypes
+        from ctypes import wintypes
+
+        kernel32 = ctypes.windll.kernel32
+
+        TH32CS_SNAPPROCESS = 0x00000002
+        TH32CS_SNAPMODULE = 0x00000008
+        TH32CS_SNAPMODULE32 = 0x00000010
+        INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
+
+        class PROCESSENTRY32W(ctypes.Structure):
+            _fields_ = [
+                ("dwSize", wintypes.DWORD),
+                ("cntUsage", wintypes.DWORD),
+                ("th32ProcessID", wintypes.DWORD),
+                ("th32DefaultHeapID", ctypes.c_size_t),
+                ("th32ModuleID", wintypes.DWORD),
+                ("cntThreads", wintypes.DWORD),
+                ("th32ParentProcessID", wintypes.DWORD),
+                ("pcPriClassBase", wintypes.LONG),
+                ("dwFlags", wintypes.DWORD),
+                ("szExeFile", wintypes.WCHAR * 260),
+            ]
+
+        class MODULEENTRY32W(ctypes.Structure):
+            _fields_ = [
+                ("dwSize", wintypes.DWORD),
+                ("th32ModuleID", wintypes.DWORD),
+                ("th32ProcessID", wintypes.DWORD),
+                ("GlblcntUsage", wintypes.DWORD),
+                ("ProccntUsage", wintypes.DWORD),
+                ("modBaseAddr", ctypes.POINTER(ctypes.c_byte)),
+                ("modBaseSize", wintypes.DWORD),
+                ("hModule", wintypes.HMODULE),
+                ("szModule", wintypes.WCHAR * 256),
+                ("szExePath", wintypes.WCHAR * 260),
+            ]
+
+        kernel32.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
+        kernel32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        kernel32.CloseHandle.restype = wintypes.BOOL
+
+        snap = kernel32.CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)
+        if not snap or snap == INVALID_HANDLE_VALUE:
+            raise RuntimeError("CreateToolhelp32Snapshot(PROCESS) failed")
+
+        target_pid = 0
+        try:
+            pe = PROCESSENTRY32W()
+            pe.dwSize = ctypes.sizeof(PROCESSENTRY32W)
+            if kernel32.Process32FirstW(snap, ctypes.byref(pe)):
+                while True:
+                    name_low = pe.szExeFile.lower()
+                    if name_low in {"d2r.exe", "diablo ii resurrected.exe"}:
+                        target_pid = int(pe.th32ProcessID)
+                        break
+                    if not kernel32.Process32NextW(snap, ctypes.byref(pe)):
+                        break
+        finally:
+            kernel32.CloseHandle(snap)
+
+        if target_pid == 0:
+            raise LookupError("未检测到正在运行的 D2R.exe 进程（请先启动游戏并进入角色场景）")
+
+        # STRICT READ-ONLY ACCESS FLAGS!
+        access = cls.PROCESS_VM_READ | cls.PROCESS_QUERY_INFORMATION
+        kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        kernel32.OpenProcess.restype = wintypes.HANDLE
+        proc_handle = kernel32.OpenProcess(access, False, target_pid)
+        if not proc_handle:
+            err_code = ctypes.GetLastError()
+            raise PermissionError(
+                f"OpenProcess(READ_ONLY) 失败 (PID={target_pid}, WinError={err_code}) —— 若 D2R 以管理员运行，请右键以管理员身份运行本工具"
+            )
+
+        # Locate D2R.exe main module base & SizeOfImage
+        mod_base = 0
+        mod_size = 0
+        exe_path = ""
+        mod_snap = kernel32.CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, target_pid)
+        if mod_snap and mod_snap != INVALID_HANDLE_VALUE:
+            try:
+                me = MODULEENTRY32W()
+                me.dwSize = ctypes.sizeof(MODULEENTRY32W)
+                if kernel32.Module32FirstW(mod_snap, ctypes.byref(me)):
+                    while True:
+                        if me.szModule.lower() in {"d2r.exe", "diablo ii resurrected.exe"} or mod_base == 0:
+                            mod_base = ctypes.cast(me.modBaseAddr, ctypes.c_void_p).value or 0
+                            mod_size = int(me.modBaseSize)
+                            exe_path = me.szExePath
+                            if me.szModule.lower() == "d2r.exe":
+                                break
+                        if not kernel32.Module32NextW(mod_snap, ctypes.byref(me)):
+                            break
+            finally:
+                kernel32.CloseHandle(mod_snap)
+
+        # Query full disk image path if needed
+        if not exe_path and hasattr(kernel32, "QueryFullProcessImageNameW"):
+            buf = ctypes.create_unicode_buffer(4096)
+            sz = wintypes.DWORD(4096)
+            if kernel32.QueryFullProcessImageNameW(proc_handle, 0, buf, ctypes.byref(sz)):
+                exe_path = buf.value
+
+        if mod_base == 0 or mod_size == 0:
+            kernel32.CloseHandle(proc_handle)
+            raise RuntimeError(f"无法获取 D2R.exe 主模块基址 (PID={target_pid})")
+
+        return cls(
+            pid=target_pid,
+            handle=int(proc_handle),
+            base_address=mod_base,
+            image_size=mod_size,
+            exe_path=exe_path,
+        )
+
+    def read_bytes(self, address: int, size: int) -> bytes | None:
+        if not self._handle or size <= 0 or not is_valid_user_ptr(address):
+            return None
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            kernel32 = ctypes.windll.kernel32
+            kernel32.ReadProcessMemory.argtypes = [
+                wintypes.HANDLE,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_size_t,
+                ctypes.POINTER(ctypes.c_size_t),
+            ]
+            kernel32.ReadProcessMemory.restype = wintypes.BOOL
+
+            buf = ctypes.create_string_buffer(size)
+            bytes_read = ctypes.c_size_t(0)
+            ok = kernel32.ReadProcessMemory(
+                wintypes.HANDLE(self._handle),
+                ctypes.c_void_p(address),
+                buf,
+                size,
+                ctypes.byref(bytes_read),
+            )
+            if not ok or bytes_read.value == 0:
+                return None
+            return buf.raw[: bytes_read.value]
+        except Exception:
+            return None
+
+    def read_module_image(self) -> tuple[bytes, int]:
+        """Read readable committed pages of `D2R.exe` module image via `VirtualQueryEx`."""
+        import ctypes
+        from ctypes import wintypes
+
+        class MEMORY_BASIC_INFORMATION(ctypes.Structure):
+            _fields_ = [
+                ("BaseAddress", ctypes.c_void_p),
+                ("AllocationBase", ctypes.c_void_p),
+                ("AllocationProtect", wintypes.DWORD),
+                ("PartitionId", wintypes.WORD),
+                ("RegionSize", ctypes.c_size_t),
+                ("State", wintypes.DWORD),
+                ("Protect", wintypes.DWORD),
+                ("Type", wintypes.DWORD),
+            ]
+
+        kernel32 = ctypes.windll.kernel32
+        kernel32.VirtualQueryEx.argtypes = [
+            wintypes.HANDLE,
+            ctypes.c_void_p,
+            ctypes.POINTER(MEMORY_BASIC_INFORMATION),
+            ctypes.c_size_t,
+        ]
+        kernel32.VirtualQueryEx.restype = ctypes.c_size_t
+
+        image = bytearray(self._image_size)
+        mod_start = self._base_address
+        mod_end = mod_start + self._image_size
+        curr = mod_start
+        total_read = 0
+
+        while curr < mod_end:
+            mbi = MEMORY_BASIC_INFORMATION()
+            q = kernel32.VirtualQueryEx(
+                wintypes.HANDLE(self._handle),
+                ctypes.c_void_p(curr),
+                ctypes.byref(mbi),
+                ctypes.sizeof(MEMORY_BASIC_INFORMATION),
+            )
+            if q == 0:
+                curr += 0x1000
+                continue
+
+            reg_base = mbi.BaseAddress or curr
+            reg_start = max(curr, reg_base)
+            reg_end = min(mod_end, reg_base + int(mbi.RegionSize))
+            protect = int(mbi.Protect)
+            readable = (
+                int(mbi.State) == self.MEM_COMMIT
+                and (protect & self.PAGE_NOACCESS) == 0
+                and (protect & self.PAGE_GUARD) == 0
+                and (protect & 0xFF) != 0
+            )
+            if readable and reg_end > reg_start:
+                # Read in 64KB chunks for speed, falling back to 4KB pages if a boundary fails
+                chunk_size = 0x10000
+                pos = reg_start
+                while pos < reg_end:
+                    step = min(chunk_size, reg_end - pos)
+                    chunk = self.read_bytes(pos, step)
+                    if chunk:
+                        off = pos - mod_start
+                        image[off : off + len(chunk)] = chunk
+                        total_read += len(chunk)
+                    elif step > 0x1000:
+                        for page in range(pos, pos + step, 0x1000):
+                            p_step = min(0x1000, reg_end - page)
+                            p_chunk = self.read_bytes(page, p_step)
+                            if p_chunk:
+                                off = page - mod_start
+                                image[off : off + len(p_chunk)] = p_chunk
+                                total_read += len(p_chunk)
+                    pos += step
+
+            next_addr = reg_base + int(mbi.RegionSize)
+            curr = next_addr if next_addr > curr else (curr + 0x1000)
+
+        return bytes(image), total_read
+
+    def close(self) -> None:
+        if self._handle and IS_WINDOWS:
+            try:
+                import ctypes
+
+                ctypes.windll.kernel32.CloseHandle(self._handle)
+            except Exception:
+                pass
+            self._handle = 0
+
+
+def query_pe_file_fingerprint(exe_path: str) -> tuple[str, str]:
+    """Return `(file_version_string, sha256_hex)` for `D2R.exe` on disk."""
+    if not exe_path:
+        return ("unknown", "unknown")
+    p = Path(exe_path)
+    if not p.is_file():
+        return ("file_not_found", "unknown")
+
+    # Stream SHA-256 in 1MB chunks so a ~45MB D2R.exe hashes in <80ms
+    sha = hashlib.sha256()
+    try:
+        with p.open("rb") as fp:
+            while True:
+                blk = fp.read(1024 * 1024)
+                if not blk:
+                    break
+                sha.update(blk)
+        sha_hex = sha.hexdigest()
+    except Exception as exc:
+        sha_hex = f"hash_error({exc})"
+
+    file_ver = "unknown"
+    if IS_WINDOWS:
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            ver_dll = ctypes.windll.version
+            sz = ver_dll.GetFileVersionInfoSizeW(str(p), None)
+            if sz > 0:
+                buf = ctypes.create_string_buffer(sz)
+                if ver_dll.GetFileVersionInfoW(str(p), 0, sz, buf):
+                    val_ptr = ctypes.c_void_p()
+                    val_len = wintypes.UINT(0)
+                    if ver_dll.VerQueryValueW(buf, "\\", ctypes.byref(val_ptr), ctypes.byref(val_len)):
+
+                        class VS_FIXEDFILEINFO(ctypes.Structure):
+                            _fields_ = [
+                                ("dwSignature", wintypes.DWORD),
+                                ("dwStrucVersion", wintypes.DWORD),
+                                ("dwFileVersionMS", wintypes.DWORD),
+                                ("dwFileVersionLS", wintypes.DWORD),
+                            ]
+
+                        ffi = ctypes.cast(val_ptr, ctypes.POINTER(VS_FIXEDFILEINFO)).contents
+                        if ffi.dwSignature == 0xFEEF04BD:
+                            v1 = (ffi.dwFileVersionMS >> 16) & 0xFFFF
+                            v2 = ffi.dwFileVersionMS & 0xFFFF
+                            v3 = (ffi.dwFileVersionLS >> 16) & 0xFFFF
+                            v4 = ffi.dwFileVersionLS & 0xFFFF
+                            file_ver = f"{v1}.{v2}.{v3}.{v4}"
+        except Exception:
+            pass
+
+    return file_ver, sha_hex
+
+
+# ---------------------------------------------------------------------------
+# End-to-End 4-Stage Diagnostic Runner
+# ---------------------------------------------------------------------------
+
+
+def run_memory_probe_with_reader(
+    reader: ProcessMemoryReader,
+    log_path: Path,
+    file_version: str = "unknown",
+    sha256_hex: str = "unknown",
+) -> ProbeSummary:
+    """Execute the 4-stage read-only probe against `reader` and write `memory_probe.log`."""
+    t0 = time.perf_counter()
+    now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    lines: list[str] = []
+    analyzer = D2RMemoryAnalyzer(reader)
+
+    lines.append("================================================================================")
+    lines.append("  D2R ClownRadar — Phase 2A 离线只读内存探针报告 (Read-Only Memory Probe)")
+    lines.append(f"  生成时间 (Timestamp) : {now_str}")
+    lines.append("  访问模式 (Access)    : STRICT READ-ONLY (PROCESS_VM_READ | PROCESS_QUERY_INFORMATION)")
+    lines.append("================================================================================")
+    lines.append("")
+
+    # --- STEP 1: Process & Module Fingerprint ---
+    lines.append("[第 1 步：进程与模块指纹采集]")
+    lines.append(f"  PID           : {reader.pid}")
+    lines.append(f"  BaseAddress   : 0x{reader.base_address:016X}")
+    lines.append(f"  SizeOfImage   : 0x{reader.image_size:08X} ({reader.image_size / (1024 * 1024):.2f} MB)")
+    lines.append(f"  ExePath       : {reader.exe_path or '(unknown)'}")
+    lines.append(f"  FileVersion   : {file_version}")
+    lines.append(f"  SHA-256       : {sha256_hex}")
+
+    image_bytes, readable_bytes = reader.read_module_image()
+    sections = parse_pe_sections_from_image(image_bytes)
+    lines.append(f"  ReadableBytes : 0x{readable_bytes:08X} ({readable_bytes / (1024 * 1024):.2f} MB)")
+    if sections:
+        lines.append("  PE 区段列表 (Sections):")
+        for sec in sections[:8]:
+            lines.append(
+                f"    - {sec.name:<8} RVA=0x{sec.virtual_address:08X}  VirtualSize=0x{sec.virtual_size:08X}  Chars=0x{sec.characteristics:08X}"
+            )
+    lines.append("")
+
+    # Restrict AOB scanning primarily to `.text` executable section if identified, else full image
+    scan_buf = image_bytes
+    scan_base_rva = 0
+    for sec in sections:
+        if sec.name == ".text" and sec.virtual_address + sec.virtual_size <= len(image_bytes):
+            scan_buf = image_bytes[sec.virtual_address : sec.virtual_address + sec.virtual_size]
+            scan_base_rva = sec.virtual_address
+            break
+
+    # --- STEP 2: Multi-Candidate AOB Pattern Scan ---
+    lines.append("[第 2 步：多候选特征码扫描定位 (Client UnitHashTable + Offline Server pGame)]")
+    best_client_table = 0
+    best_client_score = 0
+    best_client_name = ""
+
+    best_pgame_addr = 0
+    best_pgame_players_off = OFFSET_PGAME_PLAYERS
+    best_pgame_score = 0
+    best_pgame_name = ""
+
+    any_raw_signature_matched = False
+
+    for spec in CANDIDATE_PATTERNS:
+        pat = parse_ida_pattern(spec.signature)
+        rel_hits = scan_pattern_offsets(scan_buf, pat, max_matches=24)
+        rva_hits = [scan_base_rva + h for h in rel_hits]
+
+        if not rva_hits:
+            lines.append(f"  [MISS] {spec.name:<32} ({spec.mode}) | sig='{spec.signature}'")
+            continue
+
+        any_raw_signature_matched = True
+        lines.append(
+            f"  [HIT ] {spec.name:<32} ({spec.mode}) | matches={len(rva_hits)} | first_RVA=0x{rva_hits[0]:08X}"
+        )
+
+        for rva in rva_hits[:12]:
+            target = resolve_pattern_target(image_bytes, reader.base_address, rva, spec)
+            if target is None:
+                continue
+
+            if spec.category == "client_unit_table":
+                score, counts = analyzer.validate_client_unit_table(target)
+                lines.append(
+                    f"         -> instr=0x{reader.base_address + rva:016X} => ClientTable=0x{target:016X} "
+                    f"| valid_score={score} (P={counts[0]}, M={counts[1]}, O={counts[2]}, Mis={counts[3]}, I={counts[4]})"
+                )
+                # Accept either validated active table OR unique 1-match structural address (when in lobby/menu)
+                if score > best_client_score or (best_client_table == 0 and len(rva_hits) == 1):
+                    best_client_score = score
+                    best_client_table = target
+                    best_client_name = spec.name
+
+            elif spec.category == "server_pgame":
+                pgame_val, p_off, score, counts = analyzer.validate_server_pgame(target)
+                lines.append(
+                    f"         -> instr=0x{reader.base_address + rva:016X} => ppGame=0x{target:016X} (*ppGame=0x{pgame_val:016X}) "
+                    f"| table_off=+0x{p_off:04X} | valid_score={score} (P={counts[0]}, M={counts[1]}, O={counts[2]}, I={counts[4]})"
+                )
+                if score > best_pgame_score:
+                    best_pgame_score = score
+                    best_pgame_addr = pgame_val
+                    best_pgame_players_off = p_off
+                    best_pgame_name = spec.name
+
+    pattern_hit = (best_client_table != 0) or (best_pgame_addr != 0 and best_pgame_score > 0)
+    if not pattern_hit:
+        lines.append("")
+        lines.append("  >>> [PATTERN_MISS] 所有预设特征码均未定位到有效单位表！ <<<")
+        if not any_raw_signature_matched:
+            lines.append("  诊断建议：3.4.95032 编译器指令序列发生变化，请把上方 SHA-256 与 PE 区段信息发给碳哥更新特征码。")
+        else:
+            lines.append("  诊断建议：特征码指令本身已命中，但当前可能停留在角色选择大厅（尚未进入单机地图场景，故 pGame 为空）。")
+    else:
+        lines.append("")
+        lines.append("  [锁定结果 Summary]")
+        lines.append(
+            f"    Client UnitHashTable : 0x{best_client_table:016X} (via {best_client_name or 'N/A'}, score={best_client_score})"
+        )
+        lines.append(
+            f"    Server pGame         : 0x{best_pgame_addr:016X} (via {best_pgame_name or 'N/A'}, units_off=+0x{best_pgame_players_off:04X}, score={best_pgame_score})"
+        )
+    lines.append("")
+
+    # --- STEP 3: Traverse Unit Tables for Target A (Bow Ammo) & Target B (Valkyrie Gear) ---
+    arrow_quantities: list[tuple[str, int]] = []
+    valkyrie_reports: list[ValkyrieReport] = []
+
+    table_sources: list[tuple[str, int, int, int, int]] = []
+    # Prefer Server pGame first (authoritative for Valkyrie & single-player quantities!), then Client table
+    if best_pgame_addr and best_pgame_score > 0:
+        table_sources.append(
+            (
+                "Server (pGame 单机权威服务端表)",
+                best_pgame_addr + best_pgame_players_off + 0x000,
+                best_pgame_addr + best_pgame_players_off + 0x400,
+                best_pgame_addr + best_pgame_players_off + 0xC00,
+                OFFSET_SERVER_NEXT,
+            )
+        )
+    if best_client_table:
+        table_sources.append(
+            (
+                "Client (UnitHashTable 客户端渲染表)",
+                best_client_table + UNIT_PLAYER * 0x400,
+                best_client_table + UNIT_MONSTER * 0x400,
+                best_client_table + UNIT_ITEM * 0x400,
+                OFFSET_CLIENT_NEXT,
+            )
+        )
+
+    lines.append("[第 3 步：遍历单位表 — 目标 A（主角弓箭弹药） & 目标 B（八卦女武神装备）]")
+    if not table_sources:
+        lines.append("  (因第 2 步未锁定活跃游戏内单位表，跳过第 3 步遍历。请确认已进入单机游戏地图而非人物大厅！)")
+
+    for src_label, players_tbl, monsters_tbl, items_tbl, next_off in table_sources:
+        lines.append("")
+        lines.append(f"  ==================== 数据源: {src_label} ====================")
+        players = analyzer.enumerate_units_in_table(players_tbl, UNIT_PLAYER, next_off, max_total=32)
+        monsters = analyzer.enumerate_units_in_table(monsters_tbl, UNIT_MONSTER, next_off, max_total=1024)
+        all_items = analyzer.enumerate_units_in_table(items_tbl, UNIT_ITEM, next_off, max_total=2048)
+
+        lines.append(
+            f"  活跃单位统计: Players={len(players)} | Monsters={len(monsters)} | Items={len(all_items)}"
+        )
+
+        # --- Target A: Player Bow Ammo ---
+        lines.append("")
+        lines.append("  --- [目标 A：主角装备与弓箭弹药探测] ---")
+        if not players:
+            lines.append("  未在此表中找到 Player 单位（可能尚未进入游戏场景）。")
+        for p_addr, p_class, p_uid, p_mode in players:
+            p_name = analyzer.read_player_name(p_addr) or f"Player#{p_uid}"
+            cls_label = PLAYER_CLASS_NAMES.get(p_class, f"Class#{p_class}")
+            inv_addr, inv_off = analyzer.find_unit_inventory(p_addr)
+            lines.append(
+                f"  主角: {p_name} | 职业={cls_label} | UnitID={p_uid} | Addr=0x{p_addr:016X} | Mode={p_mode}"
+            )
+            if inv_addr == 0:
+                lines.append("  [!] 未在标准偏移找到合法 pInventory(0x01020304)，启动 +0x70..+0xD0 偏移自检扫描：")
+                lines.extend(analyzer.dump_unit_pointer_neighborhood(p_addr))
+                continue
+
+            lines.append(f"  pInventory: 0x{inv_addr:016X} (命中偏移 UnitAny+0x{inv_off:02X})")
+            p_items = analyzer.collect_inventory_items(p_uid, inv_addr, all_items)
+            equipped_items = [it for it in p_items if 1 <= it.body_loc <= 12]
+            quiver_items = [it for it in p_items if it.quantity is not None]
+
+            lines.append(
+                f"  关联物品总数: {len(p_items)} 件（其中身上穿戴 {len(equipped_items)} 件，含数量 Stat#70 弹药/投掷物 {len(quiver_items)} 件）"
+            )
+            if quiver_items:
+                for q_it in quiver_items:
+                    loc_tag = q_it.body_loc_name
+                    lines.append(
+                        f"    >>> [弹药/数量命中] {loc_tag} | txtFileNo={q_it.txt_file_no} | 品质={q_it.quality_name} "
+                        f"| 剩余数量 (Stat#70 Quantity) = 【 {q_it.quantity} 】"
+                    )
+                    if 1 <= q_it.body_loc <= 12:
+                        rec = (f"{src_label.split()[0]}:{loc_tag.split()[0]}", int(q_it.quantity or 0))
+                        if rec not in arrow_quantities:
+                            arrow_quantities.append(rec)
+            else:
+                lines.append("    (当前未检出带 Stat#70 Quantity 的箭袋/投掷物；下面列出已穿戴武器槽辅助核对)")
+
+            for eq in equipped_items:
+                stat_preview = ", ".join(s.label for s in eq.stats[:5])
+                lines.append(
+                    f"    - [穿戴] {eq.body_loc_name:<26} | txt={eq.txt_file_no:<4} | {eq.quality_name:<16} | ilvl={eq.item_level} | {stat_preview}"
+                )
+
+        # --- Target B: Valkyrie & Inventory-Bearing Summons ---
+        lines.append("")
+        lines.append("  --- [目标 B：八卦女武神 (Valkyrie) 与带装备召唤物/佣兵探测] ---")
+        found_special_monsters = 0
+        for m_addr, m_txt, m_uid, _ in monsters:
+            inv_addr, inv_off = analyzer.find_unit_inventory(m_addr)
+            is_valk_id = m_txt == TXT_VALKYRIE
+            if not is_valk_id and inv_addr == 0:
+                continue
+
+            m_items = analyzer.collect_inventory_items(m_uid, inv_addr, all_items)
+            # Filter out regular monsters unless txtFileNo==357 or it genuinely owns items / known summon txt
+            if not is_valk_id and not m_items and m_txt not in KNOWN_SUMMON_OR_MERC_TXT:
+                continue
+
+            found_special_monsters += 1
+            m_label = KNOWN_SUMMON_OR_MERC_TXT.get(m_txt, f"SpecialMonster(txtFileNo={m_txt})")
+            m_stats = analyzer.read_unit_stats(m_addr)
+            hp_val = next((s.value >> 8 for s in m_stats if s.stat_id == 6), None)
+            max_hp_val = next((s.value >> 8 for s in m_stats if s.stat_id == 7), None)
+
+            rep = ValkyrieReport(
+                source_table=src_label,
+                unit_addr=m_addr,
+                unit_id=m_uid,
+                txt_file_no=m_txt,
+                monster_label=m_label,
+                inventory_addr=inv_addr,
+                inventory_offset_used=inv_off,
+                hp=hp_val,
+                max_hp=max_hp_val,
+                items=m_items,
+            )
+            if is_valk_id or "Valkyrie" in m_label or m_items:
+                valkyrie_reports.append(rep)
+
+            hp_str = f"{hp_val}/{max_hp_val}" if hp_val is not None and max_hp_val is not None else "N/A"
+            lines.append(
+                f"  ★ 命中特殊单位: 【{m_label}】 | txtFileNo={m_txt} | UnitID={m_uid} | Addr=0x{m_addr:016X} | HP={hp_str}"
+            )
+            lines.append(
+                f"    pInventory=0x{inv_addr:016X} (offset=+0x{inv_off:02X}) | 检出挂载装备数={len(m_items)} 件"
+            )
+            if not m_items:
+                if "Client" in src_label:
+                    lines.append(
+                        "    (注：Client 客户端表通常不同步女武神隐藏黄装实体，请以 Server pGame 表上方的完整装备清单为准！)"
+                    )
+                else:
+                    lines.append("    (未遍历到装备节点，打印该单位 +0x70..+0xD0 指针邻域供核对：)")
+                    lines.extend(analyzer.dump_unit_pointer_neighborhood(m_addr))
+            else:
+                for idx, vit in enumerate(m_items, start=1):
+                    lines.append(
+                        f"    [{idx}] 部位={vit.body_loc_name} | 底材 txtFileNo={vit.txt_file_no} "
+                        f"| 品质={vit.quality_name} | ilvl={vit.item_level} | ItemUnit=0x{vit.unit_addr:016X}"
+                    )
+                    if not vit.stats:
+                        lines.append("        (无可读 StatList 词缀)")
+                    for st in vit.stats:
+                        lines.append(
+                            f"        • {st.label:<56} [raw: stat_id={st.stat_id}, layer={st.layer}, val={st.value}]"
+                        )
+
+        if found_special_monsters == 0:
+            lines.append("  (当前怪物列表中未发现女武神 txtFileNo=357 或携带 pInventory 的召唤物/佣兵；请确认已在城外或城内召唤出女武神！)")
+
+    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+
+    # --- Prepend Quick Executive Summary Block at Top ---
+    valk_only = [r for r in valkyrie_reports if r.txt_file_no == TXT_VALKYRIE and r.items]
+    best_valk_items = max((len(r.items) for r in valk_only), default=0)
+    if best_valk_items == 0:
+        best_valk_items = max((len(r.items) for r in valkyrie_reports), default=0)
+
+    ammo_summary = (
+        ", ".join(f"{slot}={qty}" for slot, qty in arrow_quantities)
+        if arrow_quantities
+        else "未检出已装备箭袋数量"
+    )
+
+    summary_header = [
+        "[探测快速摘要 Executive Summary]",
+        f"  总耗时 (Elapsed)      : {elapsed_ms:.1f} ms",
+        f"  特征码命中 (Patterns) : {'YES (成功锁定单位表!)' if pattern_hit else 'NO ([PATTERN_MISS])'}",
+        f"  主角弓箭弹药 (Ammo)   : {ammo_summary}",
+        f"  特殊召唤/女武神单位   : 检出 {len(valkyrie_reports)} 个记录（最高单只挂载装备 {best_valk_items} 件）",
+        "",
+    ]
+
+    final_output = "\n".join(lines[:6] + summary_header + lines[6:]) + "\n"
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    log_path.write_text(final_output, encoding="utf-8")
+    logger.info("Memory probe finished in %.1f ms -> %s", elapsed_ms, log_path)
+
+    if not pattern_hit:
+        short_msg = "特征码未命中或尚未进入单机地图，详情已写入 memory_probe.log"
+    else:
+        ammo_num = arrow_quantities[0][1] if arrow_quantities else None
+        ammo_part = f"箭矢={ammo_num}支" if ammo_num is not None else "未穿箭袋"
+        short_msg = f"命中单位表！{ammo_part} | 召唤物装备={best_valk_items}件"
+
+    return ProbeSummary(
+        success=True,
+        pattern_hit=pattern_hit,
+        short_message=short_msg,
+        log_path=log_path,
+        arrow_quantities=arrow_quantities,
+        valkyrie_count=len(valkyrie_reports),
+        valkyrie_item_count=best_valk_items,
+    )
+
+
+def get_memory_probe_log_path(base_dir: Path | None = None) -> Path:
+    return (base_dir or get_app_dir()) / "memory_probe.log"
+
+
+def execute_live_d2r_memory_probe(base_dir: Path | None = None) -> ProbeSummary:
+    """Attach to live `D2R.exe` on Windows in strict read-only mode and generate `memory_probe.log`."""
+    log_path = get_memory_probe_log_path(base_dir)
+    now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+    if not IS_WINDOWS:
+        msg = "当前为非 Windows 系统（macOS/Linux 开发环境），实机内存读取仅在 Windows 版 D2R.exe 下运行。"
+        log_path.write_text(
+            f"[{now_str}] [SKIP_NON_WINDOWS] {msg}\n",
+            encoding="utf-8",
+        )
+        return ProbeSummary(
+            success=False,
+            pattern_hit=False,
+            short_message=msg,
+            log_path=log_path,
+        )
+
+    reader: Win32ProcessMemoryReader | None = None
+    try:
+        reader = Win32ProcessMemoryReader.attach_d2r()
+        file_ver, sha_hex = query_pe_file_fingerprint(reader.exe_path)
+        return run_memory_probe_with_reader(
+            reader=reader,
+            log_path=log_path,
+            file_version=file_ver,
+            sha256_hex=sha_hex,
+        )
+    except Exception as exc:
+        logger.warning("D2R memory probe failed: %s", exc)
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        log_path.write_text(
+            "================================================================================\n"
+            "  D2R ClownRadar — Phase 2A 离线只读内存探针 (未连接/出错)\n"
+            f"  时间: {now_str}\n"
+            "================================================================================\n\n"
+            f"错误原因: {exc}\n\n"
+            "排查提示:\n"
+            "  1. 请确认《暗黑破坏神2：重制版》(D2R.exe) 已启动，且角色已进入单机游戏地图。\n"
+            "  2. 若 D2R 以管理员权限运行，请右键 D2R-ClownRadar.exe 选择「以管理员身份运行」。\n",
+            encoding="utf-8",
+        )
+        return ProbeSummary(
+            success=False,
+            pattern_hit=False,
+            short_message=str(exc),
+            log_path=log_path,
+        )
+    finally:
+        if reader is not None:
+            reader.close()

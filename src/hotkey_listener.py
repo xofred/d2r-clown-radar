@@ -1,4 +1,4 @@
-"""Global keyboard hotkey listener (`pynput`) for `F9` appraisal & `Esc` card dismiss."""
+"""Global keyboard hotkey listener (`pynput`) for `F9` appraisal, optional `F10` memory probe, & `Esc` dismiss."""
 
 from __future__ import annotations
 
@@ -41,7 +41,6 @@ def normalize_key_token(key: keyboard.Key | keyboard.KeyCode | None) -> str | No
     if isinstance(key, keyboard.KeyCode):
         if key.char:
             return key.char.lower()
-        # Windows Virtual-Key fallback when Ctrl/Alt modifier suppresses `.char`
         if key.vk is not None:
             vk = int(key.vk)
             if 0x30 <= vk <= 0x39 or 0x41 <= vk <= 0x5A:
@@ -70,21 +69,32 @@ def parse_hotkey_spec(spec: str) -> tuple[frozenset[str], str]:
 
 
 class GlobalHotkeyListener:
-    """Non-suppressing global keyboard listener (`F9` trigger + `Esc` dismiss)."""
+    """Non-suppressing global keyboard listener (`F9` appraisal + optional `F10` memory probe + `Esc` dismiss)."""
 
     def __init__(
         self,
         hotkey_spec: str,
         on_trigger: Callable[[str], None],
         on_escape: Callable[[], None],
+        probe_hotkey_spec: str = "f10",
+        probe_enabled: bool = False,
+        on_probe_trigger: Callable[[str], None] | None = None,
     ) -> None:
         self._on_trigger = on_trigger
         self._on_escape = on_escape
+        self._on_probe_trigger = on_probe_trigger
         self._lock = threading.Lock()
+
         self._required_mods, self._target_key = parse_hotkey_spec(hotkey_spec)
         self._hotkey_spec = hotkey_spec
-        self._pressed_mods: set[str] = set()
         self._target_held: bool = False
+
+        self._probe_mods, self._probe_key = parse_hotkey_spec(probe_hotkey_spec)
+        self._probe_spec = probe_hotkey_spec
+        self._probe_enabled = probe_enabled
+        self._probe_held: bool = False
+
+        self._pressed_mods: set[str] = set()
         self._listener: keyboard.Listener | None = None
 
     def update_hotkey(self, hotkey_spec: str) -> None:
@@ -94,6 +104,14 @@ class GlobalHotkeyListener:
             self._target_held = False
         logger.info("Global keyboard hotkey updated to '%s'", hotkey_spec)
 
+    def update_probe_hotkey(self, probe_spec: str, enabled: bool) -> None:
+        with self._lock:
+            self._probe_mods, self._probe_key = parse_hotkey_spec(probe_spec)
+            self._probe_spec = probe_spec
+            self._probe_enabled = enabled
+            self._probe_held = False
+        logger.info("Memory probe hotkey updated to '%s' (enabled=%s)", probe_spec, enabled)
+
     def start(self) -> None:
         if self._listener is not None:
             return
@@ -101,11 +119,16 @@ class GlobalHotkeyListener:
             self._listener = keyboard.Listener(
                 on_press=self._handle_press,
                 on_release=self._handle_release,
-                suppress=False,  # Never block keys from reaching Diablo II: Resurrected!
+                suppress=False,
             )
             self._listener.daemon = True
             self._listener.start()
-            logger.info("Global keyboard hotkey listener started (hotkey='%s', Esc=dismiss)", self._hotkey_spec)
+            logger.info(
+                "Global keyboard hotkey listener started (appraise='%s', probe='%s'[enabled=%s], Esc=dismiss)",
+                self._hotkey_spec,
+                self._probe_spec,
+                self._probe_enabled,
+            )
         except Exception as exc:
             logger.warning("Failed to start global keyboard listener: %s", exc)
             self._listener = None
@@ -129,7 +152,9 @@ class GlobalHotkeyListener:
             self._on_escape()
             return
 
-        fire_label: str | None = None
+        fire_appraise: str | None = None
+        fire_probe: str | None = None
+
         with self._lock:
             if token in {"ctrl", "alt", "shift", "cmd"}:
                 self._pressed_mods.add(token)
@@ -138,11 +163,24 @@ class GlobalHotkeyListener:
             if token == self._target_key and not self._target_held:
                 if self._required_mods.issubset(self._pressed_mods):
                     self._target_held = True
-                    fire_label = f"keyboard:{self._hotkey_spec.upper()}"
+                    fire_appraise = f"keyboard:{self._hotkey_spec.upper()}"
 
-        if fire_label:
-            logger.info("Keyboard hotkey triggered via %s", fire_label)
-            self._on_trigger(fire_label)
+            if (
+                self._probe_enabled
+                and self._on_probe_trigger is not None
+                and token == self._probe_key
+                and not self._probe_held
+            ):
+                if self._probe_mods.issubset(self._pressed_mods):
+                    self._probe_held = True
+                    fire_probe = f"keyboard:{self._probe_spec.upper()}"
+
+        if fire_appraise:
+            logger.info("Keyboard appraisal hotkey triggered via %s", fire_appraise)
+            self._on_trigger(fire_appraise)
+        elif fire_probe and self._on_probe_trigger is not None:
+            logger.info("Memory probe hotkey triggered via %s", fire_probe)
+            self._on_probe_trigger(fire_probe)
 
     def _handle_release(self, key: keyboard.Key | keyboard.KeyCode | None) -> None:
         token = normalize_key_token(key)
@@ -151,5 +189,7 @@ class GlobalHotkeyListener:
         with self._lock:
             if token in {"ctrl", "alt", "shift", "cmd"}:
                 self._pressed_mods.discard(token)
-            elif token == self._target_key:
+            if token == self._target_key:
                 self._target_held = False
+            if token == self._probe_key:
+                self._probe_held = False

@@ -6,6 +6,18 @@ This project adheres to Semantic Versioning.
 
 ---
 
+## [v1.2.0] - 2026-12-09 — Phase 2A Offline Read-Only Memory Probe (Bow Ammo & Valkyrie Gear Inspector)
+
+### ✨ Added & Improved
+- **Offline Read-Only Memory Probe (`src/memory_probe.py`, disabled by default via `memory_probe_enabled: false`)**:
+  - Strictly uses `OpenProcess(PROCESS_VM_READ | PROCESS_QUERY_INFORMATION)` and `ReadProcessMemory`—zero memory writes, zero hooks, zero DLL injection.
+  - **Dual-Table Discovery (`Client UnitHashTable` + Single-Player Local `Server pGame`)**: Combines D2R 3.x module-base-relative (`[r14 + rax*8 + RVA]`) and RIP-relative AOB scanners with live bucket-chain scoring—crucial because summoned **Valkyrie** rolled Rare/Magic items reside only on the Server `UnitAny` rather than Client UI replicas.
+  - Self-verifies `Inventory` magic signature (`0x01020304`), extracts Player quiver `Stat#70 Quantity` and full Valkyrie/Mercenary `StatList` affixes (including decoded Chance-to-Cast skill IDs like Amplify Damage & Decrepify) into `memory_probe.log`.
+  - Added System Tray actions (`Probe D2R Memory`, `View Memory Log`) and optional `F10` hotkey.
+- **UX Tuning**: Doubled default card display time to `24s` with a smoother `840ms` fade-out transition.
+
+---
+
 ## [v1.1.0] - 2026-12-07 — Tri-Language Localization (`en` / `zh-CN` / `zh-TW`) & Cost Guide
 
 ### ✨ Added & Improved

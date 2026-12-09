@@ -1,6 +1,6 @@
 [project]
 name = "d2r-clown-radar"
-version = "1.1.0"
+version = "1.2.0"
 description = "《暗黑破坏神2：重制版》桌面悬浮窗 AI 毒舌鉴宝工具（D2R ClownRadar）"
 readme = "README.md"
 requires-python = ">=3.11"

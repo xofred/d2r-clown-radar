@@ -62,6 +62,8 @@
 | `overlay_position` | `"top_right"` | 悬浮窗角落位置：`top_right` / `top_left` / `bottom_right` / `bottom_left` |
 | `overlay_width` | `440` | 鉴宝卡片宽度（像素，范围 `320`～`820`） |
 | `display_seconds` | `24` | 卡片自动淡出前的停留秒数 |
+| `memory_probe_enabled` | `false` | **（实验性·仅限单机离线模式）** 是否启用只读内存探针（读取弓箭弹药数 & 八卦女武神隐藏装备至 `memory_probe.log`） |
+| `memory_probe_hotkey` | `"f10"` | 启用内存探针后的手动探测快捷键 |
 | `account_profile` | *(多号自强档案)* | 你的主力大号、佣兵配装与储备小号说明，AI 会据此判断装备真实价值 |
 
 ---

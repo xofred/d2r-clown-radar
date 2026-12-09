@@ -6,6 +6,18 @@
 
 ---
 
+## [v1.2.0] - 2026-12-09 — Phase 2A 單機離線唯讀記憶體探針（弓箭彈藥 & 八卦女武神裝備）
+
+### ✨ 新增與改進
+- **離線唯讀記憶體探針模組（`src/memory_probe.py`，預設關閉 `memory_probe_enabled: false`）**：
+  - 嚴格僅使用 `OpenProcess(PROCESS_VM_READ | PROCESS_QUERY_INFORMATION)` 與 `ReadProcessMemory` 唯讀存取，絕不寫入記憶體或注入 DLL。
+  - **雙表聯合掃描架構**：同時定位 `Client UnitHashTable`（支援 D2R 3.x 模組基址相對尋址與 RIP 相對尋址）與**單機內建伺服器端 `Server pGame`**——解決單純掃描客戶端表無法讀出女武神隨機隱藏黃裝詞綴的盲區。
+  - 自動校驗 `Inventory` 魔數簽章 `0x01020304`，讀取主角箭袋 `Stat#70 Quantity` 剩餘箭矢數及女武神/傭兵全身裝備詞綴（含 `CTC` 觸發傷害加深/衰老解碼）並輸出至 `memory_probe.log`。
+  - 系統匣新增 **「探測 D2R 記憶體」** 與 **「檢視記憶體日誌」** 及 `F10` 快捷鍵。
+- **體驗優化**：預設卡片停留時間加倍至 `24 秒`，漸隱動畫延長至 `840ms`。
+
+---
+
 ## [v1.1.0] - 2026-12-07 — 原生多語言支援（繁中 / 簡中 / 英文）與費用指南
 
 ### ✨ 新增與改進
