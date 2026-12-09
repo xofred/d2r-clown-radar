@@ -140,16 +140,20 @@ def test_bow_ammo_snapshot_active_reserve_empty_quiver_and_non_bow_autohide() ->
     bag_quiver_addr = 0x230030000
     stash_quiver_addr = 0x230040000
 
-    # Chain: Bow (RightArm=4) -> Equipped Quiver (LeftArm=5, 500) -> Backpack Quiver (page=0, 438) -> Stash Quiver (page=4, 350)
+    # Chain ONLY a backpack Key (txt=558) on pInventory.pFirstItem, while placing Bow (302),
+    # Equipped Quiver (LeftArm=5, 488), Backpack Quiver (page=0, 80), and Stash Quiver (page=4, 350)
+    # in OFFSET_PGAME_ITEMS (reproducing live D2R 3.4 where pFirstItem only seeds backpack grid!).
+    key_addr = 0x230008000
+    _write_24b_item(reader, key_addr, 100, 558, 2, 1, 0, 0, pinv_addr, 0, [(0, 70, 9)])
     _write_24b_item(reader, stash_quiver_addr, 104, TXT_ARROWS, 2, 1, 0, 4, pinv_addr, 0, [(0, 70, 350)])
-    _write_24b_item(reader, bag_quiver_addr, 103, TXT_ARROWS, 2, 1, 0, 0, pinv_addr, stash_quiver_addr, [(0, 70, 438)])
-    _write_24b_item(reader, eq_quiver_addr, 102, TXT_ARROWS, 2, 1, 5, 0xFF, pinv_addr, bag_quiver_addr, [(0, 70, 500)])
-    _write_24b_item(reader, bow_addr, 101, 302, 2, 1, 4, 0xFF, pinv_addr, eq_quiver_addr, [(0, 23, 14), (0, 24, 72)])
+    _write_24b_item(reader, bag_quiver_addr, 103, TXT_ARROWS, 2, 1, 0, 0, pinv_addr, 0, [(0, 70, 438)])
+    _write_24b_item(reader, eq_quiver_addr, 102, TXT_ARROWS, 2, 1, 5, 0xFF, pinv_addr, 0, [(0, 70, 500)])
+    _write_24b_item(reader, bow_addr, 101, 302, 2, 1, 4, 0xFF, pinv_addr, 0, [(0, 23, 14), (0, 24, 72)])
 
     inv_buf = bytearray(0x48)
     struct.pack_into("<I", inv_buf, 0x00, INVENTORY_MAGIC_SIGNATURE)
     struct.pack_into("<Q", inv_buf, 0x08, player_addr)
-    struct.pack_into("<Q", inv_buf, 0x18, bow_addr)
+    struct.pack_into("<Q", inv_buf, 0x18, key_addr)  # pFirstItem ONLY points to Key (txt=558)!
     reader.write_heap(pinv_addr, bytes(inv_buf))
 
     p_buf = bytearray(0x170)
@@ -167,6 +171,11 @@ def test_bow_ammo_snapshot_active_reserve_empty_quiver_and_non_bow_autohide() ->
     pgame_buf = bytearray(0x3800)
     struct.pack_into("<Q", pgame_buf, OFFSET_PGAME_PLAYERS + (1 & 0x7F) * 8, player_addr)
     struct.pack_into("<Q", pgame_buf, OFFSET_PGAME_PLAYERS + (2 & 0x7F) * 8, stash_player_addr)
+    struct.pack_into("<Q", pgame_buf, OFFSET_PGAME_ITEMS + (100 & 0x7F) * 8, key_addr)
+    struct.pack_into("<Q", pgame_buf, OFFSET_PGAME_ITEMS + (101 & 0x7F) * 8, bow_addr)
+    struct.pack_into("<Q", pgame_buf, OFFSET_PGAME_ITEMS + (102 & 0x7F) * 8, eq_quiver_addr)
+    struct.pack_into("<Q", pgame_buf, OFFSET_PGAME_ITEMS + (103 & 0x7F) * 8, bag_quiver_addr)
+    struct.pack_into("<Q", pgame_buf, OFFSET_PGAME_ITEMS + (104 & 0x7F) * 8, stash_quiver_addr)
     reader.write_heap(pgame_addr, bytes(pgame_buf))
 
     # Case 1: Normal 500 equipped + 438 in backpack (350 in Stash page=4 excluded!)
@@ -177,14 +186,15 @@ def test_bow_ammo_snapshot_active_reserve_empty_quiver_and_non_bow_autohide() ->
     assert snap1.reserve_qty == 438
 
     # Case 2: Active quiver runs completely dry (0 arrows -> removed from LeftArm, Bow still in RightArm!)
-    _write_24b_item(reader, bow_addr, 101, 302, 2, 1, 4, 0xFF, pinv_addr, bag_quiver_addr, [(0, 23, 14), (0, 24, 72)])
+    struct.pack_into("<Q", pgame_buf, OFFSET_PGAME_ITEMS + (102 & 0x7F) * 8, 0)
+    reader.write_heap(pgame_addr, bytes(pgame_buf))
     snap2 = extract_bow_ammo_snapshot_from_reader(reader)
     assert snap2.should_show is True
     assert snap2.equipped_qty == 0
     assert snap2.reserve_qty == 438
 
     # Case 3: Switch to Warlock/Sorceress wand (`txt=12`, no quiver) -> auto-hide!
-    _write_24b_item(reader, bow_addr, 101, 12, 2, 1, 4, 0xFF, pinv_addr, bag_quiver_addr, [(0, 21, 5), (0, 22, 11)])
+    _write_24b_item(reader, bow_addr, 101, 12, 2, 1, 4, 0xFF, pinv_addr, 0, [(0, 21, 5), (0, 22, 11)])
     snap3 = extract_bow_ammo_snapshot_from_reader(reader)
     assert snap3.should_show is False
 
@@ -242,7 +252,7 @@ def test_24byte_qqq_valkyrie_war_pike_and_multilingual_gossip_card() -> None:
         valk_inv,
         gloves_addr,
         base_stats=[],
-        affix_stats=[(0, 7, 26 << 8), (0, 41, 40)],
+        affix_stats=[(0, 7, 26 << 8), (0, 41, 40), (41, 188, 2)],  # +2 Druid Shape Shifting (layer=41)
     )
     # War Pike: Base 33-178, Affixes +61% ED (17 & 18), +2 Min 2H Dmg (23), Poison 54*100f (57/58/59 + 326), +8% PRes
     _write_24b_item(
@@ -302,6 +312,8 @@ def test_24byte_qqq_valkyrie_war_pike_and_multilingual_gossip_card() -> None:
     assert "+21毒伤/4s" in card_cn.html_body
     assert "Stat#326" not in card_cn.html_body
     assert "霜之新星" in card_cn.html_body
+    assert "+2德鲁伊变形系" in card_cn.html_body
+    assert "Stat#188" not in card_cn.html_body
     assert "⚡电+46%" in card_cn.one_liner
 
     # Verify zh-TW and English rendering

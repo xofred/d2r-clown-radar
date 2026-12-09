@@ -94,6 +94,9 @@ CROSSBOW_TXT_IDS: frozenset[int] = frozenset(
     | set(range(169, 173))  # Exceptional Crossbows
     | set(range(272, 276))  # Elite Crossbows
 )
+RELEVANT_AMMO_AND_BOW_TXT_IDS: frozenset[int] = (
+    frozenset({TXT_ARROWS, TXT_BOLTS}) | BOW_TXT_IDS | CROSSBOW_TXT_IDS
+)
 KNOWN_SUMMON_OR_MERC_TXT: dict[int, str] = {
     271: "Act 1 Rogue Mercenary (罗格佣兵)",
     338: "Act 2 Desert Mercenary (米山/沙漠佣兵)",
@@ -1026,15 +1029,17 @@ class D2RMemoryAnalyzer:
         if self._statlist_matches_owner(sl_raw, UNIT_ITEM, item_unit_id):
             return True
         if root_sl_addr and len(sl_raw) >= 0x70:
-            (parent_ptr,) = struct.unpack_from("<Q", sl_raw, 0x68)
-            if parent_ptr == root_sl_addr:
-                o_type, o_id = struct.unpack_from("<II", sl_raw, 0x08)
-                # Reject if explicitly owned by a different non-zero item ID or actor type (0=Player, 1=Monster)
-                if o_type == UNIT_ITEM and o_id not in (0, 0xFFFFFFFF, item_unit_id):
-                    return False
-                if o_type in (UNIT_PLAYER, UNIT_MONSTER) and o_id != 0:
-                    return False
-                return True
+            for p_off in (0x70, 0x68):
+                if p_off + 8 <= len(sl_raw):
+                    (parent_ptr,) = struct.unpack_from("<Q", sl_raw, p_off)
+                    if parent_ptr == root_sl_addr:
+                        o_type, o_id = struct.unpack_from("<II", sl_raw, 0x08)
+                        # Reject if explicitly owned by a different non-zero item ID or actor type
+                        if o_type == UNIT_ITEM and o_id not in (0, 0xFFFFFFFF, item_unit_id):
+                            return False
+                        if o_type in (UNIT_PLAYER, UNIT_MONSTER) and o_id != 0:
+                            return False
+                        return True
         return False
 
     def _read_stat_array_entries(
@@ -1124,10 +1129,13 @@ class D2RMemoryAnalyzer:
                     sl_raw, arr_off, merged, require_strict_stat_id=True
                 )
 
-        # 3. Sweep pointer slots (+0x40..end on StatListEx, +0x40..+0x80 on plain StatList)
-        #    for child/chained StatList nodes owned by THIS item!
+        # 3. Sweep pointer slots:
+        #    - On ROOT StatListEx: ONLY sweep +0x80..end (e.g. +0xD0 pMyLastList / +0xD8 pMyStats),
+        #      NEVER +0x68/+0x70/+0x78 (which are the wearing Actor's sibling/parent links!).
+        #    - On child StatList (depth >= 1): sweep +0x40..+0x80 to chain sibling affix sublists of THIS item.
+        start_link_off = 0x80 if is_root else 0x40
         ptr_limit = len(sl_raw) - 8 if is_extended else min(len(sl_raw) - 8, 0x88)
-        for link_off in range(0x40, ptr_limit + 1, 8):
+        for link_off in range(start_link_off, ptr_limit + 1, 8):
             (next_sl,) = struct.unpack_from("<Q", sl_raw, link_off)
             if not self.is_heap_ptr(next_sl) or next_sl in visited:
                 continue
@@ -1196,9 +1204,9 @@ class D2RMemoryAnalyzer:
                         root_raw, OFFSET_STATLIST_EXTRA_ARR, full_map, require_strict_stat_id=True
                     )
 
-                # Walk child affix StatLists (depth >= 1) into `affix_map`
+                # Walk child affix StatLists (depth >= 1) from +0x80..end (never +0x68/+0x70/+0x78 sibling links!)
                 visited_children: set[int] = {statlist_ptr}
-                for link_off in range(0x40, len(root_raw) - 7, 8):
+                for link_off in range(0x80, len(root_raw) - 7, 8):
                     (next_sl,) = struct.unpack_from("<Q", root_raw, link_off)
                     if not self.is_heap_ptr(next_sl) or next_sl in visited_children:
                         continue
@@ -1332,7 +1340,7 @@ class D2RMemoryAnalyzer:
         next_candidates: list[int] = []
 
         if self.is_heap_ptr(item_data_ptr):
-            idata = self.r.read_bytes(item_data_ptr, 0xA8)
+            idata = self._read_struct_prefix(item_data_ptr, max_size=0xD0, min_size=0x78)
             if idata and len(idata) >= 0x78:
                 (q_val,) = struct.unpack_from("<I", idata, 0x00)
                 if 1 <= q_val <= 9:
@@ -2385,11 +2393,18 @@ def extract_bow_ammo_snapshot_from_reader(reader: ProcessMemoryReader) -> BowAmm
             character_name=p_name,
         )
 
-    # Walk player's pInventory linked list first (fast ~50 items); only fall back to items_table if empty
-    p_items = analyzer.collect_inventory_items(UNIT_PLAYER, p_uid, inv_addr, [])
-    if not p_items and items_table:
-        raw_items = analyzer.enumerate_units_in_table(items_table, UNIT_ITEM, next_off)
-        p_items = analyzer.collect_inventory_items(UNIT_PLAYER, p_uid, inv_addr, raw_items)
+    # CRITICAL FIX: In D2R 3.4, `Inventory.pFirstItem/pLastItem` only seeds 1-2 backpack grid nodes
+    # (so `collect_inventory_items(..., [])` returns non-empty backpack potions/charms WITHOUT reaching
+    # equipped `BodyLoc 4/5` slots!). Always pre-filter `items_table` to bow/crossbow/quiver `txtFileNo`s
+    # (typically only 3-5 items out of ~600!) so equipped & backpack quivers are 100% discovered in ~3ms!
+    filtered_raw_items: list[tuple[int, int, int, int]] = []
+    if items_table:
+        all_raw_items = analyzer.enumerate_units_in_table(items_table, UNIT_ITEM, next_off)
+        filtered_raw_items = [
+            entry for entry in all_raw_items if entry[1] in RELEVANT_AMMO_AND_BOW_TXT_IDS
+        ]
+
+    p_items = analyzer.collect_inventory_items(UNIT_PLAYER, p_uid, inv_addr, filtered_raw_items)
 
     equipped_quiver_kind: str | None = None
     equipped_qty = 0

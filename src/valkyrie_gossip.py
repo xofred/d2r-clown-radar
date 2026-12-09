@@ -148,6 +148,30 @@ CLASS_NAMES_I18N: dict[int, tuple[str, str, str]] = {
     7: ("术士", "術士", "Warlock"),
 }
 
+SKILL_TAB_NAMES_I18N: dict[tuple[int, int], tuple[str, str, str]] = {
+    (0, 0): ("弓弩系", "弓弩系", "Bow/Xbow"),
+    (0, 1): ("亚马逊被动系", "亞馬遜被動系", "Ama Passive"),
+    (0, 2): ("标枪长矛系", "標槍長矛系", "Jav/Spear"),
+    (1, 0): ("火焰系", "火焰系", "Fire Skills"),
+    (1, 1): ("闪电系", "閃電系", "Light Skills"),
+    (1, 2): ("冰冷系", "冰冷系", "Cold Skills"),
+    (2, 0): ("诅咒系", "詛咒系", "Curses"),
+    (2, 1): ("毒骨系", "毒骨系", "PnB"),
+    (2, 2): ("死灵召唤系", "死靈召喚系", "Nec Summon"),
+    (3, 0): ("圣骑战斗系", "聖騎戰鬥系", "Pala Combat"),
+    (3, 1): ("攻击灵气系", "攻擊靈氣系", "Off Auras"),
+    (3, 2): ("防御灵气系", "防禦靈氣系", "Def Auras"),
+    (4, 0): ("野蛮人战斗系", "野蠻人戰鬥系", "Barb Combat"),
+    (4, 1): ("战斗专精系", "戰鬥專精系", "Masteries"),
+    (4, 2): ("呐喊系", "吶喊系", "Warcries"),
+    (5, 0): ("德鲁伊召唤系", "德魯伊召喚系", "Dru Summon"),
+    (5, 1): ("德鲁伊变形系", "德魯伊變形系", "Shape Shift"),
+    (5, 2): ("德鲁伊元素系", "德魯伊元素系", "Elemental"),
+    (6, 0): ("陷阱系", "陷阱系", "Traps"),
+    (6, 1): ("暗影修行系", "暗影修行系", "Shadow Disc"),
+    (6, 2): ("武学艺术系", "武學藝術系", "Martial Arts"),
+}
+
 CTC_SKILLS_I18N: dict[int, tuple[str, str, str]] = {
     38: ("充能弹", "充能彈", "Charged Bolt"),
     42: ("静态力场", "靜態力場", "Static Field"),
@@ -368,10 +392,22 @@ def _format_item_affixes(item: DecodedItem, lang: str) -> tuple[list[tuple[str, 
             else:
                 chips.append((txt, "good"))
 
-    # 3. Class Skills (83) & Per-Level Fool's / MaxDmg / AR (214..225)
+    # 3. Class Skills (83), Skill Tabs (188), & Per-Level Fool's / MaxDmg / AR (214..225)
     for layer, val in by_id.pop(83, []):
         cls_txt = _pick_i18n(CLASS_NAMES_I18N.get(layer, (f"职业#{layer}", f"職業#{layer}", f"Class#{layer}")), lang)
         chips.insert(0, (f"+{val}{cls_txt}" if lang != "en" else f"+{val} {cls_txt}", "mega" if val >= 2 else "good"))
+
+    for layer, val in by_id.pop(188, []):
+        cls_id, tab_idx = layer // 8, layer % 8
+        tab_triple = SKILL_TAB_NAMES_I18N.get((cls_id, tab_idx))
+        if tab_triple is not None:
+            tab_txt = _pick_i18n(tab_triple, lang)
+        else:
+            cls_txt = _pick_i18n(CLASS_NAMES_I18N.get(cls_id, (f"职业{cls_id}", f"職業{cls_id}", f"Cls{cls_id}")), lang)
+            tab_txt = f"{cls_txt}系#{tab_idx}" if lang != "en" else f"{cls_txt} Tab#{tab_idx}"
+        # Amazon Passive/Jav tabs actually benefit Valkyrie synergies/stats; off-class tabs are normal rolls
+        tab_tier = "good" if cls_id == 0 else "normal"
+        chips.append((f"+{val}{tab_txt}" if lang != "en" else f"+{val} {tab_txt}", tab_tier))
 
     for per_id, per_names in (
         (225, ("愚人词缀(最大伤+准确率/级)", "愚人詞綴(最大傷+準確率/級)", "Fool's Mod (Max+AR/lvl)")),

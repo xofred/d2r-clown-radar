@@ -207,6 +207,11 @@ class BowAmmoHudOverlay(QWidget):
 
         if not snap.should_show or self._suppressed_by_card:
             if self.isVisible():
+                logger.info(
+                    "Bow Ammo HUD hidden (should_show=%s, suppressed=%s).",
+                    snap.should_show,
+                    self._suppressed_by_card,
+                )
                 self.hide()
             self._last_render_key = None
             return
@@ -302,3 +307,14 @@ class BowAmmoHudOverlay(QWidget):
             self.setWindowOpacity(0.96)
             self.show()
             apply_overlay_win32_styles(int(self.winId()), exclude_from_capture=True)
+            logger.info(
+                "Bow Ammo HUD visible: char='%s' kind=%s qty=%d (+%d) rect=(%d,%d,%dx%d)",
+                snap.character_name,
+                snap.ammo_kind,
+                qty,
+                reserve,
+                target.x(),
+                target.y(),
+                target.width(),
+                target.height(),
+            )
