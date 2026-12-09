@@ -11,6 +11,7 @@ from pathlib import Path
 import struct
 
 from src.memory_probe import (
+    D2RMemoryAnalyzer,
     INVENTORY_MAGIC_SIGNATURE,
     OFFSET_PGAME_ITEMS,
     OFFSET_PGAME_MONSTERS,
@@ -121,32 +122,34 @@ def _make_statlist(
     reader.write_heap(entries_addr, bytes(raw_entries))
 
     if is_item_child_tree:
-        # Root StatListEx has empty +0x30 and +0x80, and points to child affix StatList at +0x68 (pMyLastList)
-        child_addr = statlist_addr + 0x100
+        # Emulate real D2R 3.4.29496.0 0x180-byte StatListEx layout:
+        # +0x08/+0x0C = (owner_type, owner_id), +0x1C = 0x80000000 (StatListEx),
+        # +0x70 = sibling other-item link (id=999, MUST NOT bleed!),
+        # +0xC8 = shifted pMyLastList child affix StatList (beyond old 0xB0 cutoff!).
+        child_addr = statlist_addr + 0x400
         child_buf = bytearray(0x58)
-        struct.pack_into("<II", child_buf, 0x10, owner_type, owner_id)
-        struct.pack_into("<I", child_buf, 0x18, 0x40)  # STATLIST_MAGIC
+        struct.pack_into("<II", child_buf, 0x08, owner_type, owner_id)
+        struct.pack_into("<I", child_buf, 0x1C, 0x40)  # STATLIST_MAGIC
         struct.pack_into("<QHHI", child_buf, 0x30, entries_addr, len(stats), max(capacity, len(stats)), 0)
         reader.write_heap(child_addr, bytes(child_buf))
 
-        root_buf = bytearray(0xA8)
-        struct.pack_into("<II", root_buf, 0x10, owner_type, owner_id)
-        struct.pack_into("<I", root_buf, 0x18, 0x80000000)
-        # Also attach a fake sibling pointer at +0x48 belonging to ANOTHER item (id=999) to verify zero bleed!
-        other_sl_addr = statlist_addr + 0x180
+        other_sl_addr = statlist_addr + 0x500
         other_buf = bytearray(0x58)
-        struct.pack_into("<II", other_buf, 0x10, UNIT_ITEM, 999)
+        struct.pack_into("<II", other_buf, 0x08, UNIT_ITEM, 999)
         struct.pack_into("<QHHI", other_buf, 0x30, entries_addr, len(stats), 16, 0)
         reader.write_heap(other_sl_addr, bytes(other_buf))
 
-        struct.pack_into("<Q", root_buf, 0x48, other_sl_addr)
-        struct.pack_into("<Q", root_buf, 0x68, child_addr)
+        root_buf = bytearray(0x180)
+        struct.pack_into("<II", root_buf, 0x08, owner_type, owner_id)
+        struct.pack_into("<I", root_buf, 0x1C, 0x80000000)
+        struct.pack_into("<Q", root_buf, 0x70, other_sl_addr)  # Sibling at +0x70
+        struct.pack_into("<Q", root_buf, 0xC8, child_addr)     # Child affix list at +0xC8 (> 0xB0!)
         reader.write_heap(statlist_addr, bytes(root_buf))
         return
 
-    sl_buf = bytearray(0xA8)
-    struct.pack_into("<II", sl_buf, 0x10, owner_type, owner_id)
-    struct.pack_into("<I", sl_buf, 0x18, 0x80000000)
+    sl_buf = bytearray(0x180)
+    struct.pack_into("<II", sl_buf, 0x08, owner_type, owner_id)
+    struct.pack_into("<I", sl_buf, 0x1C, 0x80000000)
     struct.pack_into("<QHHI", sl_buf, OFFSET_STATLIST_EXTRA_ARR, entries_addr, len(stats), max(capacity, len(stats)), 0)
     reader.write_heap(statlist_addr, bytes(sl_buf))
 
@@ -331,3 +334,57 @@ def test_pattern_miss_gracefully_logs_pe_sections(tmp_path: Path) -> None:
     assert "[PATTERN_MISS]" in text
     assert ".text" in text
     assert ".data" in text
+
+
+def test_page_edge_statlist_and_parent_backptr_child_affixes() -> None:
+    """Verify child affix StatList at +0x138 with dwOwnerId=0 (matched via pParent@+0x68) & strict page edge."""
+
+    class StrictPageEdgeReader(FakeProcessMemoryReader):
+        def read_bytes(self, address: int, size: int) -> bytes | None:
+            for block_start, block_data in self.heap.items():
+                block_end = block_start + len(block_data)
+                if block_start <= address < block_end:
+                    # Emulate Win32 ERROR_PARTIAL_COPY when read crosses uncommitted page end!
+                    if address + size > block_end:
+                        return None
+                    rel = address - block_start
+                    return block_data[rel : rel + size]
+            return super().read_bytes(address, size)
+
+    reader = StrictPageEdgeReader()
+    item_addr = 0x250001000
+    root_sl_addr = 0x250002000
+    # Place 0x88-byte child StatList right at the end of a 4KB page (0x250003F78..0x250004000)!
+    child_sl_addr = 0x250003F78
+    entries_addr = 0x250005000
+
+    # +2 Amazon Skills (stat_id=83, layer=0, val=2) & +19 All Res / Fire Res (stat_id=39, val=19)
+    raw_entries = struct.pack("<HHi", 0, 83, 2) + struct.pack("<HHi", 0, 39, 19)
+    reader.write_heap(entries_addr, raw_entries)
+
+    # Child StatList has dwOwnerId=0 (no explicit item GUID), but pParent@+0x68 == root_sl_addr,
+    # and non-zero compiler alignment padding (0xDEADBEEF) at +0x3C!
+    child_buf = bytearray(0x88)
+    struct.pack_into("<II", child_buf, 0x08, UNIT_ITEM, 0)
+    struct.pack_into("<I", child_buf, 0x1C, 0x40)
+    struct.pack_into("<QHHI", child_buf, 0x30, entries_addr, 2, 4, 0xDEADBEEF)
+    struct.pack_into("<Q", child_buf, 0x68, root_sl_addr)
+    reader.write_heap(child_sl_addr, bytes(child_buf))
+
+    root_buf = bytearray(0x180)
+    struct.pack_into("<II", root_buf, 0x08, UNIT_ITEM, 603)
+    struct.pack_into("<I", root_buf, 0x1C, 0x80000000)
+    struct.pack_into("<Q", root_buf, 0x138, child_sl_addr)
+    reader.write_heap(root_sl_addr, bytes(root_buf))
+
+    item_buf = bytearray(0xC0)
+    struct.pack_into("<IIII", item_buf, 0x00, UNIT_ITEM, 535, 603, 1)
+    struct.pack_into("<Q", item_buf, OFFSET_UNIT_STATS, root_sl_addr)
+    reader.write_heap(item_addr, bytes(item_buf))
+
+    analyzer = D2RMemoryAnalyzer(reader)
+    decoded = analyzer.read_unit_stats(item_addr, unit_type=UNIT_ITEM, unit_id=603)
+    labels = [s.label for s in decoded]
+    assert any("Amazon (亚马逊)" in lb and "+2" in lb for lb in labels)
+    assert any("19" in lb for lb in labels)
+
