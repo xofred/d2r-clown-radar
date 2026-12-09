@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import logging
 import os
 from pathlib import Path
+import string
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
@@ -12,8 +14,9 @@ from PySide6.QtWidgets import QApplication
 from src.config_manager import AppConfig, ConfigManager
 from src.defaults import get_default_config_dict
 from src.gemini_judge import AppraisalCardData, GeminiJudge
-from src.i18n import resolve_language, tr
+from src.i18n import SUPPORTED_LANGUAGES, UI_STRINGS, resolve_language, tr
 from src.overlay_window import ClownRadarOverlay
+from src.tray_app import ClownRadarController
 
 
 def _ensure_qapp() -> QApplication:
@@ -96,3 +99,76 @@ def test_overlay_and_judge_localization() -> None:
     finally:
         if old_env is not None:
             os.environ["GEMINI_API_KEY"] = old_env
+
+
+def test_tr_positional_only_prevents_kwarg_collision_and_all_templates_format() -> None:
+    sample_values: dict[str, object] = {
+        "app": "D2R ClownRadar",
+        "hotkey": "F9",
+        "tp": 0.6,
+        "model": "gemini-4-hydrogen",
+        "thinking": "medium",
+        "key_state": "Configured",
+        "sec": 24.0,
+        "pos": "top_right",
+        "ui_lang": "zh-CN",
+        "combo": "ON",
+        "err": "SampleError",
+        "summary": "OK",
+        "lang": "zh-CN",
+        "key": "extra_key",
+    }
+
+    for loc in SUPPORTED_LANGUAGES:
+        for k, tpl in UI_STRINGS[loc].items():
+            fields = [fname for _, fname, _, _ in string.Formatter().parse(tpl) if fname]
+            kwargs = {f: sample_values[f] for f in fields}
+            rendered = tr(loc, k, **kwargs)
+            assert isinstance(rendered, str) and len(rendered) > 0
+
+    # Even if a template or caller passes `lang=...` or `key=...` in kwargs, positional-only `/` never collides!
+    assert "zh-CN" in tr("zh-CN", "{lang}-{key}", lang="zh-CN", key="ok")
+
+
+def test_reload_configuration_distinguishes_json_error_from_internal_exception(
+    tmp_path: Path,
+    caplog,
+    monkeypatch,
+) -> None:
+    app = _ensure_qapp()
+    mgr = ConfigManager(base_dir=tmp_path)
+    mgr.set_language("zh-CN")
+
+    ctrl = ClownRadarController(app=app, config_mgr=mgr)
+    try:
+        # 1. Valid config.json hot-reload succeeds cleanly (regression test for old `lang=lang` TypeError!)
+        ctrl._reload_configuration()
+        assert "热重载成功" in ctrl._overlay._item_name_label.text()
+        assert "zh-CN" in ctrl._overlay._bullets_label.text()
+
+        # 2. Malformed JSON in config.json -> reports "配置文件格式有误"
+        mgr.config_path.write_text("{ broken_json: ", encoding="utf-8")
+        ctrl._reload_configuration()
+        assert "配置文件格式有误" in ctrl._overlay._item_name_label.text()
+
+        # 3. Restore valid config.json, simulate non-JSON internal error -> reports "程序内部错误" + full traceback!
+        mgr.config_path.write_text('{"language": "zh-CN", "hotkey_keyboard": "f9"}', encoding="utf-8")
+
+        def _boom() -> None:
+            raise RuntimeError("simulated internal apply crash")
+
+        monkeypatch.setattr(ctrl, "_apply_reloaded_config", _boom)
+        with caplog.at_level(logging.ERROR):
+            ctrl._reload_configuration()
+
+        assert "程序内部错误" in ctrl._overlay._item_name_label.text()
+        assert "配置文件格式有误" not in ctrl._overlay._item_name_label.text()
+        assert "RuntimeError: simulated internal apply crash" in ctrl._overlay._bullets_label.text()
+        assert any(rec.exc_info is not None for rec in caplog.records)
+    finally:
+        ctrl._ammo_poll_timer.stop()
+        ctrl._hotkey_listener.stop()
+        ctrl._gamepad_listener.stop()
+        ctrl._overlay.dismiss_immediately()
+        ctrl._ammo_hud.hide()
+        ctrl._tray.hide()

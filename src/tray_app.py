@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 from pathlib import Path
@@ -337,27 +338,11 @@ class ClownRadarController(QObject):
         if reason == QSystemTrayIcon.ActivationReason.DoubleClick:
             open_external_file(self._config_mgr.config_path)
 
-    def _switch_language(self, lang_code: str) -> None:
-        try:
-            self._config_mgr.set_language(lang_code)
-            self._apply_reloaded_config()
-        except Exception as exc:
-            logger.error("Language switch to '%s' failed: %s", lang_code, exc)
-
-    def _toggle_memory_features(self, checked: bool) -> None:
-        try:
-            self._config_mgr.set_memory_probe_enabled(checked)
-            self._apply_reloaded_config()
-        except Exception as exc:
-            logger.error("Toggling memory_probe_enabled to %s failed: %s", checked, exc)
-
-    def _reload_configuration(self) -> None:
-        try:
-            self._config_mgr.load()
-            self._apply_reloaded_config()
-        except Exception as exc:
-            logger.error("Hot-reload failed: %s", exc)
-            lang = self._config_mgr.config.resolved_language
+    def _handle_reload_exception(self, action_desc: str, exc: Exception) -> None:
+        """Distinguish `json.JSONDecodeError` in `config.json` from unexpected internal errors."""
+        lang = self._config_mgr.config.resolved_language
+        if isinstance(exc, json.JSONDecodeError):
+            logger.warning("%s failed due to invalid config.json JSON syntax: %s", action_desc, exc)
             self._overlay.show_appraisal(
                 AppraisalCardData(
                     verdict="CLOWN",
@@ -370,6 +355,42 @@ class ClownRadarController(QObject):
                     ],
                 )
             )
+            return
+
+        logger.exception("%s failed due to internal application error:", action_desc)
+        err_summary = f"{type(exc).__name__}: {exc}"
+        self._overlay.show_appraisal(
+            AppraisalCardData(
+                verdict="CLOWN",
+                item_name=tr(lang, "reload_internal_err_title"),
+                one_liner=tr(lang, "reload_internal_err_oneliner"),
+                bullets=[
+                    tr(lang, "reload_internal_err_b1", err=err_summary),
+                    tr(lang, "reload_internal_err_b2"),
+                ],
+            )
+        )
+
+    def _switch_language(self, lang_code: str) -> None:
+        try:
+            self._config_mgr.set_language(lang_code)
+            self._apply_reloaded_config()
+        except Exception as exc:
+            self._handle_reload_exception(f"Language switch to '{lang_code}'", exc)
+
+    def _toggle_memory_features(self, checked: bool) -> None:
+        try:
+            self._config_mgr.set_memory_probe_enabled(checked)
+            self._apply_reloaded_config()
+        except Exception as exc:
+            self._handle_reload_exception(f"Toggling memory_probe_enabled={checked}", exc)
+
+    def _reload_configuration(self) -> None:
+        try:
+            self._config_mgr.load()
+            self._apply_reloaded_config()
+        except Exception as exc:
+            self._handle_reload_exception("Hot-reload", exc)
 
     def _apply_reloaded_config(self) -> None:
         cfg = self._config_mgr.config
@@ -406,7 +427,7 @@ class ClownRadarController(QObject):
                         hotkey=cfg.hotkey_keyboard.upper(),
                         sec=cfg.display_seconds,
                         pos=cfg.overlay_position,
-                        lang=lang,
+                        ui_lang=lang,
                     ),
                     tr(
                         lang,

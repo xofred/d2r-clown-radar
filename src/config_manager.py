@@ -199,7 +199,7 @@ class ConfigManager:
             raw_text = self.config_path.read_text(encoding="utf-8-sig")
             parsed = json.loads(raw_text)
             if not isinstance(parsed, dict):
-                raise ValueError("Root of config.json must be a JSON object")
+                raise json.JSONDecodeError("Root of config.json must be a JSON object", raw_text, 0)
             self.config = AppConfig.from_dict(parsed)
             logger.info(
                 "Loaded config.json (lang=%s->%s, model=%s, thinking=%s, hotkey=%s, pos=%s)",
@@ -210,8 +210,11 @@ class ConfigManager:
                 self.config.hotkey_keyboard,
                 self.config.overlay_position,
             )
+        except json.JSONDecodeError as exc:
+            logger.warning("Invalid JSON syntax in config.json (%s); keeping previous/default settings.", exc)
+            raise
         except Exception as exc:
-            logger.exception("Failed to parse config.json (%s); keeping previous/default settings.", exc)
+            logger.exception("Internal error while loading config.json (%s); keeping previous/default settings.", exc)
             raise
 
         try:

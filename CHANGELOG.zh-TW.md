@@ -20,6 +20,9 @@
   - 完整逆向適配 D2R 3.4 擴容後的 `0x240` 位元組 `D2StatListExStrc` 與 24 位元組 `<QQQ` `D2StatArrayStrc`，徹底杜絕穿戴裝備詞綴串台與背包護身符槽位誤判。
 - **體驗優化**：預設卡片停留時間加倍至 `24 秒`，漸隱動畫延長至 `840ms`。
 
+### 🐛 Bug 修復
+- **修復熱重載設定誤報格式錯誤（`tr() got multiple values for argument 'lang'`）**：將 `tr(lang, key, /, **kwargs)` 升級為 PEP 570 僅限位置參數簽章並將 `reload_ok_b2` 佔位符更名為 `{ui_lang}`；同時收窄例外捕捉範圍，僅於 `json.JSONDecodeError` 時提示 `config.json` 語法有誤，其餘非 JSON 例外如實顯示「程式內部錯誤」並將完整 Traceback 寫入 `app.log`。
+
 ---
 
 ## [v1.1.0] - 2026-12-07 — 原生多語言支援（繁中 / 簡中 / 英文）與費用指南

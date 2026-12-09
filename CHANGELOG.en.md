@@ -20,6 +20,9 @@ This project adheres to Semantic Versioning.
   - Decodes D2R 3.4's expanded `0x240`-byte `D2StatListExStrc` and 24-byte `<QQQ` `D2StatArrayStrc` (`BaseStats`, child `pMyLastList` affixes, and `+0xE8 FullStats`) with zero cross-item bleed.
 - **UX Tuning**: Doubled default card display time to `24s` with a smoother `840ms` fade-out transition.
 
+### 🐛 Bug Fixes
+- **Fixed false-positive `config.json` syntax error on Hot-Reload (`tr() got multiple values for argument 'lang'`)**: Made `tr(lang, key, /, **kwargs)` positional-only (PEP 570) and renamed `reload_ok_b2`'s `{lang}` placeholder to `{ui_lang}`; narrowed reload exception handling so only `json.JSONDecodeError` blames `config.json` syntax while internal errors display an honest internal error card and write the full traceback to `app.log`.
+
 ---
 
 ## [v1.1.0] - 2026-12-07 — Tri-Language Localization (`en` / `zh-CN` / `zh-TW`) & Cost Guide

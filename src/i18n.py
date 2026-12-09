@@ -124,7 +124,7 @@ UI_STRINGS: dict[str, dict[str, str]] = {
         "reload_ok_title": "配置热重载成功",
         "reload_ok_oneliner": "最新的 config.json 与 rules.md 已即时生效！",
         "reload_ok_b1": "模型：{model} ({thinking}) | API Key：{key_state}",
-        "reload_ok_b2": "热键：{hotkey} | 停留：{sec:.0f}s | 位置：{pos} | 语言：{lang}",
+        "reload_ok_b2": "热键：{hotkey} | 停留：{sec:.0f}s | 位置：{pos} | 语言：{ui_lang}",
         "reload_ok_b3": "手柄组合键：{combo} | 触摸板长按：{tp:.1f}s",
         "state_configured": "已配置",
         "state_missing": "未配置",
@@ -135,6 +135,10 @@ UI_STRINGS: dict[str, dict[str, str]] = {
         "reload_err_b1": "解析报错：{err}",
         "reload_err_b2": "已保留上一次正常配置继续运行",
         "reload_err_b3": "修复 config.json 保存后再次点击「重新加载配置」即可",
+        "reload_internal_err_title": "程序内部错误（重载异常）",
+        "reload_internal_err_oneliner": "config.json 语法无误，但应用新配置时触发了程序内部异常！",
+        "reload_internal_err_b1": "异常详情：{err}",
+        "reload_internal_err_b2": "完整 Traceback 堆栈已写入 app.log，请右键托盘点击「查看运行日志 (app.log)」排查",
         "cap_err_title": "截屏失败",
         "cap_err_oneliner": "没抓到游戏画面，请检查屏幕权限或无边框窗口模式！",
         "cap_err_b1": "底层报错：{err}",
@@ -216,7 +220,7 @@ UI_STRINGS: dict[str, dict[str, str]] = {
         "reload_ok_title": "設定熱重載成功",
         "reload_ok_oneliner": "最新的 config.json 與 rules.md 已即時生效！",
         "reload_ok_b1": "模型：{model} ({thinking}) | API Key：{key_state}",
-        "reload_ok_b2": "熱鍵：{hotkey} | 停留：{sec:.0f}s | 位置：{pos} | 語言：{lang}",
+        "reload_ok_b2": "熱鍵：{hotkey} | 停留：{sec:.0f}s | 位置：{pos} | 語言：{ui_lang}",
         "reload_ok_b3": "手把組合鍵：{combo} | 觸控板長按：{tp:.1f}s",
         "state_configured": "已設定",
         "state_missing": "未設定",
@@ -227,6 +231,10 @@ UI_STRINGS: dict[str, dict[str, str]] = {
         "reload_err_b1": "解析報錯：{err}",
         "reload_err_b2": "已保留上一次正常設定繼續運作",
         "reload_err_b3": "修復 config.json 儲存後再次點選「重新載入設定」即可",
+        "reload_internal_err_title": "程式內部錯誤（重載異常）",
+        "reload_internal_err_oneliner": "config.json 語法無誤，但套用新設定時觸發了程式內部例外！",
+        "reload_internal_err_b1": "例外詳情：{err}",
+        "reload_internal_err_b2": "完整 Traceback 堆疊已寫入 app.log，請右鍵系統匣點選「檢視執行日誌 (app.log)」排查",
         "cap_err_title": "截圖失敗",
         "cap_err_oneliner": "沒抓到遊戲畫面，請檢查螢幕權限或無邊框視窗模式！",
         "cap_err_b1": "底層報錯：{err}",
@@ -308,7 +316,7 @@ UI_STRINGS: dict[str, dict[str, str]] = {
         "reload_ok_title": "Configuration Reloaded",
         "reload_ok_oneliner": "Latest config.json and rules.md are now live!",
         "reload_ok_b1": "Model: {model} ({thinking}) | API Key: {key_state}",
-        "reload_ok_b2": "Hotkey: {hotkey} | Duration: {sec:.0f}s | Pos: {pos} | Lang: {lang}",
+        "reload_ok_b2": "Hotkey: {hotkey} | Duration: {sec:.0f}s | Pos: {pos} | Lang: {ui_lang}",
         "reload_ok_b3": "L3+R3 Combo: {combo} | Touchpad Hold: {tp:.1f}s",
         "state_configured": "Configured",
         "state_missing": "Missing",
@@ -319,6 +327,10 @@ UI_STRINGS: dict[str, dict[str, str]] = {
         "reload_err_b1": "Parse error: {err}",
         "reload_err_b2": "Kept previous working configuration active",
         "reload_err_b3": "Fix config.json, save, and click 'Reload Config' again",
+        "reload_internal_err_title": "Internal Application Error (Reload)",
+        "reload_internal_err_oneliner": "config.json syntax is valid, but an internal error occurred while applying settings!",
+        "reload_internal_err_b1": "Exception: {err}",
+        "reload_internal_err_b2": "Full traceback has been written to app.log—right-click tray -> 'View Log (app.log)'",
         "cap_err_title": "Screen Capture Failed",
         "cap_err_oneliner": "Could not grab game frame—check Borderless Windowed mode!",
         "cap_err_b1": "Error: {err}",
@@ -370,8 +382,11 @@ UI_STRINGS: dict[str, dict[str, str]] = {
 }
 
 
-def tr(lang: str, key: str, **kwargs: object) -> str:
-    """Translate a UI key for the resolved language (`'zh-CN'`, `'zh-TW'`, `'en'`)."""
+def tr(lang: str, key: str, /, **kwargs: object) -> str:
+    """Translate a UI key for the resolved language (`'zh-CN'`, `'zh-TW'`, `'en'`).
+
+    `lang` and `key` are positional-only (`/`) so format kwargs can never collide with parameter names.
+    """
     table = UI_STRINGS.get(lang, UI_STRINGS["zh-CN"])
     template = table.get(key) or UI_STRINGS["zh-CN"].get(key, key)
     if kwargs:

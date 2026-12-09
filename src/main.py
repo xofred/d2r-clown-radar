@@ -5,6 +5,7 @@ from __future__ import annotations
 # CRITICAL: Configure SDL2 background joystick & PS4/PS5 HIDAPI env vars BEFORE importing pygame!
 import src.bootstrap_env  # noqa: F401
 
+import json
 import logging
 import sys
 
@@ -65,8 +66,10 @@ def main() -> int:
     config_mgr = ConfigManager(app_dir)
     try:
         config_mgr.load()
+    except json.JSONDecodeError as exc:
+        logger.warning("Initial config.json has invalid JSON syntax (%s); using fallback configuration.", exc)
     except Exception:
-        logger.warning("Proceeding with default fallback configuration due to initial config.json error.")
+        logger.exception("Unexpected internal error during initial config load; using fallback configuration.")
 
     controller = ClownRadarController(app=app, config_mgr=config_mgr)
     controller.start()
