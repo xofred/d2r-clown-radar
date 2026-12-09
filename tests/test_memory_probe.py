@@ -109,16 +109,44 @@ def _make_statlist(
     statlist_addr: int,
     entries_addr: int,
     stats: list[tuple[int, int, int]],
+    owner_type: int = UNIT_ITEM,
+    owner_id: int = 0,
     capacity: int = 16,
+    is_item_child_tree: bool = False,
 ) -> None:
-    """Create a synthetic `StatListEx` with non-zero `uint16 wCapacity` (emulating real D2R dynamic arrays!)."""
+    """Create a synthetic `StatListEx` (or root-empty + child `pMyLastList` affix tree for Amulets/Rare items)."""
     raw_entries = bytearray()
     for layer, stat_id, value in stats:
         raw_entries += struct.pack("<HHi", layer, stat_id, value)
     reader.write_heap(entries_addr, bytes(raw_entries))
 
+    if is_item_child_tree:
+        # Root StatListEx has empty +0x30 and +0x80, and points to child affix StatList at +0x68 (pMyLastList)
+        child_addr = statlist_addr + 0x100
+        child_buf = bytearray(0x58)
+        struct.pack_into("<II", child_buf, 0x10, owner_type, owner_id)
+        struct.pack_into("<I", child_buf, 0x18, 0x40)  # STATLIST_MAGIC
+        struct.pack_into("<QHHI", child_buf, 0x30, entries_addr, len(stats), max(capacity, len(stats)), 0)
+        reader.write_heap(child_addr, bytes(child_buf))
+
+        root_buf = bytearray(0xA8)
+        struct.pack_into("<II", root_buf, 0x10, owner_type, owner_id)
+        struct.pack_into("<I", root_buf, 0x18, 0x80000000)
+        # Also attach a fake sibling pointer at +0x48 belonging to ANOTHER item (id=999) to verify zero bleed!
+        other_sl_addr = statlist_addr + 0x180
+        other_buf = bytearray(0x58)
+        struct.pack_into("<II", other_buf, 0x10, UNIT_ITEM, 999)
+        struct.pack_into("<QHHI", other_buf, 0x30, entries_addr, len(stats), 16, 0)
+        reader.write_heap(other_sl_addr, bytes(other_buf))
+
+        struct.pack_into("<Q", root_buf, 0x48, other_sl_addr)
+        struct.pack_into("<Q", root_buf, 0x68, child_addr)
+        reader.write_heap(statlist_addr, bytes(root_buf))
+        return
+
     sl_buf = bytearray(0xA8)
-    struct.pack_into("<I", sl_buf, 0x18, 0x80000000)  # StatListEx flag
+    struct.pack_into("<II", sl_buf, 0x10, owner_type, owner_id)
+    struct.pack_into("<I", sl_buf, 0x18, 0x80000000)
     struct.pack_into("<QHHI", sl_buf, OFFSET_STATLIST_EXTRA_ARR, entries_addr, len(stats), max(capacity, len(stats)), 0)
     reader.write_heap(statlist_addr, bytes(sl_buf))
 
@@ -188,7 +216,14 @@ def test_full_dual_table_probe_discovers_bow_ammo_and_valkyrie_gear(tmp_path: Pa
     q_idata[0x55] = 0xFF                        # InvPage = equipped
     reader.write_heap(quiver_idata_addr, bytes(q_idata))
 
-    _make_statlist(reader, 0x230002800, 0x230002A00, [(0, 70, 387)])  # Stat#70 Quantity = 387
+    _make_statlist(
+        reader,
+        0x230002800,
+        0x230002A00,
+        [(0, 70, 387)],
+        owner_type=UNIT_ITEM,
+        owner_id=101,
+    )
     q_unit = bytearray(0x170)
     struct.pack_into("<IIII", q_unit, 0x00, UNIT_ITEM, 528, 101, 1)
     struct.pack_into("<Q", q_unit, OFFSET_UNIT_DATA, quiver_idata_addr)
@@ -207,7 +242,14 @@ def test_full_dual_table_probe_discovers_bow_ammo_and_valkyrie_gear(tmp_path: Pa
     struct.pack_into("<Q", v_inv, 0x18, pike_addr)
     reader.write_heap(valk_inv_addr, bytes(v_inv))
 
-    _make_statlist(reader, 0x240001800, 0x240001A00, [(0, 6, 4200 << 8), (0, 7, 4200 << 8)])
+    _make_statlist(
+        reader,
+        0x240001800,
+        0x240001A00,
+        [(0, 6, 4200 << 8), (0, 7, 4200 << 8)],
+        owner_type=UNIT_MONSTER,
+        owner_id=77,
+    )
     v_unit = bytearray(0x170)
     struct.pack_into("<IIII", v_unit, 0x00, UNIT_MONSTER, TXT_VALKYRIE, 77, 2)
     struct.pack_into("<Q", v_unit, OFFSET_UNIT_STATS, 0x240001800)
@@ -232,6 +274,9 @@ def test_full_dual_table_probe_discovers_bow_ammo_and_valkyrie_gear(tmp_path: Pa
             (0, 93, 40),            # +40% IAS
             (amp_layer, 198, 5),    # 5% CTC lvl 1 Amplify Damage on Striking
         ],
+        owner_type=UNIT_ITEM,
+        owner_id=202,
+        is_item_child_tree=True,
     )
     pike_unit = bytearray(0x170)
     struct.pack_into("<IIII", pike_unit, 0x00, UNIT_ITEM, 252, 202, 1)

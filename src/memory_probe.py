@@ -33,6 +33,8 @@ from src.paths import get_app_dir
 
 logger = logging.getLogger(__name__)
 
+# In-process cache: (pid, base_address) -> (client_table_addr, client_pat_name, ppgame_addr, pgame_pat_name)
+_PATTERN_CACHE: dict[tuple[int, int], tuple[int, str, int, str]] = {}
 IS_WINDOWS = sys.platform == "win32"
 
 # User-mode valid canonical x64 pointer bounds on Windows
@@ -875,104 +877,196 @@ class D2RMemoryAnalyzer:
             return 0, 0
         return first_ptr, int(w_count)
 
-    def _collect_stats_from_statlist_node(
+    def _statlist_matches_owner(self, sl_raw: bytes, expected_type: int, expected_id: int) -> bool:
+        """Verify `StatList` node header `(dwOwnerType, dwOwnerId)` matches the target unit.
+
+        In x64 `D2StatListStrc`:
+          +0x00: pMemPool (8B)
+          +0x08: pUnit    (8B)
+          +0x10: dwOwnerType (4B), +0x14: dwOwnerId (4B)
+        (Also checks +0x08/+0x0C in case pMemPool was omitted in a struct variant.)
+        """
+        for off in (0x10, 0x08):
+            if off + 8 <= len(sl_raw):
+                o_type, o_id = struct.unpack_from("<II", sl_raw, off)
+                if o_type == expected_type and o_id == expected_id:
+                    return True
+        return False
+
+    def _read_stat_array_entries(
+        self,
+        sl_raw: bytes,
+        arr_off: int,
+        merged: dict[tuple[int, int], int],
+        require_strict_stat_id: bool = False,
+    ) -> int:
+        """Read `(layer, stat_id, value)` entries from a `StatArray` at `sl_raw[arr_off]`."""
+        first_ptr, cnt = self._looks_like_stat_array(sl_raw, arr_off)
+        if not first_ptr or cnt <= 0:
+            return 0
+        entries_raw = self.r.read_bytes(first_ptr, cnt * 8)
+        if not entries_raw or len(entries_raw) < 8:
+            return 0
+
+        parsed: list[tuple[int, int, int]] = []
+        for i in range(len(entries_raw) // 8):
+            layer, stat_id, val = struct.unpack_from("<HHi", entries_raw, i * 8)
+            if require_strict_stat_id and stat_id >= 380:
+                return 0
+            if stat_id < 512:
+                parsed.append((stat_id, layer, val))
+
+        for stat_id, layer, val in parsed:
+            merged[(stat_id, layer)] = val
+        return len(parsed)
+
+    def _collect_item_statlist_tree(
         self,
         sl_addr: int,
+        item_unit_id: int,
         merged: dict[tuple[int, int], int],
-        visited_nodes: set[int],
+        visited: set[int],
+        is_root: bool,
         depth: int = 0,
     ) -> None:
-        """Read stats from a `StatList` / `StatListEx` node and recursively walk chained affix nodes."""
-        if depth > 16 or sl_addr in visited_nodes or not self.is_heap_ptr(sl_addr):
-            return
-        visited_nodes.add(sl_addr)
+        """Collect base & child Magic/Rare/Crafted/Unique/Runeword affix `StatList`s for ONE item.
 
-        sl_raw = self.r.read_bytes(sl_addr, 0xA8)
-        if not sl_raw or len(sl_raw) < 0x50:
+        CRITICAL ENGINE RULE discovered from live 3.4.29496.0 probe:
+        1. On an Item's ROOT `StatListEx` (`*(item + 0x88)`):
+           - Items without base defense/damage (Amulets, Rings, Charms) have `BaseStats (+0x30)`
+             AND `FullStats (+0x80)` BOTH empty `(NULL, 0)`! Their affixes live exclusively in
+             child `StatList` nodes (`pMyLastList / pMyStats` around `+0x68..+0x78`).
+           - Equipped items link their ROOT `StatListEx` into the wearing Actor's (`Player` /
+             `Valkyrie`) equipped list via `pPrevLink (+0x40)` and `pNextLink (+0x48)`! Therefore
+             we MUST NEVER follow sibling links onto nodes with a different `dwOwnerId`!
+        2. Every child `StatList` owned by this item carries `(dwOwnerType=4, dwOwnerId=item_unit_id)`.
+        """
+        if depth > 24 or sl_addr in visited or not self.is_heap_ptr(sl_addr):
+            return
+        visited.add(sl_addr)
+
+        sl_raw = self.r.read_bytes(sl_addr, 0xB0)
+        if not sl_raw or len(sl_raw) < 0x48:
+            return
+
+        # Enforce owner match so we NEVER bleed into sibling equipped items or Valkyrie's own buffs!
+        if not is_root and not self._statlist_matches_owner(sl_raw, UNIT_ITEM, item_unit_id):
             return
 
         (dw_flags,) = struct.unpack_from("<I", sl_raw, 0x18)
         is_extended = (dw_flags & 0x80000000) != 0
 
-        # 1. Read Base Stats array at +0x30 (present on ALL StatList & StatListEx nodes, including item affixes!)
-        base_ptr, base_cnt = self._looks_like_stat_array(sl_raw, OFFSET_STATLIST_BASE_ARR)
-        if base_ptr and base_cnt > 0:
-            entries_raw = self.r.read_bytes(base_ptr, base_cnt * 8)
-            if entries_raw:
-                for i in range(len(entries_raw) // 8):
-                    layer, stat_id, val = struct.unpack_from("<HHi", entries_raw, i * 8)
-                    if stat_id < 512:
-                        merged[(stat_id, layer)] = val
+        # Read this node's own StatArray at +0x30 (and +0x80 if StatListEx happens to populate it)
+        self._read_stat_array_entries(sl_raw, OFFSET_STATLIST_BASE_ARR, merged)
+        if is_extended and len(sl_raw) >= 0x90:
+            self._read_stat_array_entries(
+                sl_raw, OFFSET_STATLIST_EXTRA_ARR, merged, require_strict_stat_id=True
+            )
 
-        # 2. Read Full/Extra Stats array at +0x80 ONLY if this node is a `StatListEx` (0x80000000)
-        #    or if +0x80 genuinely passes strict StatArray header + entry sanity checks.
-        if len(sl_raw) >= 0x90:
-            extra_ptr, extra_cnt = self._looks_like_stat_array(sl_raw, OFFSET_STATLIST_EXTRA_ARR)
-            if extra_ptr and extra_cnt > 0:
-                entries_raw = self.r.read_bytes(extra_ptr, extra_cnt * 8)
-                if entries_raw and len(entries_raw) >= 8:
-                    # Sanity check that entries have plausible stat_id < 380 when dwFlags bit isn't set
-                    valid_entries = True
-                    parsed_batch: list[tuple[int, int, int]] = []
-                    for i in range(len(entries_raw) // 8):
-                        layer, stat_id, val = struct.unpack_from("<HHi", entries_raw, i * 8)
-                        if not is_extended and stat_id >= 380:
-                            valid_entries = False
-                            break
-                        if stat_id < 512:
-                            parsed_batch.append((stat_id, layer, val))
-                    if valid_entries:
-                        for stat_id, layer, val in parsed_batch:
-                            merged[(stat_id, layer)] = val
+        # Follow pointer slots:
+        # - On root StatListEx: scan child list pointers (+0x48..+0x78); any target MUST match (UNIT_ITEM, item_unit_id)!
+        # - On child StatList (depth >= 1): follow pPrevLink (+0x40) & pNextLink (+0x48) across all affix/rune sublists
+        #   that still match (UNIT_ITEM, item_unit_id)!
+        candidate_link_offsets = (
+            (0x68, 0x70, 0x78, 0x50, 0x58, 0x40, 0x48)
+            if is_root
+            else (0x40, 0x48, 0x68, 0x70, 0x78)
+        )
+        for link_off in candidate_link_offsets:
+            if link_off + 8 > len(sl_raw):
+                continue
+            (next_sl,) = struct.unpack_from("<Q", sl_raw, link_off)
+            if not self.is_heap_ptr(next_sl) or next_sl in visited:
+                continue
+            child_hdr = self.r.read_bytes(next_sl, 0x48)
+            if not child_hdr or len(child_hdr) < 0x20:
+                continue
+            if self._statlist_matches_owner(child_hdr, UNIT_ITEM, item_unit_id):
+                self._collect_item_statlist_tree(
+                    next_sl,
+                    item_unit_id,
+                    merged,
+                    visited,
+                    is_root=False,
+                    depth=depth + 1,
+                )
 
-        # 3. Follow chained StatList links (`pPrevLink/+0x40`, `pNextLink/+0x48`, and StatListEx child lists `+0x68, +0x70`)
-        link_offsets = [0x40, 0x48]
-        if is_extended and len(sl_raw) >= 0x78:
-            link_offsets.extend([0x68, 0x70])
-        elif len(sl_raw) >= 0x78:
-            # Probe +0x68/+0x70 cautiously in case item root StatListEx carries child affix lists without 0x80000000
-            link_offsets.extend([0x68, 0x70])
-
-        for link_off in link_offsets:
-            if link_off + 8 <= len(sl_raw):
-                (child_ptr,) = struct.unpack_from("<Q", sl_raw, link_off)
-                if self.is_heap_ptr(child_ptr) and child_ptr not in visited_nodes:
-                    # Verify target looks like a StatList node (its +0x30 has a valid StatArray or null empty array)
-                    child_peek = self.r.read_bytes(child_ptr, 0x50)
-                    if child_peek and len(child_peek) >= 0x40:
-                        c_ptr, c_cnt = self._looks_like_stat_array(child_peek, OFFSET_STATLIST_BASE_ARR)
-                        if c_ptr and c_cnt > 0:
-                            self._collect_stats_from_statlist_node(
-                                child_ptr, merged, visited_nodes, depth + 1
-                            )
-
-    def read_unit_stats(self, unit_addr: int) -> list[DecodedStat]:
-        """Read & merge `StatList` / `StatListEx` chains from `UnitAny.pStatsListEx (+0x88)`."""
+    def read_unit_stats(
+        self,
+        unit_addr: int,
+        unit_type: int = UNIT_MONSTER,
+        unit_id: int = 0,
+    ) -> list[DecodedStat]:
+        """Read stats for either an Actor (`Player`/`Monster`) or an `Item` (`UNIT_ITEM`)."""
         snap = self.r.read_bytes(unit_addr, 0xC0)
         if not snap or len(snap) < 0x98:
             return []
 
-        statlist_ptr = 0
-        for off in (OFFSET_UNIT_STATS, 0x80, 0x90, 0x98):
-            if off + 8 <= len(snap):
-                (cand,) = struct.unpack_from("<Q", snap, off)
-                if self.is_heap_ptr(cand):
-                    sl_raw = self.r.read_bytes(cand, 0x98)
-                    if sl_raw and len(sl_raw) >= 0x40:
-                        p_base, c_base = self._looks_like_stat_array(sl_raw, OFFSET_STATLIST_BASE_ARR)
-                        p_ext, c_ext = self._looks_like_stat_array(sl_raw, OFFSET_STATLIST_EXTRA_ARR)
-                        if (p_base and c_base > 0) or (p_ext and c_ext > 0):
+        if unit_type == UNIT_ITEM:
+            # On Items, DO NOT reject *(unit + 0x88) when root +0x30/+0x80 are empty (Amulets/Rings/Charms)!
+            statlist_ptr = 0
+            for off in (OFFSET_UNIT_STATS, 0x80, 0x98):
+                if off + 8 <= len(snap):
+                    (cand,) = struct.unpack_from("<Q", snap, off)
+                    if self.is_heap_ptr(cand):
+                        sl_hdr = self.r.read_bytes(cand, 0x28)
+                        if sl_hdr and len(sl_hdr) >= 0x20 and self._statlist_matches_owner(sl_hdr, UNIT_ITEM, unit_id):
                             statlist_ptr = cand
                             break
+            if not statlist_ptr:
+                (fallback_cand,) = struct.unpack_from("<Q", snap, OFFSET_UNIT_STATS)
+                if self.is_heap_ptr(fallback_cand):
+                    statlist_ptr = fallback_cand
 
-        if not statlist_ptr:
+            if not statlist_ptr:
+                return []
+
+            merged: dict[tuple[int, int], int] = {}
+            visited: set[int] = set()
+            self._collect_item_statlist_tree(
+                statlist_ptr, unit_id, merged, visited, is_root=True, depth=0
+            )
+            return [format_stat_entry(sid, lay, v) for (sid, lay), v in sorted(merged.items())]
+
+        # Actor (Player / Monster): read root StatListEx Base (+0x30) and FullStats (+0x80) directly
+        (actor_sl,) = struct.unpack_from("<Q", snap, OFFSET_UNIT_STATS)
+        if not self.is_heap_ptr(actor_sl):
+            return []
+        sl_raw = self.r.read_bytes(actor_sl, 0xA0)
+        if not sl_raw or len(sl_raw) < 0x48:
             return []
 
-        merged: dict[tuple[int, int], int] = {}
-        visited_nodes: set[int] = set()
-        self._collect_stats_from_statlist_node(statlist_ptr, merged, visited_nodes, depth=0)
+        merged_actor: dict[tuple[int, int], int] = {}
+        self._read_stat_array_entries(sl_raw, OFFSET_STATLIST_BASE_ARR, merged_actor)
+        if len(sl_raw) >= 0x90:
+            self._read_stat_array_entries(sl_raw, OFFSET_STATLIST_EXTRA_ARR, merged_actor)
+        return [format_stat_entry(sid, lay, v) for (sid, lay), v in sorted(merged_actor.items())]
 
-        return [format_stat_entry(sid, lay, v) for (sid, lay), v in sorted(merged.items())]
+    def dump_item_statlist_debug(self, item_addr: int) -> list[str]:
+        """Compact raw dump of `*(item_addr + 0x88)` (`StatListEx`) when an item yields 0 affixes."""
+        out: list[str] = []
+        root_ptr = self.read_u64(item_addr + OFFSET_UNIT_STATS)
+        if not root_ptr or not self.is_heap_ptr(root_ptr):
+            out.append(f"        [Debug] item+0x88 = 0x{root_ptr or 0:016X} (null/non-heap)")
+            return out
+        raw = self.r.read_bytes(root_ptr, 0xB0)
+        if not raw:
+            out.append(f"        [Debug] StatList@0x{root_ptr:016X} read failed")
+            return out
+        out.append(f"        [Debug] Root StatList@0x{root_ptr:016X} raw 64-bit slots:")
+        for off in range(0, len(raw) - 7, 8):
+            (qval,) = struct.unpack_from("<Q", raw, off)
+            lo_dw, hi_dw = qval & 0xFFFFFFFF, (qval >> 32) & 0xFFFFFFFF
+            note = ""
+            if self.is_heap_ptr(qval):
+                sub = self.r.read_bytes(qval, 0x20)
+                if sub and len(sub) >= 0x18:
+                    t1, id1 = struct.unpack_from("<II", sub, 0x10)
+                    note = f" -> heap(dwords@+0x10: type={t1}, id={id1})"
+                else:
+                    note = " -> heap"
+            out.append(f"          +0x{off:02X}: 0x{qval:016X} (dw0=0x{lo_dw:08X}, dw1=0x{hi_dw:08X}){note}")
+        return out
 
     def decode_item_unit(self, item_addr: int) -> tuple[DecodedItem | None, int, int, list[int]]:
         """Decode an Item `UnitAny` (`dwType == 4`).
@@ -1033,7 +1127,7 @@ class D2RMemoryAnalyzer:
                     elif target_d0 == UNIT_ITEM:
                         next_candidates.append(p_val)
 
-        stats = self.read_unit_stats(item_addr)
+        stats = self.read_unit_stats(item_addr, unit_type=UNIT_ITEM, unit_id=u_id)
         qty: int | None = None
         for st in stats:
             if st.stat_id == 70:
@@ -1494,28 +1588,9 @@ def run_memory_probe_with_reader(
     lines.append(f"  FileVersion   : {file_version}")
     lines.append(f"  SHA-256       : {sha256_hex}")
 
-    image_bytes, readable_bytes = reader.read_module_image()
-    sections = parse_pe_sections_from_image(image_bytes)
-    lines.append(f"  ReadableBytes : 0x{readable_bytes:08X} ({readable_bytes / (1024 * 1024):.2f} MB)")
-    if sections:
-        lines.append("  PE 区段列表 (Sections):")
-        for sec in sections[:8]:
-            lines.append(
-                f"    - {sec.name:<8} RVA=0x{sec.virtual_address:08X}  VirtualSize=0x{sec.virtual_size:08X}  Chars=0x{sec.characteristics:08X}"
-            )
-    lines.append("")
+    cache_key = (reader.pid, reader.base_address)
+    cached_addrs = _PATTERN_CACHE.get(cache_key)
 
-    # Restrict AOB scanning primarily to `.text` executable section if identified, else full image
-    scan_buf = image_bytes
-    scan_base_rva = 0
-    for sec in sections:
-        if sec.name == ".text" and sec.virtual_address + sec.virtual_size <= len(image_bytes):
-            scan_buf = image_bytes[sec.virtual_address : sec.virtual_address + sec.virtual_size]
-            scan_base_rva = sec.virtual_address
-            break
-
-    # --- STEP 2: Multi-Candidate AOB Pattern Scan ---
-    lines.append("[第 2 步：多候选特征码扫描定位 (Client UnitHashTable + Offline Server pGame)]")
     best_client_table = 0
     best_client_score = 0
     best_client_name = ""
@@ -1524,51 +1599,109 @@ def run_memory_probe_with_reader(
     best_pgame_players_off = OFFSET_PGAME_PLAYERS
     best_pgame_score = 0
     best_pgame_name = ""
-
     any_raw_signature_matched = False
 
-    for spec in CANDIDATE_PATTERNS:
-        pat = parse_ida_pattern(spec.signature)
-        rel_hits = scan_pattern_offsets(scan_buf, pat, max_matches=24)
-        rva_hits = [scan_base_rva + h for h in rel_hits]
-
-        if not rva_hits:
-            lines.append(f"  [MISS] {spec.name:<32} ({spec.mode}) | sig='{spec.signature}'")
-            continue
-
-        any_raw_signature_matched = True
-        lines.append(
-            f"  [HIT ] {spec.name:<32} ({spec.mode}) | matches={len(rva_hits)} | first_RVA=0x{rva_hits[0]:08X}"
+    if cached_addrs is not None:
+        c_tbl, c_name, ppgame_ptr, g_name = cached_addrs
+        c_score, c_counts = analyzer.validate_client_unit_table(c_tbl) if c_tbl else (0, {t: 0 for t in range(5)})
+        pg_val, pg_off, g_score, g_counts = (
+            analyzer.validate_server_pgame(ppgame_ptr) if ppgame_ptr else (0, OFFSET_PGAME_PLAYERS, 0, {t: 0 for t in range(5)})
         )
+        if c_score > 0 or g_score > 0:
+            lines.append("  ScanMode      : FAST_CACHE_HIT (复用同进程已锁定特征码地址，跳过 28MB 全模块重扫!)")
+            lines.append("")
+            lines.append("[第 2 步：多候选特征码扫描定位 (FAST_CACHE_HIT)]")
+            best_client_table, best_client_score, best_client_name = c_tbl, c_score, c_name
+            best_pgame_addr, best_pgame_players_off, best_pgame_score, best_pgame_name = (
+                pg_val,
+                pg_off,
+                g_score,
+                g_name,
+            )
+            any_raw_signature_matched = True
+            lines.append(
+                f"  [CACHE] {c_name:<31} => ClientTable=0x{c_tbl:016X} | score={c_score} (P={c_counts[0]}, M={c_counts[1]}, I={c_counts[4]})"
+            )
+            lines.append(
+                f"  [CACHE] {g_name:<31} => ppGame=0x{ppgame_ptr:016X} (*ppGame=0x{pg_val:016X}) | score={g_score} (P={g_counts[0]}, M={g_counts[1]}, I={g_counts[4]})"
+            )
+        else:
+            cached_addrs = None
 
-        for rva in rva_hits[:12]:
-            target = resolve_pattern_target(image_bytes, reader.base_address, rva, spec)
-            if target is None:
+    if cached_addrs is None:
+        image_bytes, readable_bytes = reader.read_module_image()
+        sections = parse_pe_sections_from_image(image_bytes)
+        lines.append(f"  ReadableBytes : 0x{readable_bytes:08X} ({readable_bytes / (1024 * 1024):.2f} MB)")
+        if sections:
+            lines.append("  PE 区段列表 (Sections):")
+            for sec in sections[:8]:
+                lines.append(
+                    f"    - {sec.name:<8} RVA=0x{sec.virtual_address:08X}  VirtualSize=0x{sec.virtual_size:08X}  Chars=0x{sec.characteristics:08X}"
+                )
+        lines.append("")
+
+        scan_buf = image_bytes
+        scan_base_rva = 0
+        for sec in sections:
+            if sec.name == ".text" and sec.virtual_address + sec.virtual_size <= len(image_bytes):
+                scan_buf = image_bytes[sec.virtual_address : sec.virtual_address + sec.virtual_size]
+                scan_base_rva = sec.virtual_address
+                break
+
+        # --- STEP 2: Multi-Candidate AOB Pattern Scan ---
+        lines.append("[第 2 步：多候选特征码扫描定位 (Client UnitHashTable + Offline Server pGame)]")
+        winning_ppgame_ptr = 0
+
+        for spec in CANDIDATE_PATTERNS:
+            pat = parse_ida_pattern(spec.signature)
+            rel_hits = scan_pattern_offsets(scan_buf, pat, max_matches=24)
+            rva_hits = [scan_base_rva + h for h in rel_hits]
+
+            if not rva_hits:
+                lines.append(f"  [MISS] {spec.name:<32} ({spec.mode}) | sig='{spec.signature}'")
                 continue
 
-            if spec.category == "client_unit_table":
-                score, counts = analyzer.validate_client_unit_table(target)
-                lines.append(
-                    f"         -> instr=0x{reader.base_address + rva:016X} => ClientTable=0x{target:016X} "
-                    f"| valid_score={score} (P={counts[0]}, M={counts[1]}, O={counts[2]}, Mis={counts[3]}, I={counts[4]})"
-                )
-                # Accept either validated active table OR unique 1-match structural address (when in lobby/menu)
-                if score > best_client_score or (best_client_table == 0 and len(rva_hits) == 1):
-                    best_client_score = score
-                    best_client_table = target
-                    best_client_name = spec.name
+            any_raw_signature_matched = True
+            lines.append(
+                f"  [HIT ] {spec.name:<32} ({spec.mode}) | matches={len(rva_hits)} | first_RVA=0x{rva_hits[0]:08X}"
+            )
 
-            elif spec.category == "server_pgame":
-                pgame_val, p_off, score, counts = analyzer.validate_server_pgame(target)
-                lines.append(
-                    f"         -> instr=0x{reader.base_address + rva:016X} => ppGame=0x{target:016X} (*ppGame=0x{pgame_val:016X}) "
-                    f"| table_off=+0x{p_off:04X} | valid_score={score} (P={counts[0]}, M={counts[1]}, O={counts[2]}, I={counts[4]})"
-                )
-                if score > best_pgame_score:
-                    best_pgame_score = score
-                    best_pgame_addr = pgame_val
-                    best_pgame_players_off = p_off
-                    best_pgame_name = spec.name
+            for rva in rva_hits[:12]:
+                target = resolve_pattern_target(image_bytes, reader.base_address, rva, spec)
+                if target is None:
+                    continue
+
+                if spec.category == "client_unit_table":
+                    score, counts = analyzer.validate_client_unit_table(target)
+                    lines.append(
+                        f"         -> instr=0x{reader.base_address + rva:016X} => ClientTable=0x{target:016X} "
+                        f"| valid_score={score} (P={counts[0]}, M={counts[1]}, O={counts[2]}, Mis={counts[3]}, I={counts[4]})"
+                    )
+                    if score > best_client_score or (best_client_table == 0 and len(rva_hits) == 1):
+                        best_client_score = score
+                        best_client_table = target
+                        best_client_name = spec.name
+
+                elif spec.category == "server_pgame":
+                    pgame_val, p_off, score, counts = analyzer.validate_server_pgame(target)
+                    lines.append(
+                        f"         -> instr=0x{reader.base_address + rva:016X} => ppGame=0x{target:016X} (*ppGame=0x{pgame_val:016X}) "
+                        f"| table_off=+0x{p_off:04X} | valid_score={score} (P={counts[0]}, M={counts[1]}, O={counts[2]}, I={counts[4]})"
+                    )
+                    if score > best_pgame_score:
+                        best_pgame_score = score
+                        best_pgame_addr = pgame_val
+                        best_pgame_players_off = p_off
+                        best_pgame_name = spec.name
+                        winning_ppgame_ptr = target
+
+        if best_client_table or winning_ppgame_ptr:
+            _PATTERN_CACHE[cache_key] = (
+                best_client_table,
+                best_client_name,
+                winning_ppgame_ptr,
+                best_pgame_name,
+            )
 
     pattern_hit = (best_client_table != 0) or (best_pgame_addr != 0 and best_pgame_score > 0)
     if not pattern_hit:
@@ -1694,7 +1827,7 @@ def run_memory_probe_with_reader(
 
             found_special_monsters += 1
             m_label = KNOWN_SUMMON_OR_MERC_TXT.get(m_txt, f"SpecialMonster(txtFileNo={m_txt})")
-            m_stats = analyzer.read_unit_stats(m_addr)
+            m_stats = analyzer.read_unit_stats(m_addr, unit_type=UNIT_MONSTER, unit_id=m_uid)
             hp_val = next((s.value >> 8 for s in m_stats if s.stat_id == 6), None)
             max_hp_val = next((s.value >> 8 for s in m_stats if s.stat_id == 7), None)
 
@@ -1729,6 +1862,7 @@ def run_memory_probe_with_reader(
                     lines.append("    (未遍历到装备节点，打印该单位 +0x70..+0xD0 指针邻域供核对：)")
                     lines.extend(analyzer.dump_unit_pointer_neighborhood(m_addr))
             else:
+                debug_dumped_count = 0
                 for idx, vit in enumerate(m_items, start=1):
                     base_hint = KNOWN_ITEM_TXT_NAMES.get(vit.txt_file_no, f"txt#{vit.txt_file_no}")
                     lines.append(
@@ -1737,6 +1871,9 @@ def run_memory_probe_with_reader(
                     )
                     if not vit.stats:
                         lines.append("        (无可读 StatList 词缀)")
+                        if vit.quality >= 4 and debug_dumped_count < 2:
+                            debug_dumped_count += 1
+                            lines.extend(analyzer.dump_item_statlist_debug(vit.unit_addr))
                     for st in vit.stats:
                         lines.append(
                             f"        • {st.label:<56} [raw: stat_id={st.stat_id}, layer={st.layer}, val={st.value}]"
