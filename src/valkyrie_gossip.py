@@ -170,26 +170,40 @@ SKILL_TAB_NAMES_I18N: dict[tuple[int, int], tuple[str, str, str]] = {
     (6, 0): ("陷阱系", "陷阱系", "Traps"),
     (6, 1): ("暗影修行系", "暗影修行系", "Shadow Disc"),
     (6, 2): ("武学艺术系", "武學藝術系", "Martial Arts"),
+    (7, 0): ("术士混沌系", "術士混沌系", "Warlock Chaos"),
+    (7, 1): ("术士恶魔系", "術士惡魔系", "Warlock Demon"),
+    (7, 2): ("术士邪术系", "術士邪術系", "Warlock Eldritch"),
 }
 
 CTC_SKILLS_I18N: dict[int, tuple[str, str, str]] = {
+    17: ("内视", "內視", "Inner Sight"),
+    22: ("导引箭", "導引箭", "Guided Arrow"),
+    28: ("诱饵", "誘餌", "Decoy"),
+    31: ("冻结之箭", "凍結之箭", "Freezing Arrow"),
     38: ("充能弹", "充能彈", "Charged Bolt"),
     42: ("静态力场", "靜態力場", "Static Field"),
+    43: ("心灵传动", "心靈傳動", "Telekinesis"),
     44: ("霜之新星", "霜之新星", "Frost Nova"),
     48: ("新星", "新星", "Nova"),
     49: ("闪电", "閃電", "Lightning"),
+    52: ("火焰强化", "火焰強化", "Enchant"),
     53: ("连锁闪电", "連鎖閃電", "Chain Lightning"),
+    54: ("传送", "傳送", "Teleport"),
     59: ("暴风雪", "暴風雪", "Blizzard"),
     64: ("冰封球", "冰封球", "Frozen Orb"),
     66: ("伤害加深", "傷害加深", "Amplify Damage"),
+    68: ("白骨装甲", "白骨裝甲", "Bone Armor"),
     71: ("微暗灵视", "微暗靈視", "Dim Vision"),
     72: ("削弱", "削弱", "Weaken"),
     77: ("恐惧", "恐懼", "Terror"),
+    78: ("骨墙", "骨牆", "Bone Wall"),
     82: ("偷取生命", "偷取生命", "Life Tap"),
     87: ("衰老", "衰老", "Decrepify"),
     91: ("降低抵抗", "降低抵抗", "Lower Resist"),
     225: ("火焰风暴", "火焰風暴", "Firestorm"),
-    245: ("小旋风", "小旋風", "Twister"),
+    240: ("旋风", "旋風", "Twister"),
+    245: ("龙卷风", "龍捲風", "Tornado"),
+    273: ("心灵爆震", "心靈爆震", "Mind Blast"),
     278: ("淬毒", "淬毒", "Venom"),
 }
 
@@ -200,6 +214,7 @@ SIMPLE_AFFIX_LABELS: dict[int, tuple[str, str, str]] = {
     3: ("+{v}体能", "+{v}體能", "+{v} Vit"),
     7: ("+{v}生命", "+{v}生命", "+{v} Life"),
     9: ("+{v}法力", "+{v}法力", "+{v} Mana"),
+    11: ("+{v}耐力", "+{v}耐力", "+{v} Stamina"),
     16: ("+{v}%防御", "+{v}%防禦", "+{v}% ED"),
     19: ("+{v}准确率", "+{v}準確率", "+{v} AR"),
     20: ("+{v}%格挡", "+{v}%格擋", "+{v}% Block"),
@@ -208,6 +223,8 @@ SIMPLE_AFFIX_LABELS: dict[int, tuple[str, str, str]] = {
     23: ("+{v}最小伤", "+{v}最小傷", "+{v} Min"),
     24: ("+{v}最大伤", "+{v}最大傷", "+{v} Max"),
     25: ("+{v}%增伤", "+{v}%增傷", "+{v}% Dmg"),
+    27: ("法力回复+{v}%", "法力回復+{v}%", "Regen Mana +{v}%"),
+    28: ("耐力恢复+{v}%", "耐力恢復+{v}%", "Heal Stam +{v}%"),
     34: ("物伤减免{v}", "物傷減免{v}", "DR {v}"),
     35: ("魔伤减免{v}", "魔傷減免{v}", "MDR {v}"),
     36: ("物免+{v}%", "物免+{v}%", "DR +{v}%"),
@@ -250,8 +267,15 @@ SIMPLE_AFFIX_LABELS: dict[int, tuple[str, str, str]] = {
     150: ("减速{v}%", "減速{v}%", "Slow {v}%"),
     152: ("无法破坏", "無法破壞", "Indestructible"),
     153: ("无法冰冻", "無法冰凍", "CBF"),
+    154: ("耐力消耗-{v}%", "耐力消耗-{v}%", "Slow Stam -{v}%"),
+    156: ("+{v}%穿刺", "+{v}%穿刺", "+{v}% Pierce"),
+    157: ("Lv{v}魔法箭", "Lv{v}魔法箭", "L{v} Magic Arrow"),
+    158: ("Lv{v}爆裂箭", "Lv{v}爆裂箭", "L{v} Exploding Arrow"),
+    159: ("+{v}最小投掷伤", "+{v}最小投擲傷", "+{v} Throw Min"),
+    160: ("+{v}最大投掷伤", "+{v}最大投擲傷", "+{v} Throw Max"),
     194: ("{v}孔", "{v}孔", "{v}os"),
     252: ("自动修耐久", "自動修耐久", "Self-Repair"),
+    253: ("自动回数量", "自動回數量", "Replenish Qty"),
 }
 
 
@@ -322,8 +346,10 @@ def _format_item_affixes(item: DecodedItem, lang: str) -> tuple[list[tuple[str, 
 
     by_id: dict[int, list[tuple[int, int]]] = {}
     for st in source_stats:
-        # Skip white base-only stats (base def, durability, armor speed penalty, weapon base speed, poison count)
-        if st.stat_id in {31, 67, 68, 70, 72, 73, 75, 326}:
+        # Skip white base-only & hidden engine-internal non-tooltip stats:
+        # 31=base_def, 67=armor_vel, 68=wpn_ias, 70=qty, 71=value, 72/73/75=dur,
+        # 172=alignment (server-only faction flag, blank descstrpos), 326=poison_count
+        if st.stat_id in {31, 67, 68, 70, 71, 72, 73, 75, 172, 326}:
             continue
         if not has_distinct_affixes and st.stat_id in {21, 22, 23, 24}:
             if base_m.get((st.stat_id, st.layer)) == st.value:
@@ -464,16 +490,45 @@ def _format_item_affixes(item: DecodedItem, lang: str) -> tuple[list[tuple[str, 
     else:
         by_id.pop(59, None)
 
-    # 7. Deduplicate dual 1H/2H flat min/max damage on rings/weapons (21==23 or 22==24)
-    if 21 in by_id and 23 in by_id and by_id[21][0][1] == by_id[23][0][1]:
-        by_id.pop(23, None)
-    if 22 in by_id and 24 in by_id and by_id[22][0][1] == by_id[24][0][1]:
-        by_id.pop(24, None)
+    # 7. Deduplicate simultaneous 1H / 2H / Throw flat min/max damage on jewelry & weapons (21/23/159 & 22/24/160)
+    if 21 in by_id or 23 in by_id:
+        min_ref = by_id[21][0][1] if 21 in by_id else by_id[23][0][1]
+        if 21 in by_id and 23 in by_id and by_id[21][0][1] == by_id[23][0][1]:
+            by_id.pop(23, None)
+        if 159 in by_id and by_id[159][0][1] == min_ref:
+            by_id.pop(159, None)
+    if 22 in by_id or 24 in by_id:
+        max_ref = by_id[22][0][1] if 22 in by_id else by_id[24][0][1]
+        if 22 in by_id and 24 in by_id and by_id[22][0][1] == by_id[24][0][1]:
+            by_id.pop(24, None)
+        if 160 in by_id and by_id[160][0][1] == max_ref:
+            by_id.pop(160, None)
+
+    # 7b. Charged Skills (204: layer = (skill_id << 6) | slvl, val = (max_charges << 8) | cur_charges)
+    for layer, raw_val in by_id.pop(204, []):
+        if layer <= 0:
+            continue
+        slvl = layer & 0x3F
+        sk_id = layer >> 6
+        cur_c = raw_val & 0xFF
+        max_c = (raw_val >> 8) & 0xFF
+        if sk_id in CTC_SKILLS_I18N:
+            sk_name = _pick_i18n(CTC_SKILLS_I18N[sk_id], lang)
+        elif sk_id >= 360:
+            sk_name = (f"术士技#{sk_id}", f"術士技#{sk_id}", f"Warlock#{sk_id}")[li]
+        else:
+            sk_name = (f"技能#{sk_id}", f"技能#{sk_id}", f"Skill#{sk_id}")[li]
+        c_str = f"{cur_c}/{max_c}" if max_c > 0 else str(cur_c)
+        if lang == "en":
+            chips.append((f"L{slvl} {sk_name} ({c_str}chg)", "normal"))
+        else:
+            chg_word = "聚气" if lang == "zh-CN" else "聚氣"
+            chips.append((f"Lv{slvl}{sk_name}({c_str}{chg_word})", "normal"))
 
     # 8. Remaining simple stats
     for stat_id in sorted(by_id.keys()):
         for layer, raw_val in by_id[stat_id]:
-            val = (raw_val >> 8) if stat_id in {6, 7, 8, 9} else raw_val
+            val = (raw_val >> 8) if stat_id in {6, 7, 8, 9, 10, 11} else raw_val
             if stat_id == 96:
                 metrics["frw"] += val
             elif stat_id == 93:

@@ -371,10 +371,10 @@ def test_page_edge_statlist_and_parent_backptr_child_affixes() -> None:
     struct.pack_into("<Q", child_buf, 0x68, root_sl_addr)
     reader.write_heap(child_sl_addr, bytes(child_buf))
 
-    root_buf = bytearray(0x180)
+    root_buf = bytearray(0x110)
     struct.pack_into("<II", root_buf, 0x08, UNIT_ITEM, 603)
     struct.pack_into("<I", root_buf, 0x1C, 0x80000000)
-    struct.pack_into("<Q", root_buf, 0x138, child_sl_addr)
+    struct.pack_into("<Q", root_buf, 0xD0, child_sl_addr)  # Verified D2R 3.4 pMyLastList @ +0xD0!
     reader.write_heap(root_sl_addr, bytes(root_buf))
 
     item_buf = bytearray(0xC0)

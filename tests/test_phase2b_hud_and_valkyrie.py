@@ -252,7 +252,18 @@ def test_24byte_qqq_valkyrie_war_pike_and_multilingual_gossip_card() -> None:
         valk_inv,
         gloves_addr,
         base_stats=[],
-        affix_stats=[(0, 7, 26 << 8), (0, 41, 40), (41, 188, 2)],  # +2 Druid Shape Shifting (layer=41)
+        affix_stats=[
+            (0, 7, 26 << 8),
+            (0, 11, 5120),      # +20 Max Stamina (shifted >> 8)
+            (0, 22, 4),         # +4 Max 1H Dmg
+            (0, 24, 4),         # +4 Max 2H Dmg
+            (0, 160, 4),        # +4 Max Throw Dmg (must deduplicate with +4 Max!)
+            (0, 28, 50),        # +50% Heal Stamina
+            (0, 41, 40),
+            (41, 188, 2),       # +2 Druid Shape Shifting (layer=41)
+            (56, 188, 2),       # +2 Warlock Chaos (layer=56)
+            (2821, 204, 8210),  # Lvl 5 Frost Nova (18/32 Charges)
+        ],
     )
     # War Pike: Base 33-178, Affixes +61% ED (17 & 18), +2 Min 2H Dmg (23), Poison 54*100f (57/58/59 + 326), +8% PRes
     _write_24b_item(
@@ -296,6 +307,22 @@ def test_24byte_qqq_valkyrie_war_pike_and_multilingual_gossip_card() -> None:
     struct.pack_into("<Q", pgame_buf, OFFSET_PGAME_ITEMS + (303 & 0x7F) * 8, gloves_addr)
     reader.write_heap(pgame_addr, bytes(pgame_buf))
 
+    # Add adjacent Valkyrie monster StatListEx right at `amu_sl + 0x110` in contiguous memory
+    # carrying innate `+350 AR, +16 Min, +41 Max` to prove strict 0x110-byte boundary NEVER bleeds!
+    amu_sl_addr = amu_addr + 0x400
+    adj_monster_ent = amu_addr + 0xE00
+    reader.write_heap(
+        adj_monster_ent,
+        struct.pack("<HHi", 0, 19, 350) + struct.pack("<HHi", 0, 21, 16) + struct.pack("<HHi", 0, 22, 41),
+    )
+    adj_monster_sl = bytearray(0x110)
+    struct.pack_into("<II", adj_monster_sl, 0x08, UNIT_MONSTER, 36)
+    struct.pack_into("<I", adj_monster_sl, 0x1C, 0x80000000)
+    struct.pack_into("<QQQ", adj_monster_sl, OFFSET_STATLIST_FULL_ARR, adj_monster_ent, 3, 4)
+    # Concatenate item's 0x110 StatListEx + adjacent 0x110 monster StatListEx in one contiguous 0x220 slab!
+    orig_amu_sl = reader.heap[amu_sl_addr][:0x110]
+    reader.write_heap(amu_sl_addr, orig_amu_sl + bytes(adj_monster_sl))
+
     v_snap = extract_valkyrie_snapshot_from_reader(reader)
     assert v_snap.found is True
     assert v_snap.unit_id == 36
@@ -311,8 +338,15 @@ def test_24byte_qqq_valkyrie_war_pike_and_multilingual_gossip_card() -> None:
     assert "+2最小伤" in card_cn.html_body
     assert "+21毒伤/4s" in card_cn.html_body
     assert "Stat#326" not in card_cn.html_body
+    assert "+350准确率" not in card_cn.html_body  # Proves 0x110 slab neighbor never bleeds!
     assert "霜之新星" in card_cn.html_body
     assert "+2德鲁伊变形系" in card_cn.html_body
+    assert "+2术士混沌系" in card_cn.html_body
+    assert "+20耐力" in card_cn.html_body
+    assert "耐力恢复+50%" in card_cn.html_body
+    assert "Lv5霜之新星(18/32聚气)" in card_cn.html_body
+    assert "Stat#160" not in card_cn.html_body
+    assert "Stat#204" not in card_cn.html_body
     assert "Stat#188" not in card_cn.html_body
     assert "⚡电+46%" in card_cn.one_liner
 

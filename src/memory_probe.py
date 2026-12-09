@@ -65,10 +65,15 @@ OFFSET_UNIT_INVENTORY = 0x90  # uintptr_t (Inventory*)
 OFFSET_CLIENT_NEXT = 0x150    # uintptr_t (Client UnitHashTable next pointer)
 OFFSET_SERVER_NEXT = 0x158    # uintptr_t (Server pGame UnitTable next pointer)
 
-# StatListEx internal array offsets (D2R 3.4.29496.0 x64: 24-byte `<QQQ` `D2StatArrayStrc`)
-OFFSET_STATLIST_BASE_ARR = 0x30   # BaseStats: (uintptr_t pStat, uint64 nStatCount, uint64 nStatCap)
+# StatListEx internal offsets (verified from live D2R 3.4.29496.0 slab dump:
+# sizeof(D2StatListStrc) == 0x80 bytes, sizeof(D2StatListExStrc) == 0x110 bytes!)
+SIZEOF_STATLIST_BASE = 0x80
+SIZEOF_STATLIST_EX = 0x110
+OFFSET_STATLIST_BASE_ARR = 0x30   # BaseStats: 24B <QQQ> (pStat, uint64 nStatCount, uint64 nStatCap)
 OFFSET_STATLIST_EXTRA_ARR = 0x80  # Legacy/synthetic extra array slot
-OFFSET_STATLIST_FULL_ARR = 0xE8   # Verified D2R 3.4 FullStats (<QQQ> at +0xE8..+0xFF)
+OFFSET_STATLIST_MYLAST = 0xD0     # D2StatListStrc* pMyLastList (child affix list tail)
+OFFSET_STATLIST_MYSTATS = 0xD8    # D2StatListStrc* pMyStats (child affix list head)
+OFFSET_STATLIST_FULL_ARR = 0xE8   # Verified D2R 3.4 FullStats: 24B <QQQ> at +0xE8..+0xFF
 
 # Server pGame internal UnitHashTable offsets (D2R 3.x x64, 128 * 8 = 0x400 stride each)
 OFFSET_PGAME_PLAYERS = 0x2230
@@ -664,8 +669,15 @@ def format_stat_entry(stat_id: int, layer: int, value: int) -> DecodedStat:
         return DecodedStat(stat_id=stat_id, layer=layer, value=value, label=desc)
 
     base_name = STAT_NAMES.get(stat_id, f"Stat#{stat_id}")
-    if stat_id in {6, 7, 8, 9}:
+    if stat_id in {6, 7, 8, 9, 10, 11}:
         desc = f"{base_name}: {value >> 8} (raw={value})"
+    elif stat_id == 204 and layer > 0:
+        slvl = layer & 0x3F
+        sk_id = layer >> 6
+        cur_c = value & 0xFF
+        max_c = (value >> 8) & 0xFF
+        sk_name = CTC_SKILL_NAMES.get(sk_id, f"Skill#{sk_id}")
+        desc = f"聚气技能 (Charged Skill): {slvl} 级 【{sk_name}】 ({cur_c}/{max_c} 聚气)"
     elif stat_id == 83:
         cls_name = PLAYER_CLASS_NAMES.get(layer, f"Class#{layer}")
         desc = f"{base_name} [{cls_name}]: +{value}"
@@ -1101,7 +1113,11 @@ class D2RMemoryAnalyzer:
             return
         visited.add(sl_addr)
 
-        sl_raw = self._read_struct_prefix(sl_addr, max_size=0x240, min_size=0x48)
+        # CRITICAL SLAB BOUNDARY: sizeof(D2StatListExStrc) == 0x110 and sizeof(D2StatListStrc) == 0x80!
+        # Never read past 0x110 (root) or 0x80 (child), otherwise we cross into the adjacent StatListEx
+        # in Blizzard's slab pool (e.g. Valkyrie's own monster StatListEx holding +350 AR / +16-41 Dmg)!
+        read_cap = SIZEOF_STATLIST_EX if is_root else SIZEOF_STATLIST_BASE
+        sl_raw = self._read_struct_prefix(sl_addr, max_size=read_cap, min_size=0x48)
         if not sl_raw or len(sl_raw) < 0x48:
             return
 
@@ -1114,32 +1130,26 @@ class D2RMemoryAnalyzer:
         # 1. Always read BaseStats at +0x30
         self._read_stat_array_entries(sl_raw, OFFSET_STATLIST_BASE_ARR, merged)
 
-        # 2. On StatListEx (up to 0x240 bytes in D2R 3.4), sweep +0x80..end for shifted FullStats/ModStats arrays
-        max_scan = len(sl_raw) - 16 if is_extended else min(len(sl_raw) - 16, 0x88)
-        for arr_off in range(0x80, max(0x80, max_scan + 1), 8):
-            p_cand, c_cand = self._looks_like_stat_array(sl_raw, arr_off, allow_zero_cap=False)
-            if p_cand and 0 < c_cand <= 64 and p_cand != root_sl_addr:
-                # Ensure p_cand is a StatEntry buffer and NOT a StatList node (whose +0x08/+0x0C is owner=(4, id))
-                target_peek = self.r.read_bytes(p_cand, 0x20)
-                if target_peek and len(target_peek) >= 0x20:
-                    f18, f1c = struct.unpack_from("<II", target_peek, 0x18)
-                    if ((f18 | f1c) & 0x80000000) != 0 and self._statlist_matches_owner(target_peek, UNIT_ITEM, item_unit_id):
-                        continue
-                self._read_stat_array_entries(
-                    sl_raw, arr_off, merged, require_strict_stat_id=True
-                )
+        # 2. On StatListEx (0x110 bytes), check FullStats (+0xE8) or synthetic +0x80
+        if is_extended:
+            for arr_off in (OFFSET_STATLIST_FULL_ARR, OFFSET_STATLIST_EXTRA_ARR):
+                if arr_off + 12 <= len(sl_raw):
+                    p_cand, c_cand = self._looks_like_stat_array(sl_raw, arr_off, allow_zero_cap=False)
+                    if p_cand and 0 < c_cand <= 64 and p_cand != root_sl_addr:
+                        self._read_stat_array_entries(
+                            sl_raw, arr_off, merged, require_strict_stat_id=True
+                        )
 
-        # 3. Sweep pointer slots:
-        #    - On ROOT StatListEx: ONLY sweep +0x80..end (e.g. +0xD0 pMyLastList / +0xD8 pMyStats),
-        #      NEVER +0x68/+0x70/+0x78 (which are the wearing Actor's sibling/parent links!).
-        #    - On child StatList (depth >= 1): sweep +0x40..+0x80 to chain sibling affix sublists of THIS item.
+        # 3. Follow child affix lists:
+        #    - On ROOT StatListEx (0x110B): ONLY check child list slots +0x80..+0x108 (e.g. +0xD0/+0xD8).
+        #    - On plain 0x80B child StatList (depth >= 1): ONLY check +0x40..+0x78 (`pPrevLink/+0x68`, `pNextLink/+0x78`).
         start_link_off = 0x80 if is_root else 0x40
-        ptr_limit = len(sl_raw) - 8 if is_extended else min(len(sl_raw) - 8, 0x88)
+        ptr_limit = min(len(sl_raw) - 8, 0x108 if is_extended else 0x78)
         for link_off in range(start_link_off, ptr_limit + 1, 8):
             (next_sl,) = struct.unpack_from("<Q", sl_raw, link_off)
             if not self.is_heap_ptr(next_sl) or next_sl in visited:
                 continue
-            child_hdr = self._read_struct_prefix(next_sl, max_size=0x88, min_size=0x20)
+            child_hdr = self._read_struct_prefix(next_sl, max_size=SIZEOF_STATLIST_BASE, min_size=0x20)
             if not child_hdr or len(child_hdr) < 0x20:
                 continue
             if self._statlist_is_child_of_item(child_hdr, item_unit_id, root_sl_addr):
@@ -1185,7 +1195,9 @@ class D2RMemoryAnalyzer:
         if not statlist_ptr:
             return [], [], [], []
 
-        root_raw = self._read_struct_prefix(statlist_ptr, max_size=0x240, min_size=0x48)
+        # Strictly clamp root StatListEx to SIZEOF_STATLIST_EX (0x110 bytes) so we NEVER read into
+        # the next adjacent StatListEx in Blizzard's 0x110-byte slab allocator!
+        root_raw = self._read_struct_prefix(statlist_ptr, max_size=SIZEOF_STATLIST_EX, min_size=0x48)
         base_map: dict[tuple[int, int], int] = {}
         full_map: dict[tuple[int, int], int] = {}
         affix_map: dict[tuple[int, int], int] = {}
@@ -1194,7 +1206,6 @@ class D2RMemoryAnalyzer:
             self._read_stat_array_entries(root_raw, OFFSET_STATLIST_BASE_ARR, base_map)
             dw_f18, dw_f1c = struct.unpack_from("<II", root_raw, 0x18) if len(root_raw) >= 0x20 else (0, 0)
             if ((dw_f18 | dw_f1c) & 0x80000000) != 0:
-                # Check verified D2R 3.4 FullStats (+0xE8) first, then fallback sweep
                 if len(root_raw) >= OFFSET_STATLIST_FULL_ARR + 16:
                     self._read_stat_array_entries(
                         root_raw, OFFSET_STATLIST_FULL_ARR, full_map, require_strict_stat_id=True
@@ -1204,13 +1215,13 @@ class D2RMemoryAnalyzer:
                         root_raw, OFFSET_STATLIST_EXTRA_ARR, full_map, require_strict_stat_id=True
                     )
 
-                # Walk child affix StatLists (depth >= 1) from +0x80..end (never +0x68/+0x70/+0x78 sibling links!)
+                # Walk child affix StatLists (depth >= 1) strictly within 0x80..0x108 (e.g. +0xD0/+0xD8)!
                 visited_children: set[int] = {statlist_ptr}
-                for link_off in range(0x80, len(root_raw) - 7, 8):
+                for link_off in range(0x80, min(len(root_raw) - 7, 0x109), 8):
                     (next_sl,) = struct.unpack_from("<Q", root_raw, link_off)
                     if not self.is_heap_ptr(next_sl) or next_sl in visited_children:
                         continue
-                    child_hdr = self._read_struct_prefix(next_sl, max_size=0x88, min_size=0x20)
+                    child_hdr = self._read_struct_prefix(next_sl, max_size=SIZEOF_STATLIST_BASE, min_size=0x20)
                     if child_hdr and len(child_hdr) >= 0x20 and self._statlist_is_child_of_item(
                         child_hdr, unit_id, statlist_ptr
                     ):
@@ -1254,22 +1265,23 @@ class D2RMemoryAnalyzer:
         if not snap or len(snap) < 0x98:
             return []
 
-        # Actor (Player / Monster): read full 0x240 StatListEx (Base @ +0x30 and FullStats in +0x80..+0x230)
+        # Actor (Player / Monster): read strict 0x110-byte StatListEx (Base @ +0x30 and FullStats @ +0xE8)
         (actor_sl,) = struct.unpack_from("<Q", snap, OFFSET_UNIT_STATS)
         if not self.is_heap_ptr(actor_sl):
             return []
-        sl_raw = self._read_struct_prefix(actor_sl, max_size=0x240, min_size=0x48)
+        sl_raw = self._read_struct_prefix(actor_sl, max_size=SIZEOF_STATLIST_EX, min_size=0x48)
         if not sl_raw or len(sl_raw) < 0x48:
             return []
 
         merged_actor: dict[tuple[int, int], int] = {}
         self._read_stat_array_entries(sl_raw, OFFSET_STATLIST_BASE_ARR, merged_actor)
-        for arr_off in range(0x80, len(sl_raw) - 15, 8):
-            p_cand, c_cand = self._looks_like_stat_array(sl_raw, arr_off, allow_zero_cap=False)
-            if p_cand and 0 < c_cand <= 128:
-                self._read_stat_array_entries(
-                    sl_raw, arr_off, merged_actor, require_strict_stat_id=True
-                )
+        for arr_off in (OFFSET_STATLIST_FULL_ARR, OFFSET_STATLIST_EXTRA_ARR):
+            if arr_off + 12 <= len(sl_raw):
+                p_cand, c_cand = self._looks_like_stat_array(sl_raw, arr_off, allow_zero_cap=False)
+                if p_cand and 0 < c_cand <= 128:
+                    self._read_stat_array_entries(
+                        sl_raw, arr_off, merged_actor, require_strict_stat_id=True
+                    )
         return [format_stat_entry(sid, lay, v) for (sid, lay), v in sorted(merged_actor.items())]
 
     def dump_item_statlist_debug(self, item_addr: int) -> list[str]:
