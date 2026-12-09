@@ -104,15 +104,22 @@ def _build_minimal_pe_header(buf: bytearray) -> None:
     struct.pack_into("<IIIIIIHHI", buf, s2 + 8, 0x8000, 0xA000, 0, 0, 0, 0, 0, 0, 0xC0000040)
 
 
-def _make_statlist(reader: FakeProcessMemoryReader, statlist_addr: int, entries_addr: int, stats: list[tuple[int, int, int]]) -> None:
-    """Create a synthetic `StatListEx` + `(layer, stat_id, value)` array on the fake heap."""
+def _make_statlist(
+    reader: FakeProcessMemoryReader,
+    statlist_addr: int,
+    entries_addr: int,
+    stats: list[tuple[int, int, int]],
+    capacity: int = 16,
+) -> None:
+    """Create a synthetic `StatListEx` with non-zero `uint16 wCapacity` (emulating real D2R dynamic arrays!)."""
     raw_entries = bytearray()
     for layer, stat_id, value in stats:
         raw_entries += struct.pack("<HHi", layer, stat_id, value)
     reader.write_heap(entries_addr, bytes(raw_entries))
 
-    sl_buf = bytearray(0xA0)
-    struct.pack_into("<QQ", sl_buf, OFFSET_STATLIST_EXTRA_ARR, entries_addr, len(stats))
+    sl_buf = bytearray(0xA8)
+    struct.pack_into("<I", sl_buf, 0x18, 0x80000000)  # StatListEx flag
+    struct.pack_into("<QHHI", sl_buf, OFFSET_STATLIST_EXTRA_ARR, entries_addr, len(stats), max(capacity, len(stats)), 0)
     reader.write_heap(statlist_addr, bytes(sl_buf))
 
 

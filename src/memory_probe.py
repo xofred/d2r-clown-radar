@@ -130,6 +130,43 @@ BODY_LOC_NAMES: dict[int, str] = {
     12: "SwapLeft (切手副槽2)",
 }
 
+# Common D2R 3.4 txtFileNo base item names (verified from live 3.4.29496.0 probe!)
+KNOWN_ITEM_TXT_NAMES: dict[int, str] = {
+    99: " Gull / Unique Swap Weapon",
+    182: "Lance (长枪)",
+    252: "War Pike (战枪 - 女武神顶级武器底材)",
+    254: "Colossus Voulge (巨神之斧)",
+    268: "Diamond Bow (钻石弓 - 升级版狂巫之弦底材)",
+    281: "Blade Bow (刀锋弓)",
+    282: "Great Bow (巨弓)",
+    292: "Gothic Bow / Unique Bow",
+    302: "Matriarchal Bow (大院长之弓 - 迷雾底材)",
+    327: "Mage Plate / Archon Armor",
+    354: "Crown of Thieves (盗贼皇冠底材)",
+    373: "Mercenary Treachery/Hustle Armor",
+    389: "War Boots (战靴 - 蚀肉骑士底材)",
+    394: "War Belt (巨战腰带 - 雷神之力底材)",
+    418: "Tiara (三重冠 - 女武神头环)",
+    419: "Diadem (权冠)",
+    428: "Corona / Crown (佣兵头盔)",
+    442: "Sacred Armor (神圣盔甲 - 女武神顶级重甲)",
+    450: "Bramble Mitts (荆棘连指手套 - 按手礼底材)",
+    453: "Crusader Gauntlets (十字军铁手套 - 女武神手套)",
+    459: "Myrmidon Greaves (急速靴 - 女武神鞋子)",
+    464: "Colossus Girdle (巨神腰带 - 女武神腰带)",
+    531: "Healing/Mana Potion (药水)",
+    533: "Tome of Identify (辨识书)",
+    534: "Tome of Town Portal (回城书)",
+    535: "Amulet (项链)",
+    537: "Ring (戒指)",
+    541: "Arrows (箭矢)",
+    543: "Bolts (弩箭)",
+    558: "Key (钥匙)",
+    618: "Small Charm (小护身符)",
+    619: "Large Charm (大型护身符)",
+    620: "Grand Charm (超大型护身符)",
+}
+
 # Human-readable Diablo II StatID dictionary (ItemStatCost.txt)
 STAT_NAMES: dict[int, str] = {
     0: "力量 (Strength)",
@@ -157,6 +194,7 @@ STAT_NAMES: dict[int, str] = {
     41: "闪电抗性% (Lightning Res %)",
     43: "冰寒抗性% (Cold Res %)",
     45: "毒素抗性% (Poison Res %)",
+    67: "移速惩罚/加成% (Armor/Velocity %)",
     48: "附加火焰最小伤害 (Fire Min Dmg)",
     49: "附加火焰最大伤害 (Fire Max Dmg)",
     50: "附加闪电最小伤害 (Light Min Dmg)",
@@ -818,53 +856,123 @@ class D2RMemoryAnalyzer:
             lines.append(f"    +0x{off:02X}: 0x{val:016X} -> {tag}")
         return lines
 
+    def _looks_like_stat_array(self, sl_raw: bytes, arr_off: int) -> tuple[int, int]:
+        """Parse D2 `StatArray` (`uintptr_t pFirstStat`, `uint16 wCount`, `uint16 wCapacity`).
+
+        CRITICAL FIX discovered from live 3.4.29496.0 probe:
+        `+0x08` of `StatArray` is `uint16 wCount` followed by `uint16 wCapacity` at `+0x0A`!
+        Reading it as `uint64` previously combined `(wCapacity << 16) | wCount`, causing
+        dynamically allocated Magic/Rare/Unique affix arrays (`wCapacity > 0`) to appear > 256!
+        """
+        if arr_off + 12 > len(sl_raw):
+            return 0, 0
+        first_ptr, w_count, w_cap = struct.unpack_from("<QHH", sl_raw, arr_off)
+        if not self.is_heap_ptr(first_ptr):
+            return 0, 0
+        if w_count == 0 or w_count > MAX_STATS_PER_ARRAY:
+            return 0, 0
+        if w_cap != 0 and w_cap < w_count:
+            return 0, 0
+        return first_ptr, int(w_count)
+
+    def _collect_stats_from_statlist_node(
+        self,
+        sl_addr: int,
+        merged: dict[tuple[int, int], int],
+        visited_nodes: set[int],
+        depth: int = 0,
+    ) -> None:
+        """Read stats from a `StatList` / `StatListEx` node and recursively walk chained affix nodes."""
+        if depth > 16 or sl_addr in visited_nodes or not self.is_heap_ptr(sl_addr):
+            return
+        visited_nodes.add(sl_addr)
+
+        sl_raw = self.r.read_bytes(sl_addr, 0xA8)
+        if not sl_raw or len(sl_raw) < 0x50:
+            return
+
+        (dw_flags,) = struct.unpack_from("<I", sl_raw, 0x18)
+        is_extended = (dw_flags & 0x80000000) != 0
+
+        # 1. Read Base Stats array at +0x30 (present on ALL StatList & StatListEx nodes, including item affixes!)
+        base_ptr, base_cnt = self._looks_like_stat_array(sl_raw, OFFSET_STATLIST_BASE_ARR)
+        if base_ptr and base_cnt > 0:
+            entries_raw = self.r.read_bytes(base_ptr, base_cnt * 8)
+            if entries_raw:
+                for i in range(len(entries_raw) // 8):
+                    layer, stat_id, val = struct.unpack_from("<HHi", entries_raw, i * 8)
+                    if stat_id < 512:
+                        merged[(stat_id, layer)] = val
+
+        # 2. Read Full/Extra Stats array at +0x80 ONLY if this node is a `StatListEx` (0x80000000)
+        #    or if +0x80 genuinely passes strict StatArray header + entry sanity checks.
+        if len(sl_raw) >= 0x90:
+            extra_ptr, extra_cnt = self._looks_like_stat_array(sl_raw, OFFSET_STATLIST_EXTRA_ARR)
+            if extra_ptr and extra_cnt > 0:
+                entries_raw = self.r.read_bytes(extra_ptr, extra_cnt * 8)
+                if entries_raw and len(entries_raw) >= 8:
+                    # Sanity check that entries have plausible stat_id < 380 when dwFlags bit isn't set
+                    valid_entries = True
+                    parsed_batch: list[tuple[int, int, int]] = []
+                    for i in range(len(entries_raw) // 8):
+                        layer, stat_id, val = struct.unpack_from("<HHi", entries_raw, i * 8)
+                        if not is_extended and stat_id >= 380:
+                            valid_entries = False
+                            break
+                        if stat_id < 512:
+                            parsed_batch.append((stat_id, layer, val))
+                    if valid_entries:
+                        for stat_id, layer, val in parsed_batch:
+                            merged[(stat_id, layer)] = val
+
+        # 3. Follow chained StatList links (`pPrevLink/+0x40`, `pNextLink/+0x48`, and StatListEx child lists `+0x68, +0x70`)
+        link_offsets = [0x40, 0x48]
+        if is_extended and len(sl_raw) >= 0x78:
+            link_offsets.extend([0x68, 0x70])
+        elif len(sl_raw) >= 0x78:
+            # Probe +0x68/+0x70 cautiously in case item root StatListEx carries child affix lists without 0x80000000
+            link_offsets.extend([0x68, 0x70])
+
+        for link_off in link_offsets:
+            if link_off + 8 <= len(sl_raw):
+                (child_ptr,) = struct.unpack_from("<Q", sl_raw, link_off)
+                if self.is_heap_ptr(child_ptr) and child_ptr not in visited_nodes:
+                    # Verify target looks like a StatList node (its +0x30 has a valid StatArray or null empty array)
+                    child_peek = self.r.read_bytes(child_ptr, 0x50)
+                    if child_peek and len(child_peek) >= 0x40:
+                        c_ptr, c_cnt = self._looks_like_stat_array(child_peek, OFFSET_STATLIST_BASE_ARR)
+                        if c_ptr and c_cnt > 0:
+                            self._collect_stats_from_statlist_node(
+                                child_ptr, merged, visited_nodes, depth + 1
+                            )
+
     def read_unit_stats(self, unit_addr: int) -> list[DecodedStat]:
-        """Read & merge `BaseStatArray (+0x30)` and `ExtraStatArray (+0x80)` from `UnitAny.pStatsListEx (+0x88)`."""
+        """Read & merge `StatList` / `StatListEx` chains from `UnitAny.pStatsListEx (+0x88)`."""
         snap = self.r.read_bytes(unit_addr, 0xC0)
         if not snap or len(snap) < 0x98:
             return []
 
-        # Probe +0x88 first, then nearby 8-byte slots if +0x88 is null
         statlist_ptr = 0
         for off in (OFFSET_UNIT_STATS, 0x80, 0x90, 0x98):
             if off + 8 <= len(snap):
                 (cand,) = struct.unpack_from("<Q", snap, off)
                 if self.is_heap_ptr(cand):
-                    # Verify it looks like a StatListEx (has valid stat array at +0x30 or +0x80)
-                    sl_raw = self.r.read_bytes(cand, 0xA0)
-                    if sl_raw and len(sl_raw) >= 0x90:
-                        for arr_off in (OFFSET_STATLIST_EXTRA_ARR, OFFSET_STATLIST_BASE_ARR):
-                            first_ptr, cnt = struct.unpack_from("<QQ", sl_raw, arr_off)
-                            if self.is_heap_ptr(first_ptr) and 0 < cnt <= MAX_STATS_PER_ARRAY:
-                                statlist_ptr = cand
-                                break
-                    if statlist_ptr:
-                        break
+                    sl_raw = self.r.read_bytes(cand, 0x98)
+                    if sl_raw and len(sl_raw) >= 0x40:
+                        p_base, c_base = self._looks_like_stat_array(sl_raw, OFFSET_STATLIST_BASE_ARR)
+                        p_ext, c_ext = self._looks_like_stat_array(sl_raw, OFFSET_STATLIST_EXTRA_ARR)
+                        if (p_base and c_base > 0) or (p_ext and c_ext > 0):
+                            statlist_ptr = cand
+                            break
 
         if not statlist_ptr:
             return []
 
-        sl_raw = self.r.read_bytes(statlist_ptr, 0xA0)
-        if not sl_raw or len(sl_raw) < 0x90:
-            return []
-
-        # Prefer ExtraStatArray (+0x80, includes full item affixes & computed stats), supplemented by Base (+0x30)
         merged: dict[tuple[int, int], int] = {}
-        for arr_off in (OFFSET_STATLIST_BASE_ARR, OFFSET_STATLIST_EXTRA_ARR):
-            first_ptr, count = struct.unpack_from("<QQ", sl_raw, arr_off)
-            if not self.is_heap_ptr(first_ptr) or count == 0 or count > MAX_STATS_PER_ARRAY:
-                continue
-            entries_raw = self.r.read_bytes(first_ptr, int(count) * 8)
-            if not entries_raw:
-                continue
-            actual = len(entries_raw) // 8
-            for i in range(actual):
-                layer, stat_id, val = struct.unpack_from("<HHi", entries_raw, i * 8)
-                if stat_id < 512:
-                    merged[(stat_id, layer)] = val
+        visited_nodes: set[int] = set()
+        self._collect_stats_from_statlist_node(statlist_ptr, merged, visited_nodes, depth=0)
 
-        decoded = [format_stat_entry(sid, lay, v) for (sid, lay), v in sorted(merged.items())]
-        return decoded
+        return [format_stat_entry(sid, lay, v) for (sid, lay), v in sorted(merged.items())]
 
     def decode_item_unit(self, item_addr: int) -> tuple[DecodedItem | None, int, int, list[int]]:
         """Decode an Item `UnitAny` (`dwType == 4`).
@@ -949,13 +1057,17 @@ class D2RMemoryAnalyzer:
 
     def collect_inventory_items(
         self,
+        owner_unit_type: int,
         owner_unit_id: int,
         inv_addr: int,
         all_table_items: list[tuple[int, int, int, int]],
     ) -> list[DecodedItem]:
-        """Collect all items belonging to `owner_unit_id` / `inv_addr` via dual strategy:
-        1. Direct `Inventory -> pFirstItem -> ItemData.pNextItem` linked list walk.
-        2. Cross-check against `UNIT_ITEM (4)` hash buckets matching `OwnerID` or `pNodeInv`.
+        """Collect all items belonging to `(owner_unit_type, owner_unit_id, inv_addr)`.
+
+        NOTE: `ItemData.OwnerID` only references `UNIT_PLAYER (0)` UnitIDs! For Monsters
+        (Mercenaries / Valkyries, which have their own independent `Monster UnitID` namespace
+        starting at 1), matching `o_id == owner_unit_id` would collide `Mercenary#1` with `Player#1`.
+        Therefore `OwnerID` matching is strictly restricted to `owner_unit_type == UNIT_PLAYER`.
         """
         discovered_addrs: list[int] = []
         seen: set[int] = set()
@@ -990,16 +1102,20 @@ class D2RMemoryAnalyzer:
             if dec is not None:
                 items_map[dec.unit_id] = dec
 
-        # Path 2: Sweep global UNIT_ITEM table for any items matching owner_unit_id or inv_addr
+        # Path 2: Sweep global UNIT_ITEM table for any items matching pNodeInv (or Player OwnerID)
         for item_addr, _, _, _ in all_table_items:
             if item_addr in seen:
                 continue
             dec, o_id, o_inv, _ = self.decode_item_unit(item_addr)
             if dec is None:
                 continue
-            if (owner_unit_id != 0xFFFFFFFF and o_id == owner_unit_id) or (
-                inv_addr != 0 and o_inv == inv_addr
-            ):
+            match_by_inv = inv_addr != 0 and o_inv == inv_addr
+            match_by_player_id = (
+                owner_unit_type == UNIT_PLAYER
+                and owner_unit_id != 0xFFFFFFFF
+                and o_id == owner_unit_id
+            )
+            if match_by_inv or match_by_player_id:
                 items_map.setdefault(dec.unit_id, dec)
 
         return sorted(items_map.values(), key=lambda it: (it.body_loc == 0, it.body_loc, it.unit_id))
@@ -1533,7 +1649,7 @@ def run_memory_probe_with_reader(
                 continue
 
             lines.append(f"  pInventory: 0x{inv_addr:016X} (命中偏移 UnitAny+0x{inv_off:02X})")
-            p_items = analyzer.collect_inventory_items(p_uid, inv_addr, all_items)
+            p_items = analyzer.collect_inventory_items(UNIT_PLAYER, p_uid, inv_addr, all_items)
             equipped_items = [it for it in p_items if 1 <= it.body_loc <= 12]
             quiver_items = [it for it in p_items if it.quantity is not None]
 
@@ -1555,9 +1671,10 @@ def run_memory_probe_with_reader(
                 lines.append("    (当前未检出带 Stat#70 Quantity 的箭袋/投掷物；下面列出已穿戴武器槽辅助核对)")
 
             for eq in equipped_items:
-                stat_preview = ", ".join(s.label for s in eq.stats[:5])
+                base_hint = KNOWN_ITEM_TXT_NAMES.get(eq.txt_file_no, f"txt#{eq.txt_file_no}")
+                stat_preview = ", ".join(s.label for s in eq.stats[:8])
                 lines.append(
-                    f"    - [穿戴] {eq.body_loc_name:<26} | txt={eq.txt_file_no:<4} | {eq.quality_name:<16} | ilvl={eq.item_level} | {stat_preview}"
+                    f"    - [穿戴] {eq.body_loc_name:<26} | txt={eq.txt_file_no:<4} ({base_hint}) | {eq.quality_name:<16} | {stat_preview}"
                 )
 
         # --- Target B: Valkyrie & Inventory-Bearing Summons ---
@@ -1570,7 +1687,7 @@ def run_memory_probe_with_reader(
             if not is_valk_id and inv_addr == 0:
                 continue
 
-            m_items = analyzer.collect_inventory_items(m_uid, inv_addr, all_items)
+            m_items = analyzer.collect_inventory_items(UNIT_MONSTER, m_uid, inv_addr, all_items)
             # Filter out regular monsters unless txtFileNo==357 or it genuinely owns items / known summon txt
             if not is_valk_id and not m_items and m_txt not in KNOWN_SUMMON_OR_MERC_TXT:
                 continue
@@ -1613,9 +1730,10 @@ def run_memory_probe_with_reader(
                     lines.extend(analyzer.dump_unit_pointer_neighborhood(m_addr))
             else:
                 for idx, vit in enumerate(m_items, start=1):
+                    base_hint = KNOWN_ITEM_TXT_NAMES.get(vit.txt_file_no, f"txt#{vit.txt_file_no}")
                     lines.append(
-                        f"    [{idx}] 部位={vit.body_loc_name} | 底材 txtFileNo={vit.txt_file_no} "
-                        f"| 品质={vit.quality_name} | ilvl={vit.item_level} | ItemUnit=0x{vit.unit_addr:016X}"
+                        f"    [{idx}] 部位={vit.body_loc_name} | 底材={base_hint} (txtFileNo={vit.txt_file_no}) "
+                        f"| 品质={vit.quality_name} | ItemUnit=0x{vit.unit_addr:016X}"
                     )
                     if not vit.stats:
                         lines.append("        (无可读 StatList 词缀)")
