@@ -50,6 +50,7 @@ class AppConfig:
     language: str
     model: str
     thinking_level: str
+    web_search_grounding: bool
     hotkey_keyboard: str
     gamepad_combo_enabled: bool
     gamepad_touchpad_long_press_sec: float
@@ -138,6 +139,7 @@ class AppConfig:
             language=lang_setting,
             model=model_name,
             thinking_level=thinking_lvl,
+            web_search_grounding=_bool("web_search_grounding"),
             hotkey_keyboard=hotkey,
             gamepad_combo_enabled=_bool("gamepad_combo_enabled"),
             gamepad_touchpad_long_press_sec=_float("gamepad_touchpad_long_press_sec", 0.0, 5.0),

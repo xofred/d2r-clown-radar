@@ -19,6 +19,7 @@ FALLBACK_CONFIG_DICT: dict[str, Any] = {
     "language": "auto",
     "model": "gemini-4-hydrogen",
     "thinking_level": "medium",
+    "web_search_grounding": True,
     "hotkey_keyboard": "f9",
     "gamepad_combo_enabled": True,
     "gamepad_touchpad_long_press_sec": 0.6,

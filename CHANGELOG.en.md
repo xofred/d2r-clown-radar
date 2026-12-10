@@ -6,6 +6,17 @@ This project adheres to Semantic Versioning.
 
 ---
 
+## [v1.3.0] - 2026-12-10 — Live Google Search Grounding for Warlock DLC & Patch 3.3/3.4 Reworked Classic Items
+
+### ✨ Added & Improved
+- **On-Demand Google Search Grounding (`src/gemini_judge.py`, `web_search_grounding: true` by default)**:
+  - Enabled Gemini's native `google_search` tool (with automatic resilient fallback if an endpoint restricts combining `tools` with strict `response_schema`). Ordinary bases, magic, and rare/crafted items appraise directly at full speed with 0 search calls; **unfamiliar / *Reign of the Warlock* DLC items** (Uniques, Sets, Grimoires, Colossal Ancient Jewels, new Runewords) and **Patch 3.3 / 3.4 reworked classic Uniques/Sets/Runewords** (whenever tooltip stats differ from classic 1.10 memory or Patch 3.4 roll ranges are uncertain) automatically cross-verify official roll ranges and meta/SSF utility online.
+  - Displays a **`🌐`** indicator next to the latency timer on the overlay card and logs exact search queries to `app.log` whenever web grounding fires. *(Gemini 4 Paid Tier 1 includes **5,000 free Grounding Queries/month**).*
+- **Iron Law #8 — Tooltip Ground-Truth Supremacy & Anti-20-Year-Old-Autopilot (`rules.md` & built-in tri-language prompts)**:
+  - Accounts for both Patch 2.4 (12 buffed Sets + Set base upgrading) and **Patches 3.3 & 3.4 (27 reworked classic Uniques + Angelic/Isenhart's Sets + 5-socket Bow `Eternity`)**—such as *Manald Heal* (`+10% FCR`), *Isenhart's Case* (`+25% Magic Res` + set FRW/FHR), *Silks of the Victor* (`30% IAS + 50-100% off-weapon ED + 20% FRW`), *Veil of Steel* (`+2 All Skills + 15-25% DR + 20-40% Magic Res`), and *Lava Gout* (`Cannot Be Frozen`)—where pre-patch legacy drops and post-patch new drops coexist! Enforces **100% Tooltip Ground-Truth** alongside Warlock DLC rare multipliers (`+% Magic Skill Damage` *Entropy Locket*, `-% Enemy Magic/Fire Res` *Hellwarden's Will* / *Gheed's Wager*, dual `20 IAS + 20 FCR`) and SSF Chronicle Grail value.
+
+---
+
 ## [v1.2.0] - 2026-12-10 — Offline Read-Only Memory HUD: Top-Right Bow Ammo Counter & Local Valkyrie Gear Inspector
 
 ### ✨ Added & Improved

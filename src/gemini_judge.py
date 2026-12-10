@@ -55,6 +55,7 @@ class AppraisalCardData:
     one_liner: str
     bullets: list[str]
     latency_sec: float = 0.0
+    web_searched: bool = False
 
 
 def _strip_json_fences(raw_text: str) -> str:
@@ -66,17 +67,49 @@ def _strip_json_fences(raw_text: str) -> str:
         if lines and lines[-1].strip() == "```":
             lines = lines[:-1]
         text = "\n".join(lines).strip()
+    # If search-grounded text includes leading/trailing commentary around `{...}`, slice the JSON object
+    if not text.startswith("{"):
+        first_brace = text.find("{")
+        last_brace = text.rfind("}")
+        if 0 <= first_brace < last_brace:
+            text = text[first_brace : last_brace + 1]
     return text
+
+
+def extract_grounding_queries(response: object) -> tuple[bool, list[str]]:
+    """Inspect Gemini `response.candidates[0].grounding_metadata` to detect live Google Search usage."""
+    try:
+        candidates = getattr(response, "candidates", None) or []
+        if not candidates:
+            return False, []
+        gm = getattr(candidates[0], "grounding_metadata", None)
+        if gm is None:
+            return False, []
+        queries = [str(q).strip() for q in (getattr(gm, "web_search_queries", None) or []) if str(q).strip()]
+        chunks = getattr(gm, "grounding_chunks", None) or []
+        used = bool(queries or chunks)
+        return used, queries
+    except Exception:
+        return False, []
 
 
 def parse_appraisal_json(
     raw_text: str,
     latency_sec: float = 0.0,
     lang: str = "zh-CN",
+    web_searched: bool = False,
 ) -> AppraisalCardData:
     """Parse and sanitize JSON text returned by Gemini into `AppraisalCardData`."""
     cleaned = _strip_json_fences(raw_text)
-    data = json.loads(cleaned)
+    try:
+        data = json.loads(cleaned)
+    except json.JSONDecodeError:
+        first_b = cleaned.find("{")
+        last_b = cleaned.rfind("}")
+        if 0 <= first_b < last_b:
+            data = json.loads(cleaned[first_b : last_b + 1])
+        else:
+            raise
     if not isinstance(data, dict):
         raise ValueError("Model JSON root is not an object")
 
@@ -106,6 +139,7 @@ def parse_appraisal_json(
         one_liner=one_liner,
         bullets=bullets[:5],
         latency_sec=latency_sec,
+        web_searched=web_searched,
     )
 
 
@@ -177,8 +211,15 @@ class GeminiJudge:
         elif "2.5-flash" in low_model:
             thinking_cfg = types.ThinkingConfig(thinking_budget=512)
 
+        search_tools = (
+            [types.Tool(google_search=types.GoogleSearch())]
+            if config.web_search_grounding
+            else None
+        )
+
         gen_config = types.GenerateContentConfig(
             system_instruction=system_instruction,
+            tools=search_tools,
             response_mime_type="application/json",
             response_schema=AppraisalSchema,
             temperature=0.35,
@@ -193,7 +234,38 @@ class GeminiJudge:
                     config=gen_config,
                 )
             except Exception as first_err:
-                if thinking_cfg is not None and "thinking" in str(first_err).lower():
+                err_low = str(first_err).lower()
+                # Fallback A: If an endpoint rejects combining `google_search` with strict `response_schema`
+                # or `response_mime_type`, preserve `google_search` first and parse JSON from text!
+                if search_tools is not None and any(
+                    kw in err_low for kw in ("tool", "search", "schema", "mime", "controlled", "grounding")
+                ):
+                    logger.info(
+                        "Model '%s' rejected tools+schema combination (%s); retrying with Google Search + text JSON.",
+                        config.model,
+                        first_err,
+                    )
+                    relaxed_cfg = types.GenerateContentConfig(
+                        system_instruction=system_instruction,
+                        tools=search_tools,
+                        temperature=0.35,
+                        thinking_config=thinking_cfg,
+                    )
+                    try:
+                        response = client.models.generate_content(
+                            model=config.model,
+                            contents=[image_part, user_prompt],
+                            config=relaxed_cfg,
+                        )
+                    except Exception:
+                        logger.info("Retrying model '%s' without search_tools fallback.", config.model)
+                        gen_config.tools = None
+                        response = client.models.generate_content(
+                            model=config.model,
+                            contents=[image_part, user_prompt],
+                            config=gen_config,
+                        )
+                elif thinking_cfg is not None and "thinking" in err_low:
                     logger.info("Retrying model '%s' without explicit thinking_config", config.model)
                     gen_config.thinking_config = None
                     response = client.models.generate_content(
@@ -205,6 +277,9 @@ class GeminiJudge:
                     raise
 
             latency = time.perf_counter() - t0
+            web_used, web_queries = extract_grounding_queries(response)
+            if web_used:
+                logger.info("🌐 Search grounding queries executed: %s", web_queries)
 
             parsed_obj = getattr(response, "parsed", None)
             if isinstance(parsed_obj, AppraisalSchema):
@@ -215,17 +290,24 @@ class GeminiJudge:
                     bullets=[b.strip() for b in parsed_obj.bullets if b.strip()][:5]
                     or [tr(lang, "judge_empty_bullets")],
                     latency_sec=latency,
+                    web_searched=web_used,
                 )
             else:
                 raw_text = getattr(response, "text", "") or ""
                 if not raw_text:
                     raise ValueError("Gemini API returned empty response text")
-                result = parse_appraisal_json(raw_text, latency_sec=latency, lang=lang)
+                result = parse_appraisal_json(
+                    raw_text,
+                    latency_sec=latency,
+                    lang=lang,
+                    web_searched=web_used,
+                )
 
             logger.info(
-                "Appraisal [%s] completed in %.2fs -> [%s] %s | %s",
+                "Appraisal [%s] completed in %.2fs (web=%s) -> [%s] %s | %s",
                 lang,
                 latency,
+                web_used,
                 result.verdict,
                 result.item_name,
                 result.one_liner,

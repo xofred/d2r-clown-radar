@@ -13,7 +13,12 @@ from PySide6.QtWidgets import QApplication
 from assets.icon import create_tray_qicon, save_windows_ico
 from src.config_manager import AppConfig
 from src.defaults import get_default_config_dict
-from src.gemini_judge import AppraisalCardData, GeminiJudge, parse_appraisal_json
+from src.gemini_judge import (
+    AppraisalCardData,
+    GeminiJudge,
+    extract_grounding_queries,
+    parse_appraisal_json,
+)
 from src.overlay_window import ClownRadarOverlay
 
 
@@ -95,3 +100,71 @@ def test_icon_generation_and_overlay_non_focus_flags(tmp_path: Path) -> None:
 
     overlay.dismiss_immediately()
     assert not overlay.is_card_active
+
+
+def test_google_search_grounding_and_schema_fallback_and_overlay_globe_badge(monkeypatch) -> None:
+    _ensure_qapp()
+
+    # 1. Verify prose-wrapped JSON from grounded text fallback parses cleanly
+    grounded_prose = (
+        "Checked Reign of the Warlock Entropy Locket roll ranges via search:\n"
+        '{"verdict": "KEEP", "item_name": "无序坠盒 (Entropy Locket)", '
+        '"one_liner": "术士DLC魔法增伤毕业项链，焊死在共享箱！", '
+        '"bullets": ["+7%魔法技能伤害稀有独立乘区", "电抗38%准满变+12MDR满变", "混沌术士/锤丁/骨死灵通吃"]}\n'
+    )
+    parsed = parse_appraisal_json(grounded_prose, latency_sec=3.2, web_searched=True)
+    assert parsed.verdict == "KEEP"
+    assert parsed.web_searched is True
+    assert "无序坠盒" in parsed.item_name
+
+    # 2. Verify ClownRadarOverlay displays `🌐` when web_searched is True
+    overlay = ClownRadarOverlay(language="zh-CN")
+    overlay.show_appraisal(parsed)
+    assert "🌐" in overlay._meta_label.text()
+    overlay.dismiss_immediately()
+
+    # 3. Verify GeminiJudge passes `google_search` tool & falls back keeping `google_search` if schema+tools rejected
+    calls: list[object] = []
+
+    class _FakeGroundingMeta:
+        web_search_queries = ["D2R Reign of the Warlock Entropy Locket unique amulet"]
+        grounding_chunks = []
+
+    class _FakeCandidate:
+        grounding_metadata = _FakeGroundingMeta()
+
+    class _FakeResponse:
+        parsed = None
+        text = grounded_prose
+        candidates = [_FakeCandidate()]
+
+    class _FakeModels:
+        def generate_content(self, *, model, contents, config):
+            calls.append(config)
+            # Simulate endpoint rejecting `tools` + `response_schema` on first call, succeeding on relaxed retry
+            if config.tools and config.response_schema is not None:
+                raise RuntimeError("400 INVALID_ARGUMENT: Controlled generation schema not supported with google_search tool")
+            return _FakeResponse()
+
+    class _FakeClient:
+        models = _FakeModels()
+
+    judge = GeminiJudge()
+    monkeypatch.setattr(judge, "_get_client", lambda _key: _FakeClient())
+
+    raw_cfg = get_default_config_dict("zh-CN")
+    raw_cfg["api_key"] = "AIzaSyFakeTestKey123456"
+    cfg = AppConfig.from_dict(raw_cfg)
+    assert cfg.web_search_grounding is True
+
+    used, queries = extract_grounding_queries(_FakeResponse())
+    assert used is True
+    assert "Entropy Locket" in queries[0]
+
+    res = judge.appraise_screenshot(b"fake-jpeg", cfg, "system rules")
+    assert len(calls) == 2
+    assert calls[0].tools is not None
+    assert calls[1].tools is not None and calls[1].response_schema is None
+    assert res.verdict == "KEEP"
+    assert res.web_searched is True
+

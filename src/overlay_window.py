@@ -477,10 +477,11 @@ class ClownRadarOverlay(QWidget):
         )
 
         esc_hint = tr(self._language, "esc_close")
+        web_tag = " 🌐" if data.web_searched else ""
         if data.latency_sec > 0:
-            self._meta_label.setText(f"⚡ {data.latency_sec:.1f}s · {esc_hint}")
+            self._meta_label.setText(f"⚡ {data.latency_sec:.1f}s{web_tag} · {esc_hint}")
         else:
-            self._meta_label.setText(esc_hint)
+            self._meta_label.setText(f"🌐 · {esc_hint}" if data.web_searched else esc_hint)
 
         self._item_name_label.setText(data.item_name)
         q_open = tr(self._language, "quote_open")

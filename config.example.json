@@ -3,6 +3,7 @@
   "language": "auto",
   "model": "gemini-4-hydrogen",
   "thinking_level": "medium",
+  "web_search_grounding": true,
   "hotkey_keyboard": "f9",
   "gamepad_combo_enabled": true,
   "gamepad_touchpad_long_press_sec": 0.6,

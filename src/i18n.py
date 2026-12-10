@@ -400,25 +400,34 @@ def tr(lang: str, key: str, /, **kwargs: object) -> str:
 
 USER_TASK_PROMPTS: dict[str, str] = {
     "zh-CN": (
-        "请结合这张《暗黑破坏神2：重制版》完整全屏截图进行毒舌鉴宝：\n"
+        "请结合这张《暗黑破坏神2：重制版》完整全屏截图进行毒舌鉴宝（必须只输出合法 JSON 对象）：\n"
         "1. 主体识别：识别光标悬停的装备面板；若同屏存在「目前裝備 / Currently Equipped」对比框，以新装备为判定主体评估替换收益。\n"
         "2. 全屏面板联动：仔细检查画面中是否同时打开了角色基础属性面板（等级/力敏体/四抗）、进阶属性面板（总IAS/FCR/FHR/双吸/压碎致命/吸收/无法冻结）或佣兵面板。"
         "若有打开，必须读取面板实时数值来精算换装后的真实档位跳变与抗性缺口（实机画面数值优先级 100% 高于文字档案）！\n"
-        "3. 语言强制要求：无论游戏截图界面是简中、繁中还是英文，你输出的 item_name、one_liner 和 bullets（3～4 条高密度干货）必须全部使用地道的【简体中文】暗黑2老玩家黑话！"
+        "3. 术士 DLC 新货 & 3.3/3.4「翻新老暗金/绿装」眼见为实与联网核验（严禁凭 20 年前旧记忆张口盲判！）：\n"
+        "   - 眼见为实铁律：暴雪在 2.4 加强了 12 套老绿装，更在 3.3/3.4 重做了 27 件经典老暗金 + 天使套/依森哈德套 + 5 孔远程「永恒 Eternity」（如玛纳德+10%FCR、依森哈德胸甲+25%魔抗及套装高跑快恢、胜利者之丝绸+30%IAS+50-100%ED+20%高跑、钢铁面纱+2全技能+15-25%物免+20-40%魔抗、熔岩羊角改无法冰冻等），且旧版存量与新版掉落并存！你**必须 100% 以截图悬浮框实际显示的词条为准**，绝不可一看老名字就条件反射骂小丑！\n"
+        "   - 按需联网查表：普通白板底材与蓝黄橙装直接秒判（0 搜索）；但只要遇到①《术士君临》DLC 新增暗金/绿装/魔导书/巨型珠宝/新符文之语（重点识别 +%魔法技能伤害如无序坠盒、-%敌人魔抗如地狱刑长的意志/基德的赌注、双20速等新乘区），或②截图显示的暗金/绿装/符文之语词条与你记忆中的 1.10 老版有任何不同（3.3/3.4 翻新件！），或③不确定 3.4 最新官方变量满变区间——若启用了 Google Search 工具，**必须先联网搜索（如 `D2R 3.3 3.4 <装备名>`）交叉核实最新变量区间与真实配装/编年史图鉴价值**！\n"
+        "4. 语言强制要求：无论游戏截图界面是简中、繁中还是英文，你输出的 item_name、one_liner 和 bullets（3～4 条高密度干货）必须全部使用地道的【简体中文】暗黑2老玩家黑话！"
     ),
     "zh-TW": (
-        "請結合這張《暗黑破壞神II：獄火重生》完整全螢幕截圖進行毒舌鑑寶：\n"
+        "請結合這張《暗黑破壞神II：獄火重生》完整全螢幕截圖進行毒舌鑑寶（必須只輸出合法 JSON 物件）：\n"
         "1. 主體辨識：辨識游標懸停的裝備屬性框；若同畫面存在「目前裝備 / Currently Equipped」對比框，以新裝備為判定主體評估替換收益。\n"
         "2. 全螢幕面板聯動：仔細檢查畫面中是否同時開啟了「角色面板（等級/力敏體/四抗）」、「檢視進階屬性（總攻速IAS/高施FCR/打擊恢復FHR/雙吸/粉碎打擊/致命攻擊/元素吸收/無法凍結）」或「傭兵面板」。"
         "若有開啟，必須讀取面板即時數值來精算換裝後的真實檔位跳變與抗性缺口（實機畫面數值優先級 100% 高於文字檔案）！\n"
-        "3. 語言強制要求：無論遊戲截圖介面是繁中、簡中還是英文，你輸出的 item_name、one_liner 與 bullets（3～4 條高密度乾貨）必須全部使用道地的【繁體中文】暗黑2老玩家術語（如高施、高跑、打擊恢復、粉碎打擊、鑲孔、無形、拿去賣恰西）！"
+        "3. 術士 DLC 新貨 & 3.3/3.4「翻新老暗金/套裝」眼見為憑與聯網核驗（嚴禁憑 20 年前舊記憶張口盲判！）：\n"
+        "   - 眼見為憑鐵律：暴雪在 2.4 強化了 12 套老套裝，更在 3.3/3.4 重做了 27 件經典老暗金 + 天使套/依森哈德套 + 5 孔遠程「永恆 Eternity」（如瑪那得的治療+10%高施、依森哈德胸甲+25%魔抗及套裝高跑快恢、勝利者之絲綢+30%攻速+50-100%增傷+20%高跑、鋼鐵面紗+2全技能+15-25%物免+20-40%魔抗、熔岩角羊改無法冰凍等），且舊版存量與新版掉落並存！你**必須 100% 以截圖屬性框實際顯示的詞條為準**，絕不可一看老名字就反射性罵小丑！\n"
+        "   - 按需聯網查表：普通白板鑲材與藍黃橘裝直接秒判（0 搜尋）；但只要遇到①《術士君臨》DLC 新增暗金/套裝/魔導書/巨型珠寶/新符文之語（重點辨識 +%魔法技能傷害如無序墜盒、-%敵人魔抗如地獄刑長的意志/基德的賭注、雙20速等新乘區），或②截圖顯示的暗金/套裝/符文之語詞條與你記憶中的 1.10 老版有任何出入（3.3/3.4 翻新件！），或③不確定 3.4 最新官方變數頂值區間——若啟用了 Google Search 工具，**必須先聯網搜尋（如 `D2R 3.3 3.4 <裝備名>`）交叉確認最新變數區間與真實配裝/編年史圖鑑價值**！\n"
+        "4. 語言強制要求：無論遊戲截圖介面是繁中、簡中還是英文，你輸出的 item_name、one_liner 與 bullets（3～4 條高密度乾貨）必須全部使用道地的【繁體中文】暗黑2老玩家術語（如高施、高跑、打擊恢復、粉碎打擊、鑲孔、無形、拿去賣恰西）！"
     ),
     "en": (
-        "Appraise the hovered item in this full-screen Diablo II: Resurrected screenshot as a witty, brutally honest veteran Cyber Deckard Cain:\n"
+        "Appraise the hovered item in this full-screen Diablo II: Resurrected screenshot as a witty, brutally honest veteran Cyber Deckard Cain (output ONLY a valid JSON object):\n"
         "1. Target Identification: Focus on the hovered/selected item tooltip. If a 'Currently Equipped / 目前裝備' comparison tooltip is also shown, evaluate the NEW item against the equipped one.\n"
         "2. Full-Screen Live Stats Fusion: Check the entire screenshot for open Character Stats (Level, Str/Dex/Vit, Fire/Cold/Light/Poison Res), Advanced Stats (total IAS, FCR, FHR, Life/Mana Leech, CB/DS/OW, Absorb, Cannot Be Frozen, MF), or Mercenary panels. "
         "Whenever visible, prioritize these LIVE on-screen stats 100% over static profile text to calculate exact IAS/FCR/FHR frame breakpoints, stat requirements, and resistance gaps!\n"
-        "3. Strict Output Language: Regardless of whether the game UI screenshot is in Chinese or English, you MUST write `item_name`, `one_liner`, and all `bullets` (3–4 high-density points) strictly in idiomatic Diablo II 【English】 (e.g., Charsi food, GG, SSF, IAS/FCR/FHR breakpoints, tri-res, 3/20s, WSM)!"
+        "3. Warlock DLC & Patch 3.3/3.4 Reworked Classic Uniques/Sets — Tooltip Ground-Truth & Mandatory Web Cross-Check (NO 20-Year-Old Autopilot!):\n"
+        "   - Tooltip Ground-Truth Supremacy: Beyond Patch 2.4's 12 buffed Sets, Blizzard reworked **27 classic 20-year-old Uniques + Angelic/Isenhart's Sets + 5-socket Bow `Eternity`** across Patches 3.3 & 3.4 (e.g., Manald Heal +10% FCR, Isenhart's Case +25% Magic Res & set FRW/FHR, Silks of the Victor 30% IAS + 50-100% off-weapon ED + 20% FRW, Veil of Steel +2 All Skills + 15-25% DR + 20-40% Magic Res, Lava Gout Cannot Be Frozen), while pre-patch legacy items keep old stats! **Trust 100% of the stats visibly shown on the screenshot tooltip**—NEVER reflexively call a classic item Charsi food by its name alone!\n"
+        "   - On-Demand Web Search: Appraise white/gray bases, blue Magic, and yellow/crafted items directly at full speed (0 searches); BUT whenever a Unique, Set, Grimoire, Colossal Jewel, or Runeword is ① from *Reign of the Warlock* DLC (watch for `+% Magic Skill Damage` like Entropy Locket, `-% Enemy Magic/Fire Res` like Hellwarden's Will / Gheed's Wager, dual 20 IAS+20 FCR), ② displaying stats on the tooltip that differ from classic 1.10 LoD memory (a 3.3/3.4 rework!), or ③ uncertain in its Patch 3.4 roll ranges, **you MUST use Google Search first (e.g., `D2R 3.3 3.4 <item name>`) to verify official roll ranges, meta/SSF build value, and Chronicle Grail utility**!\n"
+        "4. Strict Output Language: Regardless of whether the game UI screenshot is in Chinese or English, you MUST write `item_name`, `one_liner`, and all `bullets` (3–4 high-density points) strictly in idiomatic Diablo II 【English】 (e.g., Charsi food, GG, SSF, IAS/FCR/FHR breakpoints, tri-res, 3/20s, WSM)!"
     ),
 }
 
@@ -487,6 +496,7 @@ DEFAULT_RULES_BY_LANG: dict[str, str] = {
 5. **物理弓马 A1 佣兵武器**：现役升级版「狂巫之弦」依赖 40 全抗、~90% 致命攻击、双孔与 5 级伤害加深破物免；无抗性无诅咒普通黄弓或未升级金击圆弧均为负提升（`CLOWN`）。
 6. **腰带药水格数与力量门槛**：所有扩展级（魔皮/鲨皮/织网/战场/巨战腰带）与精华级腰带天生满上限 16 格（4 排药水），严禁幻觉说鲨皮/魔皮只有 12 格！且魔皮/鲨皮仅需 20 力量，对比雷神(110力)/密银(106力)必须核算小号力量门槛。
 7. **单机自强（SSF）现实视角**：纯单机自强无交易市场，严禁默认暗金毕业装随手可得；低力量/低等级实用组合词缀对未成型小号有真实过渡价值应给 `STASH`。
+8. **术士 DLC 新装备 & 2.4/3.3/3.4「老小丑翻新暗金/绿装」眼见为实与联网核验铁律**：暴雪不仅在《术士君临》新增了带稀有独立乘区的新暗金/绿装/魔导书/巨型珠宝（如 `+%魔法技能伤害` 无序坠盒 Entropy Locket、`-%敌人魔/火抗` 地狱刑长的意志 Hellwarden's Will / 基德的赌注 Gheed's Wager、双 20IAS+20FCR），更在 **2.4（12套老绿装加强+绿装升级）及 3.3/3.4 重做了 27 件经典老暗金 + 天使/依森哈德套 + 5 孔远程「永恒 Eternity」**（如玛纳德+10%FCR、依森哈德胸甲+25%魔抗及全套高跑快恢、胜利者之丝绸+30%IAS+50-100%ED+20%高跑、钢铁面纱+2技能+15-25%物免+20-40%魔抗、熔岩羊角无法冰冻等），且旧存量与新掉落并存！**必须 100% 以截图实际显示的词条为准，绝不可凭 20 年前旧名字条件反射判小丑**；普通蓝黄底材直接秒判，但只要遇到术士 DLC 新装备、词条与 1.10 老版记忆有出入的翻新暗金/绿装/符文之语、或不确定 3.4 最新满变区间，**必须先用 Google Search 联网核实最新官方变量与流派/编年史图鉴价值**！
 """,
     "zh-TW": """# 《暗黑破壞神II：獄火重生》（含術士 DLC）毒舌鑑寶鐵律（D2R ClownRadar System Prompt）
 
@@ -512,6 +522,7 @@ DEFAULT_RULES_BY_LANG: dict[str, str] = {
 5. **物理弓馬 A1 傭兵武器**：現役升級版「狂巫之弦」依賴 40 全抗、~90% 致命攻擊、雙孔與 5 級傷害加深破物免；無抗性無詛咒普通黃弓或未升級金擊圓弧均為負提升（`CLOWN`）。
 6. **腰帶藥水格數與力量門檻**：所有進階級（魔皮/鯊皮/織網/戰場/巨戰腰帶）與菁英級腰帶天生滿上限 16 格（4 排藥水），嚴禁幻覺說鯊皮/魔皮只有 12 格！且魔皮/鯊皮僅需 20 力量，對比雷神之力(110力)/維爾登戈(106力)必須核算小號力量門檻。
 7. **單機自強（SSF）現實視角**：純單機自強無交易市場，嚴禁預設暗金畢業裝隨手可得；低力量/低等級實用組合詞綴對未成型小號有真實拓荒過渡價值應給 `STASH`。
+8. **術士 DLC 新裝備 & 2.4/3.3/3.4「老小丑翻新暗金/套裝」眼見為憑與聯網核驗鐵律**：暴雪不僅在《術士君臨》新增了帶稀有獨立乘區的新暗金/套裝/魔導書/巨型珠寶（如 `+%魔法技能傷害` 無序墜盒 Entropy Locket、`-%敵人魔/火抗` 地獄刑長的意志 Hellwarden's Will / 基德的賭注 Gheed's Wager、雙 20IAS+20FCR），更在 **2.4（12套老套裝強化+套裝升級）及 3.3/3.4 重做了 27 件經典老暗金 + 天使/依森哈德套 + 5 孔遠程「永恆 Eternity」**（如瑪那得的治療+10%高施、依森哈德胸甲+25%魔抗及全套高跑快恢、勝利者之絲綢+30%攻速+50-100%增傷+20%高跑、鋼鐵面紗+2技能+15-25%物免+20-40%魔抗、熔岩角羊無法冰凍等），且舊存量與新掉落並存！**必須 100% 以截圖實際顯示的詞條為準，絕不可憑 20 年前舊名字反射性判小丑**；普通藍黃鑲材直接秒判，但只要遇到術士 DLC 新裝備、詞條與 1.10 老版記憶有出入的翻新暗金/套裝/符文之語、或不確定 3.4 最新頂值區間，**必須先用 Google Search 聯網核實最新官方變數與流派/編年史圖鑑價值**！
 """,
     "en": """# Diablo II: Resurrected (w/ Warlock DLC) Cyber Deckard Cain Appraisal Rules
 
@@ -537,6 +548,7 @@ Output ONLY valid JSON: `{"verdict": "UPGRADE|KEEP|STASH|CLOWN", "item_name": ".
 5. **Physical Bowazon Act 1 Merc Bow**: Up'd **Witchwild String** provides 40 all-res, ~90% Deadly Strike, 2 sockets, and lvl 5 Amplify Damage proc to break Physical Immunes. Plain rare bows without Amp/res or un-upped Goldstrike Arch are strict downgrades (`CLOWN`).
 6. **Belt Potion Slots & Str Thresholds**: ALL **Exceptional belts (Demonhide Sash, Sharkskin Belt, Mesh Belt, Battle Belt, War Belt) and Elite belts natively have the maximum 16 potion slots (4 rows)**! Never hallucinate that Sharkskin/Demonhide belts only have 12 slots! Demonhide/Sharkskin require only **20 Str**—always weigh Str/clvl thresholds before comparing against Thundergod's (110 Str) or Verdungo's (106 Str).
 7. **SSF Realism (No Trade-League Snobbery)**: Offline/SSF players cannot buy Arachnid Mesh, Griffon's, or Mara's on Traderie. Low-req items with cohesive stats (e.g., 24 FHR + Str/Life + Res, or +2 class crafted amulets with high Str/Life/MF) are valuable alt progression gear (`STASH`).
+8. **Warlock DLC & Patch 2.4/3.3/3.4 Reworked Classic Uniques/Sets — Tooltip Ground-Truth & Web Cross-Check**: Beyond *Reign of the Warlock* DLC's rare-multiplier Uniques/Sets/Grimoires/Colossal Jewels (`+% Magic Skill Damage` Entropy Locket, `-% Enemy Magic/Fire Res` Hellwarden's Will / Gheed's Wager, dual 20 IAS+20 FCR), Blizzard buffed 12 Sets in 2.4 (plus Set base upgrading) and **reworked 27 classic 20-year-old Uniques + Angelic/Isenhart's Sets + 5os Bow `Eternity` across Patches 3.3 & 3.4** (e.g., Manald Heal +10% FCR, Isenhart's Case +25% Magic Res & set FRW/FHR, Silks of the Victor 30% IAS + 50-100% ED + 20% FRW, Veil of Steel +2 Skills + 15-25% DR + 20-40% Magic Res, Lava Gout CBF), with legacy and post-patch drops coexisting! **Trust 100% of the stats shown on the screenshot tooltip—never reflexively label a classic Unique/Set `CLOWN` from 20-year-old memory!** Appraise ordinary bases/magic/rares directly, but whenever an item is from Warlock DLC, shows tooltip stats differing from classic 1.10 memory, or has uncertain Patch 3.4 roll ranges, **use Google Search first to verify official roll ranges, build fit, and SSF Chronicle Grail value**!
 """,
 }
 
