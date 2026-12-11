@@ -61,6 +61,8 @@ class AppConfig:
     memory_probe_hotkey: str
     ammo_hud_enabled: bool
     ammo_hud_poll_ms: int
+    ammo_fast_cache_enabled: bool
+    ammo_perf_stats_enabled: bool
     ammo_hud_margin_right: int
     ammo_hud_margin_top: int
     ammo_low_warning: int
@@ -150,6 +152,8 @@ class AppConfig:
             memory_probe_hotkey=probe_hotkey,
             ammo_hud_enabled=_bool("ammo_hud_enabled"),
             ammo_hud_poll_ms=_int("ammo_hud_poll_ms", 200, 5000),
+            ammo_fast_cache_enabled=_bool("ammo_fast_cache_enabled"),
+            ammo_perf_stats_enabled=_bool("ammo_perf_stats_enabled"),
             ammo_hud_margin_right=_int("ammo_hud_margin_right", 8, 1600),
             ammo_hud_margin_top=_int("ammo_hud_margin_top", 8, 1200),
             ammo_low_warning=low_warn,

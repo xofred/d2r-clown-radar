@@ -6,6 +6,19 @@ This project adheres to Semantic Versioning.
 
 ---
 
+## [v1.3.1] - 2026-12-11 — 3-Tier Bow Ammo Hot Cache, A/B Telemetry & Independent Window/Focus Tracking
+
+### ⚡ Performance & Reliability
+- **Three-Tier Bow Ammo Pointer Hot Cache (`src/memory_probe.py`, `ammo_fast_cache_enabled: true`)**:
+  - Replaces every-tick full `UNIT_ITEM` hash-table sweeps with a 3-tier session + verified-pointer direct reader + bounded soft-TTL fallback, cutting hot-path `ReadProcessMemory` syscalls from hundreds/thousands per 500ms tick down to **`~9–13` calls** (**`3–7` calls** under non-bow negative cache). Retains `ammo_fast_cache_enabled: false` for direct A/B comparison on the exact same build.
+  - **4-Dimensional Validation & Fail-Closed Guarantee**: Every cached read verifies session identity (`PID`, `pGame`, `Player UnitAny`, death/revive `Mode`, `pInventory` magic & header pointer digest), item identity (`dwType`, `dwUnitId`, `dwTxtFileNo`, `dwMode` excluding ground/cursor), ownership (`OwnerID` / `pNodeInv`), and actual slot state (`BodyLoc 4/5 + InvPage 0xFF` or backpack `BodyLoc 0 + InvPage 0`). Any mismatch falls back to a full scan within the same poll tick, and read failures/lobby exits hide the HUD immediately rather than displaying stale counts.
+  - **Negative-Cache Boundary Coverage**: Handles non-bow characters, unarmed state, re-equipping from empty hands, death & corpse recovery, `W` weapon-set swaps, Save & Exit / new room, and `D2R.exe` process restarts with bounded low-frequency fallback refreshes (`1.5s` unarmed/dead, `3.5s` armed non-bow). *(The `F10` Valkyrie gear inspector path remains completely untouched).*
+- **Decoupled UI Data Deduplication & Window Geometry/Focus Tracking (`src/ammo_hud.py`, `src/win32_helper.py`, `src/tray_app.py`)**:
+  - Unchanged ammo counts skip cross-thread signal emission and Qt stylesheet/layout rebuilds, while an independent window tracker follows D2R window movement/resizing and automatically hides/restores the pill across minimization and `Alt+Tab` foreground focus changes.
+- **Optional Poll Performance Telemetry (`ammo_perf_stats_enabled: false`)**: Logs `ReadProcessMemory` call counts, positive/negative cache hit rates, `Avg / P50 / P95 / P99 / Max` poll latency (ms), and invalidation reason breakdowns to `app.log` periodically and on hot-reload/shutdown.
+
+---
+
 ## [v1.3.0] - 2026-12-10 — Live Google Search Grounding for Warlock DLC & Patch 3.3/3.4 Reworked Classic Items
 
 ### ✨ Added & Improved

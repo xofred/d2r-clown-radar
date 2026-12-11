@@ -6,6 +6,19 @@
 
 ---
 
+## [v1.3.1] - 2026-12-11 — 弓箭弹药轮询三级热缓存、A/B 性能统计与独立窗口焦点跟踪
+
+### ⚡ 性能优化与工程加固
+- **弹药轮询三级指针热缓存（`src/memory_probe.py`，`ammo_fast_cache_enabled: true`）**：
+  - 将 500ms 周期的全物品哈希表扫描收敛为「会话锁 + 已验证指针直读 + 低频软 TTL 兜底」三级缓存，热路径单次轮询 `ReadProcessMemory` 调用从数百上千次降至约 **`9～13` 次**（非弓弩负缓存仅 **`3～7` 次**）；保留 `ammo_fast_cache_enabled: false` 开关以便在同一二进制下直接进行优化前后 A/B 对照测试。
+  - **四维强校验与读取失败零脏数据（Fail-Closed）**：每次缓存读取均严格校验当前进程/房间会话（`PID`、`pGame`、`Player UnitAny`、死亡/复活 `Mode`、`pInventory` 签名与头部指针摘要）、物品身份（`dwType`、`dwUnitId`、`dwTxtFileNo`、`dwMode` 非地面/光标）、归属关系（`OwnerID` / `pNodeInv`）与实际装备槽位（`BodyLoc 4/5 + InvPage 0xFF` 或背包 `BodyLoc 0 + InvPage 0`）；失效时在同一轮询周期内立即回退全表重扫，读取异常或离房时立即隐藏 HUD，绝不残留过期数据。
+  - **负缓存全边界覆盖**：针对非弓弩角色、空手、重新装备武器、死亡拾尸、按 `W` 切换武器组、小退重开及 `D2R.exe` 进程重启等边界均保留状态检测与有界低频兜底刷新（空手/阵亡 `1.5s`，持非弓武器 `3.5s`）。（注：`F10` 女武神装备解析链路完全独立未作改动）。
+- **UI 数据去重与窗口位置/最小化/焦点跟踪彻底解耦（`src/ammo_hud.py`、`src/win32_helper.py`、`src/tray_app.py`）**：
+  - 弹药数值不变时后台与 Qt 样式层严格静默去重（零重复 `setStyleSheet` / 重排）；同时由独立定时器跟踪 D2R 窗口拖动缩放、最小化与前台焦点切换（`Alt+Tab` 切到其他软件或最小化时自动隐藏挂件，切回 D2R 立即恢复）。
+- **可选轮询性能统计（`ammo_perf_stats_enabled: false`）**：开启后在 `app.log` 定期（及热重载/暂停/退出时）输出 `ReadProcessMemory` 调用次数、正/负缓存命中率、`Avg / P50 / P95 / P99 / Max` 轮询耗时及失效原因统计。
+
+---
+
 ## [v1.3.0] - 2026-12-10 — 术士 DLC 新装备 & 3.3/3.4 翻新经典暗金绿装 Google Search 实时联网交叉核验
 
 ### ✨ 新增与改进

@@ -81,6 +81,7 @@ class ClownRadarController(QObject):
         self._live_mem = D2RLiveMemorySession()
         self._ammo_wake_event = threading.Event()
         self._ammo_worker_thread: threading.Thread | None = None
+        self._ammo_emit_epoch: int = 0
 
         cfg = self._config_mgr.config
         self._overlay = ClownRadarOverlay(
@@ -193,9 +194,9 @@ class ClownRadarController(QObject):
         self._gamepad_timer.stop()
         self._hotkey_listener.stop()
         self._gamepad_listener.stop()
-        self._ammo_hud.hide()
+        self._ammo_hud.apply_snapshot(BowAmmoSnapshot())
         self._overlay.dismiss_immediately()
-        self._live_mem.close()
+        self._live_mem.close(flush_perf_stats=self._config_mgr.config.ammo_perf_stats_enabled)
         self._tray.hide()
         self._app.quit()
 
@@ -204,6 +205,7 @@ class ClownRadarController(QObject):
             return
 
         def _ammo_loop() -> None:
+            last_emitted_key: tuple[object, ...] | None = None
             while not self._shutting_down:
                 self._ammo_wake_event.wait()
                 self._ammo_wake_event.clear()
@@ -211,9 +213,28 @@ class ClownRadarController(QObject):
                     break
                 cfg = self._config_mgr.config
                 if not (cfg.memory_probe_enabled and cfg.ammo_hud_enabled):
+                    last_emitted_key = None
                     continue
-                snap = self._live_mem.poll_bow_ammo()
-                if not self._shutting_down:
+                epoch = self._ammo_emit_epoch
+                snap = self._live_mem.poll_bow_ammo(
+                    fast_cache_enabled=cfg.ammo_fast_cache_enabled,
+                    perf_stats_enabled=cfg.ammo_perf_stats_enabled,
+                )
+                if self._shutting_down:
+                    break
+                emit_key = (
+                    epoch,
+                    snap.attached,
+                    snap.in_game,
+                    snap.should_show,
+                    snap.ammo_kind,
+                    snap.equipped_qty,
+                    snap.reserve_qty,
+                    snap.character_name,
+                )
+                needs_critical_pulse = snap.should_show and snap.equipped_qty <= cfg.ammo_critical_warning
+                if emit_key != last_emitted_key or needs_critical_pulse:
+                    last_emitted_key = emit_key
                     self.ammo_snapshot_signal.emit(snap)
 
         self._ammo_worker_thread = threading.Thread(
@@ -225,6 +246,7 @@ class ClownRadarController(QObject):
 
     def _sync_ammo_polling_state(self) -> None:
         cfg = self._config_mgr.config
+        self._ammo_emit_epoch += 1
         self._ammo_hud.update_preferences(
             margin_right=cfg.ammo_hud_margin_right,
             margin_top=cfg.ammo_hud_margin_top,
@@ -240,9 +262,11 @@ class ClownRadarController(QObject):
             self._ammo_wake_event.set()
         else:
             self._ammo_poll_timer.stop()
+            if cfg.ammo_perf_stats_enabled:
+                self._live_mem.flush_ammo_perf_log("paused")
             self._ammo_hud.apply_snapshot(BowAmmoSnapshot())
             if not cfg.memory_probe_enabled:
-                self._live_mem.close()
+                self._live_mem.close(flush_perf_stats=cfg.ammo_perf_stats_enabled)
 
     def _rebuild_tray_menu(self) -> None:
         cfg = self._config_mgr.config
@@ -380,6 +404,8 @@ class ClownRadarController(QObject):
 
     def _toggle_memory_features(self, checked: bool) -> None:
         try:
+            if self._config_mgr.config.ammo_perf_stats_enabled:
+                self._live_mem.flush_ammo_perf_log("toggle_flush")
             self._config_mgr.set_memory_probe_enabled(checked)
             self._apply_reloaded_config()
         except Exception as exc:
@@ -387,6 +413,8 @@ class ClownRadarController(QObject):
 
     def _reload_configuration(self) -> None:
         try:
+            if self._config_mgr.config.ammo_perf_stats_enabled:
+                self._live_mem.flush_ammo_perf_log("reload_flush")
             self._config_mgr.load()
             self._apply_reloaded_config()
         except Exception as exc:
@@ -444,6 +472,10 @@ class ClownRadarController(QObject):
             display_seconds=cfg.display_seconds,
             language=lang,
         )
+        if cfg.ammo_perf_stats_enabled:
+            self._live_mem.flush_ammo_perf_log("reload_flush")
+        self._live_mem.reset_ammo_perf_stats()
+        self._live_mem.invalidate_ammo_cache("config_reloaded")
         self._sync_ammo_polling_state()
 
     def _on_escape_main_thread(self) -> None:

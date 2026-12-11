@@ -8,9 +8,10 @@ Positioned by default at `(right_margin=140px, top_margin=108px)` inside the D2R
 
 from __future__ import annotations
 
+from collections.abc import Callable
 import logging
 
-from PySide6.QtCore import QPoint, QRect, QRectF, Qt
+from PySide6.QtCore import QPoint, QRect, QRectF, Qt, QTimer
 from PySide6.QtGui import (
     QColor,
     QGuiApplication,
@@ -24,7 +25,11 @@ from PySide6.QtWidgets import QHBoxLayout, QLabel, QWidget
 
 from src.memory_probe import BowAmmoSnapshot
 from src.overlay_window import FONT_FAMILY_CSS
-from src.win32_helper import apply_overlay_win32_styles, find_d2r_client_rect
+from src.win32_helper import (
+    D2RWindowState,
+    apply_overlay_win32_styles,
+    query_d2r_window_state,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -74,6 +79,8 @@ class BowAmmoHudOverlay(QWidget):
         low_warning: int = 120,
         critical_warning: int = 40,
         language: str = "zh-CN",
+        window_state_provider: Callable[[], D2RWindowState] = query_d2r_window_state,
+        window_track_interval_ms: int = 300,
     ) -> None:
         super().__init__(None)
         self._margin_right = margin_right
@@ -81,11 +88,17 @@ class BowAmmoHudOverlay(QWidget):
         self._low_warning = low_warning
         self._critical_warning = critical_warning
         self._language = language
+        self._window_state_provider = window_state_provider
 
         self._last_snapshot = BowAmmoSnapshot()
         self._suppressed_by_card = False
         self._pulse_phase = False
-        self._last_render_key: tuple[object, ...] | None = None
+        # Data render key is strictly decoupled from window geometry & foreground focus state!
+        self._last_data_render_key: tuple[object, ...] | None = None
+        self._data_restyle_count: int = 0
+        self._pill_w: int = 78
+        self._pill_h: int = 28
+        self._has_focus_context: bool = True
 
         self.setWindowFlags(
             Qt.WindowType.FramelessWindowHint
@@ -100,6 +113,10 @@ class BowAmmoHudOverlay(QWidget):
 
         self._build_ui()
         apply_overlay_win32_styles(int(self.winId()), exclude_from_capture=True)
+
+        self._window_track_timer = QTimer(self)
+        self._window_track_timer.setInterval(max(100, window_track_interval_ms))
+        self._window_track_timer.timeout.connect(self.sync_window_tracking)
 
     @property
     def current_severity(self) -> str:
@@ -141,6 +158,11 @@ class BowAmmoHudOverlay(QWidget):
         super().showEvent(event)
         apply_overlay_win32_styles(int(self.winId()), exclude_from_capture=True)
 
+    @property
+    def data_restyle_count(self) -> int:
+        """Number of times ammo text/palette styles were rebuilt (exposed for deduplication tests)."""
+        return self._data_restyle_count
+
     def update_preferences(
         self,
         margin_right: int,
@@ -153,9 +175,12 @@ class BowAmmoHudOverlay(QWidget):
         self._margin_top = margin_top
         self._critical_warning = critical_warning
         self._low_warning = max(critical_warning, low_warning)
-        if language is not None:
+        if language is not None and language != self._language:
             self._language = language
-        self._last_render_key = None
+            self._last_data_render_key = None
+        else:
+            # Threshold changes can affect severity without changing qty
+            self._last_data_render_key = None
         self.apply_snapshot(self._last_snapshot)
 
     def set_suppressed_by_card(self, suppressed: bool) -> None:
@@ -164,18 +189,20 @@ class BowAmmoHudOverlay(QWidget):
             return
         self._suppressed_by_card = suppressed
         if suppressed:
+            self._window_track_timer.stop()
             if self.isVisible():
                 self.hide()
         else:
-            self._last_render_key = None
             self.apply_snapshot(self._last_snapshot)
 
-    def _resolve_d2r_or_screen_bounds(self) -> QRect:
+    def _resolve_bounds_from_client_rect(
+        self,
+        client_rect: tuple[int, int, int, int] | None,
+    ) -> QRect:
         primary: QScreen | None = QGuiApplication.primaryScreen()
         if primary is None:
             return QRect(0, 0, 1920, 1080)
 
-        client_rect = find_d2r_client_rect()
         if client_rect is not None:
             px, py, pw, ph = client_rect
             for scr in QGuiApplication.screens():
@@ -193,19 +220,69 @@ class BowAmmoHudOverlay(QWidget):
 
         return primary.availableGeometry()
 
-    def compute_target_geometry(self, width: int, height: int) -> QRect:
-        bounds = self._resolve_d2r_or_screen_bounds()
+    def _resolve_d2r_or_screen_bounds(self) -> QRect:
+        win_state = self._window_state_provider()
+        return self._resolve_bounds_from_client_rect(win_state.client_rect)
+
+    def _compute_target_geometry_for_bounds(self, bounds: QRect, width: int, height: int) -> QRect:
         x = bounds.right() - width - self._margin_right + 1
         y = bounds.top() + self._margin_top
         x = max(bounds.left() + 6, min(x, bounds.right() - width - 6))
         y = max(bounds.top() + 6, min(y, bounds.bottom() - height - 6))
         return QRect(x, y, width, height)
 
+    def compute_target_geometry(self, width: int, height: int) -> QRect:
+        bounds = self._resolve_d2r_or_screen_bounds()
+        return self._compute_target_geometry_for_bounds(bounds, width, height)
+
+    def sync_window_tracking(self) -> None:
+        """Track D2R window movement, minimization, and foreground focus independently of ammo data updates."""
+        if not self._last_snapshot.should_show or self._suppressed_by_card:
+            self._window_track_timer.stop()
+            if self.isVisible():
+                self.hide()
+            return
+
+        win_state = self._window_state_provider()
+        if win_state.platform_supported:
+            # Ignore transient NULL foreground HWND during 10-30ms Win32 focus transitions
+            if win_state.fg_hwnd_nonzero:
+                self._has_focus_context = win_state.is_foreground_or_own
+            should_display_for_window = (
+                win_state.window_found and (not win_state.is_minimized) and self._has_focus_context
+            )
+            if not should_display_for_window:
+                if self.isVisible():
+                    self.hide()
+                return
+
+        bounds = self._resolve_bounds_from_client_rect(win_state.client_rect)
+        target = self._compute_target_geometry_for_bounds(bounds, self._pill_w, self._pill_h)
+        if self.geometry() != target:
+            self.setGeometry(target)
+
+        if not self.isVisible():
+            self.setWindowOpacity(0.96)
+            self.show()
+            apply_overlay_win32_styles(int(self.winId()), exclude_from_capture=True)
+            logger.info(
+                "Bow Ammo HUD visible: char='%s' kind=%s qty=%d (+%d) rect=(%d,%d,%dx%d)",
+                self._last_snapshot.character_name,
+                self._last_snapshot.ammo_kind,
+                max(0, self._last_snapshot.equipped_qty),
+                max(0, self._last_snapshot.reserve_qty),
+                target.x(),
+                target.y(),
+                target.width(),
+                target.height(),
+            )
+
     def apply_snapshot(self, snap: BowAmmoSnapshot) -> None:
-        """Update visibility, colors, text, and top-right position from `BowAmmoSnapshot`."""
+        """Update ammo text/severity palette only when ammo data changes; delegate geometry/focus to `sync_window_tracking`."""
         self._last_snapshot = snap
 
         if not snap.should_show or self._suppressed_by_card:
+            self._window_track_timer.stop()
             if self.isVisible():
                 logger.info(
                     "Bow Ammo HUD hidden (should_show=%s, suppressed=%s).",
@@ -213,7 +290,7 @@ class BowAmmoHudOverlay(QWidget):
                     self._suppressed_by_card,
                 )
                 self.hide()
-            self._last_render_key = None
+            self._last_data_render_key = None
             return
 
         qty = max(0, snap.equipped_qty)
@@ -225,96 +302,76 @@ class BowAmmoHudOverlay(QWidget):
         else:
             self._pulse_phase = False
 
-        bounds = self._resolve_d2r_or_screen_bounds()
-        render_key = (
+        data_key = (
             snap.ammo_kind,
             qty,
             reserve,
             severity,
             self._pulse_phase,
-            bounds.x(),
-            bounds.y(),
-            bounds.width(),
-            bounds.height(),
-            self._margin_right,
-            self._margin_top,
+            self._language,
         )
-        if render_key == self._last_render_key and self.isVisible():
-            return
-        self._last_render_key = render_key
+        if data_key != self._last_data_render_key:
+            self._last_data_render_key = data_key
+            self._data_restyle_count += 1
 
-        # Apply Diablo II severity color palette
-        if severity == "critical":
-            border_alpha = 248 if self._pulse_phase else 185
-            glow_alpha = 78 if self._pulse_phase else 38
-            self._surface.set_palette(
-                border=QColor(255, 86, 78, border_alpha),
-                glow=QColor(220, 44, 38, glow_alpha),
-                bg=QColor(28, 12, 12, 228),
+            # Apply Diablo II severity color palette
+            if severity == "critical":
+                border_alpha = 248 if self._pulse_phase else 185
+                glow_alpha = 78 if self._pulse_phase else 38
+                self._surface.set_palette(
+                    border=QColor(255, 86, 78, border_alpha),
+                    glow=QColor(220, 44, 38, glow_alpha),
+                    bg=QColor(28, 12, 12, 228),
+                )
+                qty_hex = "#FF5E57"
+                res_hex = "#E09A96"
+            elif severity == "low":
+                self._surface.set_palette(
+                    border=QColor(245, 196, 66, 235),
+                    glow=QColor(230, 172, 36, 52),
+                    bg=QColor(24, 19, 11, 224),
+                )
+                qty_hex = "#FFD24C"
+                res_hex = "#D4BA7A"
+            else:
+                self._surface.set_palette(
+                    border=QColor(199, 166, 98, 205),
+                    glow=QColor(199, 166, 98, 28),
+                    bg=QColor(16, 14, 13, 214),
+                )
+                qty_hex = "#F5EAD0"
+                res_hex = "#B5A892"
+
+            bolt_tag = ""
+            if snap.ammo_kind == "bolts":
+                bolt_tag = "弩 " if self._language != "en" else "Bolts "
+            self._icon_label.setText(f"🏹{bolt_tag}".strip())
+            self._icon_label.setStyleSheet(
+                f"color: {qty_hex}; font-family: {FONT_FAMILY_CSS}; font-size: 13px; font-weight: 600; background: transparent;"
             )
-            qty_hex = "#FF5E57"
-            res_hex = "#E09A96"
-        elif severity == "low":
-            self._surface.set_palette(
-                border=QColor(245, 196, 66, 235),
-                glow=QColor(230, 172, 36, 52),
-                bg=QColor(24, 19, 11, 224),
+
+            self._qty_label.setText(str(qty))
+            self._qty_label.setStyleSheet(
+                f"color: {qty_hex}; font-family: {FONT_FAMILY_CSS}; font-size: 15px; font-weight: 800; background: transparent;"
             )
-            qty_hex = "#FFD24C"
-            res_hex = "#D4BA7A"
-        else:
-            self._surface.set_palette(
-                border=QColor(199, 166, 98, 205),
-                glow=QColor(199, 166, 98, 28),
-                bg=QColor(16, 14, 13, 214),
-            )
-            qty_hex = "#F5EAD0"
-            res_hex = "#B5A892"
 
-        bolt_tag = ""
-        if snap.ammo_kind == "bolts":
-            bolt_tag = "弩 " if self._language != "en" else "Bolts "
-        self._icon_label.setText(f"🏹{bolt_tag}".strip())
-        self._icon_label.setStyleSheet(
-            f"color: {qty_hex}; font-family: {FONT_FAMILY_CSS}; font-size: 13px; font-weight: 600; background: transparent;"
-        )
+            if reserve > 0:
+                self._reserve_label.setText(f"(+{reserve})")
+                self._reserve_label.setStyleSheet(
+                    f"color: {res_hex}; font-family: {FONT_FAMILY_CSS}; font-size: 12px; font-weight: 600; background: transparent;"
+                )
+                self._reserve_label.show()
+            else:
+                self._reserve_label.clear()
+                self._reserve_label.hide()
 
-        self._qty_label.setText(str(qty))
-        self._qty_label.setStyleSheet(
-            f"color: {qty_hex}; font-family: {FONT_FAMILY_CSS}; font-size: 15px; font-weight: 800; background: transparent;"
-        )
+            self._surface.layout().activate()
+            self.layout().activate()
+            self.adjustSize()
+            hint = self.sizeHint()
+            self._pill_w = max(78, hint.width() + 2)
+            self._pill_h = max(28, hint.height())
 
-        if reserve > 0:
-            self._reserve_label.setText(f"(+{reserve})")
-            self._reserve_label.setStyleSheet(
-                f"color: {res_hex}; font-family: {FONT_FAMILY_CSS}; font-size: 12px; font-weight: 600; background: transparent;"
-            )
-            self._reserve_label.show()
-        else:
-            self._reserve_label.clear()
-            self._reserve_label.hide()
-
-        self._surface.layout().activate()
-        self.layout().activate()
-        self.adjustSize()
-        hint = self.sizeHint()
-        w = max(78, hint.width() + 2)
-        h = max(28, hint.height())
-        target = self.compute_target_geometry(w, h)
-        self.setGeometry(target)
-
-        if not self.isVisible():
-            self.setWindowOpacity(0.96)
-            self.show()
-            apply_overlay_win32_styles(int(self.winId()), exclude_from_capture=True)
-            logger.info(
-                "Bow Ammo HUD visible: char='%s' kind=%s qty=%d (+%d) rect=(%d,%d,%dx%d)",
-                snap.character_name,
-                snap.ammo_kind,
-                qty,
-                reserve,
-                target.x(),
-                target.y(),
-                target.width(),
-                target.height(),
-            )
+        if not self._window_track_timer.isActive():
+            self._window_track_timer.start()
+        self.sync_window_tracking()

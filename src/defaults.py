@@ -30,6 +30,8 @@ FALLBACK_CONFIG_DICT: dict[str, Any] = {
     "memory_probe_hotkey": "f10",
     "ammo_hud_enabled": True,
     "ammo_hud_poll_ms": 500,
+    "ammo_fast_cache_enabled": True,
+    "ammo_perf_stats_enabled": False,
     "ammo_hud_margin_right": 140,
     "ammo_hud_margin_top": 108,
     "ammo_low_warning": 120,

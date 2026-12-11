@@ -14,6 +14,8 @@
   "memory_probe_hotkey": "f10",
   "ammo_hud_enabled": true,
   "ammo_hud_poll_ms": 500,
+  "ammo_fast_cache_enabled": true,
+  "ammo_perf_stats_enabled": false,
   "ammo_hud_margin_right": 140,
   "ammo_hud_margin_top": 108,
   "ammo_low_warning": 120,

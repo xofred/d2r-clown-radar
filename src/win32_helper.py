@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 import logging
+import os
 import sys
 
 logger = logging.getLogger(__name__)
@@ -111,6 +113,143 @@ def apply_overlay_win32_styles(hwnd: int, exclude_from_capture: bool = True) -> 
 
     except Exception as exc:
         logger.warning("Failed to apply Win32 extended styles to HWND %s: %s", hwnd, exc)
+
+
+@dataclass(slots=True, frozen=True)
+class D2RWindowState:
+    """Snapshot of D2R client window geometry, minimization, and foreground focus state."""
+
+    platform_supported: bool
+    window_found: bool
+    is_minimized: bool
+    is_foreground_or_own: bool
+    fg_hwnd_nonzero: bool
+    client_rect: tuple[int, int, int, int] | None
+
+
+def query_d2r_window_state() -> D2RWindowState:
+    """Query D2R HWND existence, minimized state, foreground focus, and client rect independently of ammo data."""
+    if not IS_WINDOWS:
+        return D2RWindowState(
+            platform_supported=False,
+            window_found=True,
+            is_minimized=False,
+            is_foreground_or_own=True,
+            fg_hwnd_nonzero=True,
+            client_rect=None,
+        )
+
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        user32 = ctypes.windll.user32
+        user32.FindWindowW.argtypes = [wintypes.LPCWSTR, wintypes.LPCWSTR]
+        user32.FindWindowW.restype = wintypes.HWND
+        user32.IsWindowVisible.argtypes = [wintypes.HWND]
+        user32.IsWindowVisible.restype = wintypes.BOOL
+        user32.IsIconic.argtypes = [wintypes.HWND]
+        user32.IsIconic.restype = wintypes.BOOL
+        user32.GetForegroundWindow.argtypes = []
+        user32.GetForegroundWindow.restype = wintypes.HWND
+        user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+        user32.GetWindowThreadProcessId.restype = wintypes.DWORD
+
+        target_hwnd: int | None = None
+        for cls_name in D2R_WINDOW_CLASSES:
+            for title in D2R_WINDOW_TITLES:
+                hwnd = user32.FindWindowW(cls_name, title)
+                if hwnd:
+                    target_hwnd = int(hwnd)
+                    break
+            if target_hwnd:
+                break
+
+        if not target_hwnd:
+            for title in D2R_WINDOW_TITLES:
+                hwnd = user32.FindWindowW(None, title)
+                if hwnd:
+                    target_hwnd = int(hwnd)
+                    break
+
+        if not target_hwnd:
+            return D2RWindowState(
+                platform_supported=True,
+                window_found=False,
+                is_minimized=False,
+                is_foreground_or_own=False,
+                fg_hwnd_nonzero=True,
+                client_rect=None,
+            )
+
+        is_visible = bool(user32.IsWindowVisible(wintypes.HWND(target_hwnd)))
+        is_minimized = (not is_visible) or bool(user32.IsIconic(wintypes.HWND(target_hwnd)))
+
+        fg_hwnd_raw = user32.GetForegroundWindow()
+        fg_hwnd = int(fg_hwnd_raw) if fg_hwnd_raw else 0
+        fg_nonzero = fg_hwnd != 0
+        is_fg_or_own = False
+        if fg_hwnd:
+            if fg_hwnd == target_hwnd:
+                is_fg_or_own = True
+            else:
+                d2r_pid = wintypes.DWORD(0)
+                fg_pid = wintypes.DWORD(0)
+                user32.GetWindowThreadProcessId(wintypes.HWND(target_hwnd), ctypes.byref(d2r_pid))
+                user32.GetWindowThreadProcessId(wintypes.HWND(fg_hwnd), ctypes.byref(fg_pid))
+                if int(fg_pid.value) in {int(d2r_pid.value), os.getpid()} and int(fg_pid.value) != 0:
+                    is_fg_or_own = True
+
+        if is_minimized:
+            return D2RWindowState(
+                platform_supported=True,
+                window_found=True,
+                is_minimized=True,
+                is_foreground_or_own=is_fg_or_own,
+                fg_hwnd_nonzero=fg_nonzero,
+                client_rect=None,
+            )
+
+        class RECT(ctypes.Structure):
+            _fields_ = [
+                ("left", ctypes.c_long),
+                ("top", ctypes.c_long),
+                ("right", ctypes.c_long),
+                ("bottom", ctypes.c_long),
+            ]
+
+        class POINT(ctypes.Structure):
+            _fields_ = [("x", ctypes.c_long), ("y", ctypes.c_long)]
+
+        client_rect = RECT()
+        top_left = POINT(0, 0)
+        rect_tuple: tuple[int, int, int, int] | None = None
+        if user32.GetClientRect(wintypes.HWND(target_hwnd), ctypes.byref(client_rect)) and user32.ClientToScreen(
+            wintypes.HWND(target_hwnd), ctypes.byref(top_left)
+        ):
+            width = int(client_rect.right - client_rect.left)
+            height = int(client_rect.bottom - client_rect.top)
+            if width >= 320 and height >= 240:
+                rect_tuple = (int(top_left.x), int(top_left.y), width, height)
+
+        return D2RWindowState(
+            platform_supported=True,
+            window_found=True,
+            is_minimized=False,
+            is_foreground_or_own=is_fg_or_own,
+            fg_hwnd_nonzero=fg_nonzero,
+            client_rect=rect_tuple,
+        )
+    except Exception as exc:
+        logger.debug("D2R window state query skipped: %s", exc)
+        return D2RWindowState(
+            platform_supported=False,
+            window_found=True,
+            is_minimized=False,
+            is_foreground_or_own=True,
+            fg_hwnd_nonzero=True,
+            client_rect=None,
+        )
 
 
 def find_d2r_client_rect() -> tuple[int, int, int, int] | None:
