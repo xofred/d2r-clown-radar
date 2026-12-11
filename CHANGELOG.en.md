@@ -6,7 +6,7 @@ This project adheres to Semantic Versioning.
 
 ---
 
-## [v1.3.1] - 2026-12-11 — 3-Tier Bow Ammo Hot Cache, A/B Telemetry & Independent Window/Focus Tracking
+## [v1.3.2] - 2026-12-11 — 3-Tier Bow Ammo Hot Cache, A/B Telemetry & Independent Window/Focus Tracking
 
 ### ⚡ Performance & Reliability
 - **Three-Tier Bow Ammo Pointer Hot Cache (`src/memory_probe.py`, `ammo_fast_cache_enabled: true`)**:

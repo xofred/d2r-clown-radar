@@ -34,9 +34,14 @@ WDA_EXCLUDEFROMCAPTURE = 0x00000011
 D2R_WINDOW_TITLES = (
     "Diablo II: Resurrected",
     "暗黑破壞神 II：獄火重生",
+    "暗黑破壞神II：獄火重生",
+    "暗黑破壞神 II: 獄火重生",
     "暗黑破坏神II：重制版",
+    "暗黑破坏神 II：重制版",
+    "暗黑破坏神II: 重制版",
 )
 D2R_WINDOW_CLASSES = ("OsWindow",)
+D2R_TITLE_KEYWORDS = ("diablo", "暗黑", "디아블로", "ディアブロ")
 
 
 def apply_overlay_win32_styles(hwnd: int, exclude_from_capture: bool = True) -> None:
@@ -171,6 +176,20 @@ def query_d2r_window_state() -> D2RWindowState:
                 if hwnd:
                     target_hwnd = int(hwnd)
                     break
+
+        # Locale-independent User32 fallback for Blizzard Prism Engine ("OsWindow")
+        if not target_hwnd and hasattr(user32, "GetWindowTextW"):
+            user32.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+            user32.GetWindowTextW.restype = ctypes.c_int
+            for cls_name in D2R_WINDOW_CLASSES:
+                hwnd = user32.FindWindowW(cls_name, None)
+                if hwnd:
+                    title_buf = ctypes.create_unicode_buffer(256)
+                    user32.GetWindowTextW(hwnd, title_buf, 256)
+                    t_low = title_buf.value.lower()
+                    if any(kw in t_low for kw in D2R_TITLE_KEYWORDS):
+                        target_hwnd = int(hwnd)
+                        break
 
         if not target_hwnd:
             return D2RWindowState(

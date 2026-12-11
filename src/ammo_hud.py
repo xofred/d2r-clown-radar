@@ -244,14 +244,15 @@ class BowAmmoHudOverlay(QWidget):
             return
 
         win_state = self._window_state_provider()
-        if win_state.platform_supported:
+        # Only pause display for minimization / Alt+Tab focus loss when a live D2R HWND is found.
+        # When `window_found` is False (e.g. headless Windows CI unit tests without `D2R.exe`, or an
+        # unrecognized window wrapper while memory probe already confirmed `should_show=True`),
+        # fall back safely to `primary.availableGeometry()` rather than hiding the HUD!
+        if win_state.platform_supported and win_state.window_found:
             # Ignore transient NULL foreground HWND during 10-30ms Win32 focus transitions
             if win_state.fg_hwnd_nonzero:
                 self._has_focus_context = win_state.is_foreground_or_own
-            should_display_for_window = (
-                win_state.window_found and (not win_state.is_minimized) and self._has_focus_context
-            )
-            if not should_display_for_window:
+            if win_state.is_minimized or not self._has_focus_context:
                 if self.isVisible():
                     self.hide()
                 return

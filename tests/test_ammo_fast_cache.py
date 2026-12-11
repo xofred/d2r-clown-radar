@@ -502,5 +502,18 @@ def test_ui_data_dedup_independent_from_window_move_minimize_and_focus() -> None
     hud.sync_window_tracking()
     assert hud.isVisible() is False
 
+    # 7. Windows CI / unrecognized HWND fallback (`platform_supported=True, window_found=False` while `should_show=True`)
+    # MUST fall back to primary monitor bounds and display cleanly!
+    state_box["state"] = D2RWindowState(
+        platform_supported=True,
+        window_found=False,
+        is_minimized=False,
+        is_foreground_or_own=False,
+        fg_hwnd_nonzero=True,
+        client_rect=None,
+    )
+    hud.sync_window_tracking()
+    assert hud.isVisible() is True
+
     hud.apply_snapshot(BowAmmoSnapshot(should_show=False))
     hud.close()
