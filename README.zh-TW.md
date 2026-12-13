@@ -77,7 +77,7 @@
 | `ammo_hud_enabled` | `true` | 開啟單機記憶體功能時，是否在拿弓/弩時自動顯示右上角彈藥小掛件 |
 | `ammo_hud_poll_ms` | `500` | 彈藥數背景唯讀輪詢間隔（毫秒，範圍 `200`～`5000`） |
 | `ammo_fast_cache_enabled` | `true` | 是否啟用三級彈藥指標熱快取（熱路徑單次僅 `~9–13` 次 `ReadProcessMemory`；設為 `false` 可在同一版本回退全表掃描做 A/B 對照測試） |
-| `ammo_perf_stats_enabled` | `false` | 可選效能統計開關：設為 `true` 時於 `app.log` 定期（及熱重載/關閉時）輸出 RPM 呼叫次數、快取命中率、P50/P95/P99/Max 輪詢耗時與失效原因分佈 |
+| `ammo_perf_stats_enabled` | `false` | 可選效能統計開關：設為 `true` 時於 `app.log` 定期（及熱重載/關閉時）顯式區分輸出 `lifetime` 歷史峰值與 `recent(window=N/1200)`（近 10 分鐘滑動視窗）的 RPM 次數、命中率、P50/P95/P99/Max 耗時與失效原因（單次 `>=100ms` 慢輪詢亦會額外列印 `[AmmoSlowPoll]` 分段診斷） |
 | `ammo_hud_margin_right` | `140` | 彈藥掛件距視窗右邊緣像素偏移（預設避開官方右側缺箭/紅耐久小人列） |
 | `ammo_hud_margin_top` | `108` | 彈藥掛件距視窗頂邊緣像素偏移（預設避開右上角地區名/難度文字） |
 | `ammo_low_warning` | `120` | 箭矢/弩箭低於等於該數量時切換為琥珀黃色預警 |

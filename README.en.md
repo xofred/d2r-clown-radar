@@ -77,7 +77,7 @@ Hover over any item in-game, press **`L3 + R3`** on your controller (or **`F9`**
 | `ammo_hud_enabled` | `true` | Automatically display the top-right Bow/Crossbow Ammo mini-HUD when `memory_probe_enabled` is `true` |
 | `ammo_hud_poll_ms` | `500` | Background read-only ammo polling interval in ms (`200`–`5000`) |
 | `ammo_fast_cache_enabled` | `true` | Enable 3-tier pointer hot cache (`~9–13` `ReadProcessMemory` calls/poll on cache hits; set `false` to run legacy full-table scans on the same binary for A/B benchmarking) |
-| `ammo_perf_stats_enabled` | `false` | Optional telemetry toggle: when `true`, logs `ReadProcessMemory` counts, cache hit rate, P50/P95/P99/Max poll latency, and invalidation reasons to `app.log` |
+| `ammo_perf_stats_enabled` | `false` | Optional telemetry toggle: when `true`, logs separated `lifetime` high-water marks and `recent(window=N/1200)` (10-min rolling window) `ReadProcessMemory` counts, hit rates, P50/P95/P99/Max latency, and invalidation reasons to `app.log` (plus single-event `[AmmoSlowPoll]` stage breakdowns for any poll `>=100ms`) |
 | `ammo_hud_margin_right` | `140` | Right margin offset in logical px (clears D2R's official low-ammo/low-durability icon column) |
 | `ammo_hud_margin_top` | `108` | Top margin offset in logical px (clears D2R's top-right Area/Difficulty text) |
 | `ammo_low_warning` | `120` | Amber-yellow warning threshold for remaining equipped arrows/bolts |

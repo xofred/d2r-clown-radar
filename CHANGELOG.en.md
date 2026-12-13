@@ -6,6 +6,19 @@ This project adheres to Semantic Versioning.
 
 ---
 
+## [v1.3.3] - 2026-12-14 — Cold-Start & TTL Refresh Slimming, `>100ms` Slow-Poll Diagnostics & Windowed Telemetry
+
+### ⚡ Targeted Optimizations from 7.5-Hour (54,360-Poll) Live Production Telemetry
+- **Eliminated the `4.56s / 38,451-RPM` Cold-Start Spike & Lobby/Loading Blind Sweeps (`src/memory_probe.py`)**:
+  - Upgraded `scan_pattern_offsets` from a single-byte anchor (which matched x64 `0x48` `REX.W` prefixes millions of times in Python across D2R's ~30MB `.text` section) to a **longest-contiguous-concrete-substring** C-level `bytes.find()` anchor.
+  - Prevented `resolve_or_cache_tables` and live loading-screen checks from running 544-offset blind sweeps across false-positive fallback `.data` globals, and introduced a **`lobby_idle` cache** (`1` single 8-byte `*ppGame` read per tick while waiting in the character selection lobby).
+- **Eliminated Redundant Non-Ammo `StatList` Decoding on `ttl_positive_refresh` (~90% Miss-RPM Drop: `~6,037 -> ~600` RPMs)**:
+  - Added a dedicated single-pass `txtFileNo`-pre-filtered Bow/Quiver scanner (`_scan_player_ammo_and_hands_fast`) that skips `ItemData` and `StatListEx` affix-tree decoding on all backpack charms, potions, and stash gear while preserving 100% identical 3.0s TTL ammo accuracy. *(The `F10` Valkyrie gear inspector path remains completely untouched).*
+- **Single-Event `>=100ms` Slow-Poll Logger (`[AmmoSlowPoll]`)**: Automatically logs execution `path`, invalidation `reason`, per-stage `RPM` breakdown (`fast_verify / aob / scan`), and per-stage latency (`stages_ms`) whenever any poll takes `>=100ms`.
+- **Explicit `lifetime` vs `recent(window=N/1200)` Telemetry Separation**: Clearly separates all-time cumulative counters & high-water marks (`lifetime: ... slow_100ms=... max_ms=... max_rpm=...`) from the rolling 10-minute / 1,200-poll recent window (`recent(window=N/1200): avg_ms=... p50=... p95=... p99=... max_ms=... avg_rpm=... max_rpm=...`).
+
+---
+
 ## [v1.3.2] - 2026-12-11 — 3-Tier Bow Ammo Hot Cache, A/B Telemetry & Independent Window/Focus Tracking
 
 ### ⚡ Performance & Reliability

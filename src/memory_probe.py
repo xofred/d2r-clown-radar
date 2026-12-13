@@ -547,38 +547,53 @@ def parse_ida_pattern(signature: str) -> list[int]:
 
 
 def scan_pattern_offsets(data: bytes, pattern: list[int], max_matches: int = 32) -> list[int]:
-    """Fast wildcard AOB scan returning matching byte offsets within `data`."""
+    """Fast wildcard AOB scan returning matching byte offsets within `data`.
+
+    Selects the longest contiguous non-wildcard byte sequence as the C-level `bytes.find()`
+    anchor so ubiquitous x64 prefix bytes like `0x48` (`REX.W`) do not trigger millions of
+    Python loop iterations across a 30MB `.text` section!
+    """
     if not data or not pattern or len(data) < len(pattern):
         return []
 
     pat_len = len(pattern)
-    # Find first concrete anchor byte so we can jump with `bytes.find()` in C speed!
-    anchor_idx = -1
-    anchor_byte = 0
+    best_run_start = -1
+    best_run_len = 0
+    cur_start = -1
+    cur_len = 0
     for idx, val in enumerate(pattern):
         if val >= 0:
-            anchor_idx = idx
-            anchor_byte = val
-            break
+            if cur_len == 0:
+                cur_start = idx
+            cur_len += 1
+            if cur_len > best_run_len:
+                best_run_len = cur_len
+                best_run_start = cur_start
+        else:
+            cur_len = 0
 
-    if anchor_idx < 0:
+    if best_run_len == 0:
         return [0]
+
+    anchor_idx = best_run_start
+    anchor_bytes = bytes(pattern[anchor_idx : anchor_idx + best_run_len])
+    anchor_end = anchor_idx + best_run_len
 
     matches: list[int] = []
     limit = len(data) - pat_len
     search_pos = anchor_idx
-    anchor_bytes = bytes([anchor_byte])
+    max_anchor_pos = limit + anchor_idx
 
-    while search_pos <= limit + anchor_idx:
+    while search_pos <= max_anchor_pos:
         found_at = data.find(anchor_bytes, search_pos)
-        if found_at < 0:
+        if found_at < 0 or found_at > max_anchor_pos:
             break
         cand_start = found_at - anchor_idx
-        if cand_start > limit:
-            break
 
         ok = True
         for j in range(pat_len):
+            if anchor_idx <= j < anchor_end:
+                continue
             pv = pattern[j]
             if pv >= 0 and data[cand_start + j] != pv:
                 ok = False
@@ -763,10 +778,18 @@ class D2RMemoryAnalyzer:
         )
         return score, type_counts
 
-    def validate_server_pgame(self, pgame_ptr_addr: int) -> tuple[int, int, int, dict[int, int]]:
+    def validate_server_pgame(
+        self,
+        pgame_ptr_addr: int,
+        *,
+        allow_offset_sweep: bool = True,
+    ) -> tuple[int, int, int, dict[int, int]]:
         """Dereference `*pgame_ptr_addr -> pGame` and locate/score Server `UnitHashTable` base offset.
 
-        Also auto-scans `pGame + 0x1800..0x3A00` in 0x10 steps if patch 3.4 shifted `0x2230`!
+        When `allow_offset_sweep=True`, auto-scans `pGame + 0x1800..0x3A00` in 0x10 steps if `0x2230`
+        scores 0. Live 500ms polling passes `allow_offset_sweep=False` during AOB candidate screening
+        and lobby/loading-screen checks so false-positive `.data` pointers or empty loading-screen
+        `pGame` structs never trigger 544-offset blind sweeps!
         Returns `(pGame_addr, players_table_offset, score, type_counts)`.
         """
         empty = {t: 0 for t in range(5)}
@@ -774,10 +797,13 @@ class D2RMemoryAnalyzer:
         if pgame is None or not self.is_heap_ptr(pgame):
             return 0, 0, 0, empty
 
-        # Try known 3.x offset 0x2230 first, then sweep 0x1800..0x3A00 if 0x2230 scores 0
-        candidate_offsets = [OFFSET_PGAME_PLAYERS] + [
-            off for off in range(0x1800, 0x3A00, 0x10) if off != OFFSET_PGAME_PLAYERS
-        ]
+        # Try known 3.x offset 0x2230 first; only sweep 0x1800..0x3A00 when explicitly permitted
+        if allow_offset_sweep:
+            candidate_offsets = [OFFSET_PGAME_PLAYERS] + [
+                off for off in range(0x1800, 0x3A00, 0x10) if off != OFFSET_PGAME_PLAYERS
+            ]
+        else:
+            candidate_offsets = [OFFSET_PGAME_PLAYERS]
 
         for base_off in candidate_offsets:
             # Server layout order in pGame: Players(+0x000), Monsters(+0x400), Objects(+0x800), Items(+0xC00), Missiles(+0x1000)
@@ -2323,14 +2349,28 @@ def resolve_or_cache_tables(reader: ProcessMemoryReader) -> tuple[int, int]:
     best_pgame_score = 0
     best_pgame_name = ""
     winning_ppgame_ptr = 0
+    mod_start = reader.base_address
+    mod_end = mod_start + reader.image_size
 
     for spec in CANDIDATE_PATTERNS:
+        # Once a strict pattern already locked a live scored table (or a unique single-hit ppGame in lobby),
+        # skip looser multi-hit fallback patterns in the same category!
+        if spec.category == "server_pgame" and winning_ppgame_ptr != 0 and best_pgame_score > 0:
+            continue
+        if spec.category == "client_unit_table" and best_client_table != 0 and best_client_score > 0:
+            continue
+
         pat = parse_ida_pattern(spec.signature)
         rel_hits = scan_pattern_offsets(scan_buf, pat, max_matches=16)
         rva_hits = [scan_base_rva + h for h in rel_hits]
+        if not rva_hits:
+            continue
+
+        # If a strict single-hit server_pgame signature already locked ppGame in lobby (score==0),
+        # do not overwrite it with ambiguous multi-hit fallback signatures unless one actively scores > 0 at 0x2230
         for rva in rva_hits[:12]:
             target = resolve_pattern_target(image_bytes, reader.base_address, rva, spec)
-            if target is None:
+            if target is None or not (mod_start <= target < mod_end):
                 continue
             if spec.category == "client_unit_table":
                 score, _ = analyzer.validate_client_unit_table(target)
@@ -2339,11 +2379,21 @@ def resolve_or_cache_tables(reader: ProcessMemoryReader) -> tuple[int, int]:
                     best_client_table = target
                     best_client_name = spec.name
             elif spec.category == "server_pgame":
-                _, _, score, _ = analyzer.validate_server_pgame(target)
+                # Screen candidates strictly at known 0x2230 without 544-offset sweeps on non-pGame globals!
+                _, _, score, _ = analyzer.validate_server_pgame(target, allow_offset_sweep=False)
                 if score > best_pgame_score or (winning_ppgame_ptr == 0 and len(rva_hits) == 1):
                     best_pgame_score = score
                     best_pgame_name = spec.name
                     winning_ppgame_ptr = target
+
+    # Self-healing fallback: if a future patch shifted `0x2230`, run the 1-time offset sweep ONLY on the
+    # winning `ppGame` pointer (never on 24 false-positive globals!).
+    if winning_ppgame_ptr and best_pgame_score == 0:
+        cand_pg = analyzer.read_u64(winning_ppgame_ptr)
+        if cand_pg and analyzer.is_heap_ptr(cand_pg) and (best_client_score > 0 or best_client_table == 0):
+            _, _, swept_score, _ = analyzer.validate_server_pgame(winning_ppgame_ptr, allow_offset_sweep=True)
+            if swept_score > 0:
+                best_pgame_score = swept_score
 
     if best_client_table or winning_ppgame_ptr:
         _PATTERN_CACHE[cache_key] = (
@@ -2554,6 +2604,11 @@ POSITIVE_CACHE_TTL_SEC = 3.0            # Refresh backpack reserve quivers (newl
 POSITIVE_EMPTY_QUIVER_TTL_SEC = 1.0     # Holding bow with 0 arrows -> faster check for auto-equipped quiver
 NEGATIVE_ARMED_FALLBACK_TTL_SEC = 3.5   # Non-bow weapon in hand -> low-frequency safety fallback
 NEGATIVE_UNARMED_OR_DEAD_TTL_SEC = 1.5  # Unarmed or dead/corpse -> short fallback for re-equip / corpse pickup
+LOBBY_IDLE_FALLBACK_TTL_SEC = 2.0       # Character selection lobby (*ppGame == 0) fallback re-check
+
+# Default sliding window size (1200 polls @ 500ms = exact 10-minute rolling percentile window) & slow-poll log threshold
+RECENT_PERF_WINDOW_POLLS = 1200
+SLOW_POLL_LOG_THRESHOLD_MS = 100.0
 
 
 class _CountingReaderProxy:
@@ -2641,8 +2696,9 @@ class AmmoFastCacheState:
 
 @dataclass(slots=True, frozen=True)
 class AmmoPollPerfSnapshot:
-    """Point-in-time performance telemetry for A/B benchmarking and `app.log` diagnostics."""
+    """Point-in-time telemetry distinguishing all-time lifetime maximums from the rolling recent window."""
 
+    # All-time / lifetime cumulative metrics
     total_polls: int
     cache_hits: int
     positive_hits: int
@@ -2653,22 +2709,59 @@ class AmmoPollPerfSnapshot:
     avg_rpm_per_poll: float
     avg_rpm_on_hit: float
     avg_rpm_on_miss: float
-    max_rpm_per_poll: int
-    avg_ms: float
-    p50_ms: float
-    p95_ms: float
-    p99_ms: float
-    max_ms: float
+    lifetime_max_rpm: int
+    lifetime_max_ms: float
+    slow_polls_over_100ms: int
+
+    # Explicit sliding recent window metrics (e.g. last 1,200 polls = 10 minutes @ 500ms)
+    recent_window_size: int
+    recent_samples: int
+    recent_avg_ms: float
+    recent_p50_ms: float
+    recent_p95_ms: float
+    recent_p99_ms: float
+    recent_max_ms: float
+    recent_avg_rpm: float
+    recent_max_rpm: int
+
     invalidation_reasons: dict[str, int]
+
+    # Backward-compatible aliases
+    @property
+    def max_rpm_per_poll(self) -> int:
+        return self.lifetime_max_rpm
+
+    @property
+    def avg_ms(self) -> float:
+        return self.recent_avg_ms
+
+    @property
+    def p50_ms(self) -> float:
+        return self.recent_p50_ms
+
+    @property
+    def p95_ms(self) -> float:
+        return self.recent_p95_ms
+
+    @property
+    def p99_ms(self) -> float:
+        return self.recent_p99_ms
+
+    @property
+    def max_ms(self) -> float:
+        return self.lifetime_max_ms
 
     def format_summary(self) -> str:
         return (
-            f"polls={self.total_polls} hits={self.cache_hits}/{self.total_polls} "
-            f"({self.hit_rate_pct:.1f}%, pos={self.positive_hits}, neg={self.negative_hits}) | "
+            f"lifetime: polls={self.total_polls} hits={self.cache_hits}/{self.total_polls} "
+            f"({self.hit_rate_pct:.1f}%, pos={self.positive_hits}, neg={self.negative_hits}) "
+            f"slow_100ms={self.slow_polls_over_100ms} max_ms={self.lifetime_max_ms:.3f} max_rpm={self.lifetime_max_rpm} | "
             f"RPM: total={self.total_rpm_calls} avg={self.avg_rpm_per_poll:.1f} "
-            f"(hit={self.avg_rpm_on_hit:.1f}, miss={self.avg_rpm_on_miss:.1f}, max={self.max_rpm_per_poll}) | "
-            f"latency_ms: avg={self.avg_ms:.3f} p50={self.p50_ms:.3f} "
-            f"p95={self.p95_ms:.3f} p99={self.p99_ms:.3f} max={self.max_ms:.3f} | "
+            f"(hit={self.avg_rpm_on_hit:.1f}, miss={self.avg_rpm_on_miss:.1f}) | "
+            f"recent(window={self.recent_samples}/{self.recent_window_size}): "
+            f"avg_ms={self.recent_avg_ms:.3f} p50={self.recent_p50_ms:.3f} "
+            f"p95={self.recent_p95_ms:.3f} p99={self.recent_p99_ms:.3f} "
+            f"max_ms={self.recent_max_ms:.3f} avg_rpm={self.recent_avg_rpm:.1f} max_rpm={self.recent_max_rpm} | "
             f"misses={self.invalidation_reasons}"
         )
 
@@ -2682,15 +2775,32 @@ def _compute_percentile(sorted_vals: list[float], pct: float) -> float:
 
 
 class AmmoPollPerfTracker:
-    """Collects RPM call counts, hit rates, P50/P95/P99/Max latency, and invalidation reasons."""
+    """Collects lifetime maximums/totals alongside an explicit rolling window for P50/P95/P99/RecentMax."""
 
-    def __init__(self, log_every_n_polls: int = 60, max_samples: int = 2048) -> None:
+    def __init__(
+        self,
+        log_every_n_polls: int = 60,
+        window_size: int = RECENT_PERF_WINDOW_POLLS,
+        slow_threshold_ms: float = SLOW_POLL_LOG_THRESHOLD_MS,
+    ) -> None:
         self._log_every_n_polls = max(1, log_every_n_polls)
-        self._latencies_ms: deque[float] = deque(maxlen=max_samples)
+        self._window_size = max(16, window_size)
+        self._slow_threshold_ms = max(1.0, slow_threshold_ms)
+        self._recent_latencies_ms: deque[float] = deque(maxlen=self._window_size)
+        self._recent_rpms: deque[int] = deque(maxlen=self._window_size)
         self.reset()
 
+    @property
+    def window_size(self) -> int:
+        return self._window_size
+
+    @property
+    def slow_threshold_ms(self) -> float:
+        return self._slow_threshold_ms
+
     def reset(self) -> None:
-        self._latencies_ms.clear()
+        self._recent_latencies_ms.clear()
+        self._recent_rpms.clear()
         self._total_polls: int = 0
         self._polls_since_last_log: int = 0
         self._positive_hits: int = 0
@@ -2699,8 +2809,9 @@ class AmmoPollPerfTracker:
         self._total_rpm_calls: int = 0
         self._hit_rpm_calls: int = 0
         self._miss_rpm_calls: int = 0
-        self._max_rpm_per_poll: int = 0
-        self._max_ms: float = 0.0
+        self._lifetime_max_rpm: int = 0
+        self._lifetime_max_ms: float = 0.0
+        self._slow_polls_over_threshold: int = 0
         self._invalidation_reasons: dict[str, int] = {}
 
     def record_poll(
@@ -2714,13 +2825,17 @@ class AmmoPollPerfTracker:
     ) -> None:
         self._total_polls += 1
         self._polls_since_last_log += 1
-        self._latencies_ms.append(elapsed_ms)
-        if elapsed_ms > self._max_ms:
-            self._max_ms = elapsed_ms
+        self._recent_latencies_ms.append(elapsed_ms)
+        self._recent_rpms.append(rpm_calls)
+
+        if elapsed_ms > self._lifetime_max_ms:
+            self._lifetime_max_ms = elapsed_ms
+        if elapsed_ms >= self._slow_threshold_ms:
+            self._slow_polls_over_threshold += 1
 
         self._total_rpm_calls += rpm_calls
-        if rpm_calls > self._max_rpm_per_poll:
-            self._max_rpm_per_poll = rpm_calls
+        if rpm_calls > self._lifetime_max_rpm:
+            self._lifetime_max_rpm = rpm_calls
 
         if outcome == "positive_hit":
             self._positive_hits += 1
@@ -2748,8 +2863,14 @@ class AmmoPollPerfTracker:
         avg_hit_rpm = (self._hit_rpm_calls / hits) if hits > 0 else 0.0
         avg_miss_rpm = (self._miss_rpm_calls / self._cache_misses) if self._cache_misses > 0 else 0.0
 
-        sorted_lat = sorted(self._latencies_ms)
-        avg_ms = (sum(sorted_lat) / len(sorted_lat)) if sorted_lat else 0.0
+        sorted_lat = sorted(self._recent_latencies_ms)
+        rec_samples = len(sorted_lat)
+        rec_avg_ms = (sum(sorted_lat) / rec_samples) if rec_samples else 0.0
+        rec_max_ms = sorted_lat[-1] if rec_samples else 0.0
+
+        rec_rpms = list(self._recent_rpms)
+        rec_avg_rpm = (sum(rec_rpms) / len(rec_rpms)) if rec_rpms else 0.0
+        rec_max_rpm = max(rec_rpms) if rec_rpms else 0
 
         return AmmoPollPerfSnapshot(
             total_polls=total,
@@ -2762,12 +2883,18 @@ class AmmoPollPerfTracker:
             avg_rpm_per_poll=avg_rpm,
             avg_rpm_on_hit=avg_hit_rpm,
             avg_rpm_on_miss=avg_miss_rpm,
-            max_rpm_per_poll=self._max_rpm_per_poll,
-            avg_ms=avg_ms,
-            p50_ms=_compute_percentile(sorted_lat, 50.0),
-            p95_ms=_compute_percentile(sorted_lat, 95.0),
-            p99_ms=_compute_percentile(sorted_lat, 99.0),
-            max_ms=self._max_ms,
+            lifetime_max_rpm=self._lifetime_max_rpm,
+            lifetime_max_ms=self._lifetime_max_ms,
+            slow_polls_over_100ms=self._slow_polls_over_threshold,
+            recent_window_size=self._window_size,
+            recent_samples=rec_samples,
+            recent_avg_ms=rec_avg_ms,
+            recent_p50_ms=_compute_percentile(sorted_lat, 50.0),
+            recent_p95_ms=_compute_percentile(sorted_lat, 95.0),
+            recent_p99_ms=_compute_percentile(sorted_lat, 99.0),
+            recent_max_ms=rec_max_ms,
+            recent_avg_rpm=rec_avg_rpm,
+            recent_max_rpm=rec_max_rpm,
             invalidation_reasons=dict(self._invalidation_reasons),
         )
 
@@ -2939,12 +3066,21 @@ def _verify_cached_item_ref(
 
 
 class CachedAmmoPoller:
-    """Three-tier cached Bow/Crossbow ammo poller with strict fail-closed validation and A/B telemetry."""
+    """Three-tier cached Bow/Crossbow ammo poller with strict fail-closed validation, slow-poll logs, and A/B telemetry."""
 
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        *,
+        window_size: int = RECENT_PERF_WINDOW_POLLS,
+        slow_poll_threshold_ms: float = SLOW_POLL_LOG_THRESHOLD_MS,
+    ) -> None:
         self._cache: AmmoFastCacheState | None = None
         self._verified_pgame: tuple[int, int, int] | None = None  # (pid, pgame_addr, players_off)
-        self.perf = AmmoPollPerfTracker()
+        self._slow_threshold_ms = max(1.0, slow_poll_threshold_ms)
+        self.perf = AmmoPollPerfTracker(
+            window_size=window_size,
+            slow_threshold_ms=self._slow_threshold_ms,
+        )
 
     @property
     def has_cache(self) -> bool:
@@ -2956,6 +3092,44 @@ class CachedAmmoPoller:
         self._verified_pgame = None
         if reason and was_cached:
             self.perf.record_external_invalidation(reason)
+
+    def _emit_slow_poll_if_needed(
+        self,
+        *,
+        elapsed_ms: float,
+        path: str,
+        reason: str,
+        total_rpm: int,
+        fast_rpm: int = 0,
+        aob_rpm: int = 0,
+        scan_rpm: int = 0,
+        fast_ms: float = 0.0,
+        aob_ms: float = 0.0,
+        scan_ms: float = 0.0,
+        snap: BowAmmoSnapshot | None = None,
+    ) -> None:
+        if elapsed_ms < self._slow_threshold_ms:
+            return
+        in_game = snap.in_game if snap is not None else False
+        show = snap.should_show if snap is not None else False
+        logger.warning(
+            "[AmmoSlowPoll] elapsed_ms=%.3f (>=%.0fms) | path=%s | reason=%s | "
+            "rpm=%d (fast_verify=%d, aob=%d, scan=%d) | "
+            "stages_ms=(fast=%.3f, aob=%.3f, scan=%.3f) | in_game=%s show=%s",
+            elapsed_ms,
+            self._slow_threshold_ms,
+            path,
+            reason,
+            total_rpm,
+            fast_rpm,
+            aob_rpm,
+            scan_rpm,
+            fast_ms,
+            aob_ms,
+            scan_ms,
+            in_game,
+            show,
+        )
 
     def poll(
         self,
@@ -2982,6 +3156,15 @@ class CachedAmmoPoller:
                     miss_reason="cache_disabled_ab",
                     emit_periodic_log=perf_stats_enabled,
                 )
+                self._emit_slow_poll_if_needed(
+                    elapsed_ms=elapsed_ms,
+                    path="ab_unbuffered_full_scan",
+                    reason="cache_disabled_ab",
+                    total_rpm=proxy.rpm_calls,
+                    scan_rpm=proxy.rpm_calls,
+                    scan_ms=elapsed_ms,
+                    snap=snap,
+                )
                 return snap
             except Exception:
                 elapsed_ms = (time.perf_counter() - t0) * 1000.0
@@ -2992,28 +3175,54 @@ class CachedAmmoPoller:
                     miss_reason="read_error",
                     emit_periodic_log=perf_stats_enabled,
                 )
+                self._emit_slow_poll_if_needed(
+                    elapsed_ms=elapsed_ms,
+                    path="ab_unbuffered_full_scan_error",
+                    reason="read_error",
+                    total_rpm=proxy.rpm_calls,
+                    scan_rpm=proxy.rpm_calls,
+                    scan_ms=elapsed_ms,
+                )
                 raise
 
         miss_reason = "cold_start"
+        fast_rpm = 0
+        fast_ms = 0.0
+        had_prior_cache = self._cache is not None
+
         if self._cache is not None:
+            prior_ppgame_ptr = self._cache.ppgame_ptr_addr
             hit_snap, outcome_or_reason = self._try_fast_path(proxy, self._cache, now)
+            fast_rpm = proxy.rpm_calls
+            fast_ms = (time.perf_counter() - t0) * 1000.0
             if hit_snap is not None:
-                elapsed_ms = (time.perf_counter() - t0) * 1000.0
                 self.perf.record_poll(
-                    elapsed_ms=elapsed_ms,
-                    rpm_calls=proxy.rpm_calls,
+                    elapsed_ms=fast_ms,
+                    rpm_calls=fast_rpm,
                     outcome=outcome_or_reason,
                     emit_periodic_log=perf_stats_enabled,
+                )
+                self._emit_slow_poll_if_needed(
+                    elapsed_ms=fast_ms,
+                    path=f"fast_hit_{outcome_or_reason}",
+                    reason="none",
+                    total_rpm=fast_rpm,
+                    fast_rpm=fast_rpm,
+                    fast_ms=fast_ms,
+                    snap=hit_snap,
                 )
                 return hit_snap
             miss_reason = outcome_or_reason
             self._cache = None
 
-            # If fast-path already proved we exited to character lobby (*ppgame_ptr == 0),
-            # return `in_game=False` immediately without scanning stale tables!
+            # If fast-path proved we exited to character lobby (*ppgame_ptr == 0), transition directly
+            # into lightweight `lobby_idle` cache (1 RPM per tick!) instead of leaving `_cache = None`!
             if miss_reason == "left_game":
                 self._verified_pgame = None
+                if prior_ppgame_ptr:
+                    self._cache = _build_lobby_idle_cache_state(reader, prior_ppgame_ptr, now)
                 elapsed_ms = (time.perf_counter() - t0) * 1000.0
+                lobby_snap = BowAmmoSnapshot(attached=True, in_game=False, should_show=False)
                 self.perf.record_poll(
                     elapsed_ms=elapsed_ms,
                     rpm_calls=proxy.rpm_calls,
@@ -3021,30 +3230,71 @@ class CachedAmmoPoller:
                     miss_reason=miss_reason,
                     emit_periodic_log=perf_stats_enabled,
                 )
-                return BowAmmoSnapshot(attached=True, in_game=False, should_show=False)
+                self._emit_slow_poll_if_needed(
+                    elapsed_ms=elapsed_ms,
+                    path="fast_miss->left_game",
+                    reason=miss_reason,
+                    total_rpm=proxy.rpm_calls,
+                    fast_rpm=fast_rpm,
+                    fast_ms=fast_ms,
+                    snap=lobby_snap,
+                )
+                return lobby_snap
 
+        aob_was_cached = (reader.pid, reader.base_address) in _PATTERN_CACHE
         try:
-            snap, new_cache = self._full_scan_and_build_cache(proxy, now)
+            snap, new_cache, aob_rpm, aob_ms, scan_ms = self._full_scan_and_build_cache(proxy, now)
             self._cache = new_cache
             elapsed_ms = (time.perf_counter() - t0) * 1000.0
+            total_rpm = proxy.rpm_calls
+            scan_rpm = max(0, total_rpm - fast_rpm - aob_rpm)
+            path_label = (
+                "fast_miss->full_scan"
+                if had_prior_cache
+                else ("cold_aob->full_scan" if not aob_was_cached else "uncached->full_scan")
+            )
             self.perf.record_poll(
                 elapsed_ms=elapsed_ms,
-                rpm_calls=proxy.rpm_calls,
+                rpm_calls=total_rpm,
                 outcome="miss",
                 miss_reason=miss_reason,
                 emit_periodic_log=perf_stats_enabled,
+            )
+            self._emit_slow_poll_if_needed(
+                elapsed_ms=elapsed_ms,
+                path=path_label,
+                reason=miss_reason,
+                total_rpm=total_rpm,
+                fast_rpm=fast_rpm,
+                aob_rpm=aob_rpm,
+                scan_rpm=scan_rpm,
+                fast_ms=fast_ms,
+                aob_ms=aob_ms,
+                scan_ms=scan_ms,
+                snap=snap,
             )
             return snap
         except Exception:
             self._cache = None
             self._verified_pgame = None
             elapsed_ms = (time.perf_counter() - t0) * 1000.0
+            total_rpm = proxy.rpm_calls
             self.perf.record_poll(
                 elapsed_ms=elapsed_ms,
-                rpm_calls=proxy.rpm_calls,
+                rpm_calls=total_rpm,
                 outcome="miss",
                 miss_reason="read_error",
                 emit_periodic_log=perf_stats_enabled,
+            )
+            self._emit_slow_poll_if_needed(
+                elapsed_ms=elapsed_ms,
+                path="full_scan_error",
+                reason="read_error",
+                total_rpm=total_rpm,
+                fast_rpm=fast_rpm,
+                scan_rpm=max(0, total_rpm - fast_rpm),
+                fast_ms=fast_ms,
+                scan_ms=max(0.0, elapsed_ms - fast_ms),
             )
             raise
 
@@ -3059,6 +3309,18 @@ class CachedAmmoPoller:
             _prune_pattern_cache_except(reader.pid)
             self._verified_pgame = None
             return None, "process_changed"
+
+        analyzer = D2RMemoryAnalyzer(reader)
+
+        # 0. Character Selection Lobby Idle Cache (`*ppgame_ptr == 0`, 1 single 8-byte RPM!)
+        if st.source_kind == "lobby_idle":
+            if st.ppgame_ptr_addr:
+                cur_pgame = analyzer.read_u64(st.ppgame_ptr_addr)
+                if cur_pgame and analyzer.is_heap_ptr(cur_pgame):
+                    return None, "enter_game"
+            if now >= st.expires_at:
+                return None, "ttl_lobby_fallback"
+            return BowAmmoSnapshot(attached=True, in_game=False, should_show=False), "negative_hit"
 
         if now >= st.expires_at:
             return None, ("ttl_negative_fallback" if st.is_negative else "ttl_positive_refresh")
@@ -3184,10 +3446,19 @@ class CachedAmmoPoller:
         self,
         reader: ProcessMemoryReader,
         now: float,
-    ) -> tuple[BowAmmoSnapshot, AmmoFastCacheState | None]:
-        """Authoritative scan building both `BowAmmoSnapshot` and a fresh `AmmoFastCacheState`."""
-        analyzer = D2RMemoryAnalyzer(reader)
+    ) -> tuple[BowAmmoSnapshot, AmmoFastCacheState | None, int, float, float]:
+        """Authoritative single-pass scan without decoding non-ammo `StatList` trees.
+
+        Returns `(snapshot, cache_state, aob_rpm, aob_ms, scan_ms)`.
+        """
+        t_aob0 = time.perf_counter()
+        rpm_before_aob = getattr(reader, "rpm_calls", 0)
         client_table, ppgame_ptr = resolve_or_cache_tables(reader)
+        aob_rpm = max(0, getattr(reader, "rpm_calls", 0) - rpm_before_aob)
+        aob_ms = (time.perf_counter() - t_aob0) * 1000.0
+
+        t_scan0 = time.perf_counter()
+        analyzer = D2RMemoryAnalyzer(reader)
 
         source_kind = ""
         pgame_addr = 0
@@ -3196,6 +3467,7 @@ class CachedAmmoPoller:
         items_table = 0
         next_off = OFFSET_SERVER_NEXT
         players: list[tuple[int, int, int, int]] = []
+        cand_pgame = 0
 
         # Fast reuse of already-validated pGame players_off within the exact same `(pid, pgame_addr)` session
         if ppgame_ptr:
@@ -3221,8 +3493,11 @@ class CachedAmmoPoller:
                     next_off = OFFSET_SERVER_NEXT
                     players = cand_players
 
-            if not players_table:
-                pgame, p_off, g_score, _ = analyzer.validate_server_pgame(ppgame_ptr)
+            # Check standard 0x2230 WITHOUT 544-offset blind sweep during town/map loading screens!
+            if not players_table and cand_pgame and analyzer.is_heap_ptr(cand_pgame):
+                pgame, p_off, g_score, _ = analyzer.validate_server_pgame(
+                    ppgame_ptr, allow_offset_sweep=False
+                )
                 if pgame and g_score > 0:
                     source_kind = "server_pgame"
                     pgame_addr = pgame
@@ -3232,9 +3507,25 @@ class CachedAmmoPoller:
                     next_off = OFFSET_SERVER_NEXT
                     self._verified_pgame = (reader.pid, pgame, p_off)
 
+        c_score = 0
         if not players_table and client_table:
             c_score, _ = analyzer.validate_client_unit_table(client_table)
-            if c_score > 0:
+            # Only if ClientTable confirms we ARE actively in a map while 0x2230 scored 0 (future patch shift!),
+            # run a one-time offset sweep on `ppgame_ptr` to self-heal `players_off`.
+            if c_score > 0 and ppgame_ptr and cand_pgame and analyzer.is_heap_ptr(cand_pgame):
+                pgame, p_off, g_score, _ = analyzer.validate_server_pgame(
+                    ppgame_ptr, allow_offset_sweep=True
+                )
+                if pgame and g_score > 0:
+                    source_kind = "server_pgame"
+                    pgame_addr = pgame
+                    players_off = p_off
+                    players_table = pgame + p_off
+                    items_table = pgame + (p_off + 0xC00)
+                    next_off = OFFSET_SERVER_NEXT
+                    self._verified_pgame = (reader.pid, pgame, p_off)
+
+            if not players_table and c_score > 0:
                 source_kind = "client_table"
                 players_table = client_table + UNIT_PLAYER * 0x400
                 items_table = client_table + UNIT_ITEM * 0x400
@@ -3242,18 +3533,38 @@ class CachedAmmoPoller:
 
         if not players_table:
             self._verified_pgame = None
-            return BowAmmoSnapshot(attached=True, in_game=False, should_show=False), None
+            lobby_cache = (
+                _build_lobby_idle_cache_state(reader, ppgame_ptr, now)
+                if (ppgame_ptr and cand_pgame == 0)
+                else None
+            )
+            scan_ms = (time.perf_counter() - t_scan0) * 1000.0
+            return (
+                BowAmmoSnapshot(attached=True, in_game=False, should_show=False),
+                lobby_cache,
+                aob_rpm,
+                aob_ms,
+                scan_ms,
+            )
 
         if not players:
             players = analyzer.enumerate_units_in_table(players_table, UNIT_PLAYER, next_off, max_total=32)
         chosen = _select_active_player_unit(analyzer, players)
         if chosen is None:
-            return BowAmmoSnapshot(attached=True, in_game=False, should_show=False), None
+            scan_ms = (time.perf_counter() - t_scan0) * 1000.0
+            return (
+                BowAmmoSnapshot(attached=True, in_game=False, should_show=False),
+                None,
+                aob_rpm,
+                aob_ms,
+                scan_ms,
+            )
 
         p_addr, _, p_uid, p_name = chosen
         p_mode = next((m for (a, _t, u, m) in players if a == p_addr and u == p_uid), 1)
         inv_addr, inv_off = analyzer.find_unit_inventory(p_addr)
         if not inv_addr:
+            scan_ms = (time.perf_counter() - t_scan0) * 1000.0
             return (
                 BowAmmoSnapshot(
                     attached=True,
@@ -3262,84 +3573,39 @@ class CachedAmmoPoller:
                     character_name=p_name,
                 ),
                 None,
+                aob_rpm,
+                aob_ms,
+                scan_ms,
             )
 
-        inv_raw = reader.read_bytes(inv_addr, 0x48)
+        inv_raw = reader.read_bytes(inv_addr, 0x50)
         inv_digest = inv_raw[0x10:0x40] if (inv_raw and len(inv_raw) >= 0x40) else b""
 
-        all_raw_items: list[tuple[int, int, int, int]] = []
-        filtered_raw_items: list[tuple[int, int, int, int]] = []
-        mode_by_addr: dict[int, int] = {}
-        if items_table:
-            all_raw_items = analyzer.enumerate_units_in_table(items_table, UNIT_ITEM, next_off)
-            for entry in all_raw_items:
-                mode_by_addr[entry[0]] = entry[3]
-                if entry[1] in RELEVANT_AMMO_AND_BOW_TXT_IDS:
-                    filtered_raw_items.append(entry)
-
-        p_items = analyzer.collect_inventory_items(UNIT_PLAYER, p_uid, inv_addr, filtered_raw_items)
-
-        equipped_quiver_kind: str | None = None
-        equipped_qty = 0
-        holding_bow_kind: str | None = None
-        reserve_arrows = 0
-        reserve_bolts = 0
-
-        bow_addrs: list[int] = []
-        eq_quiver_addrs: list[int] = []
-        res_arrow_addrs: list[int] = []
-        res_bolt_addrs: list[int] = []
-
-        for it in p_items:
-            u_mode = mode_by_addr.get(it.unit_addr)
-            if u_mode is None:
-                u_mode = analyzer.read_u32(it.unit_addr + OFFSET_UNIT_MODE)
-            if u_mode in _ITEM_MODES_UNOWNED_OR_CURSOR:
-                continue
-
-            if it.body_loc in (4, 5) and it.inv_page == 0xFF:
-                if it.txt_file_no == TXT_ARROWS:
-                    equipped_quiver_kind = "arrows"
-                    equipped_qty += it.quantity or 0
-                    if (it.quantity or 0) > 0:
-                        eq_quiver_addrs.append(it.unit_addr)
-                elif it.txt_file_no == TXT_BOLTS:
-                    equipped_quiver_kind = "bolts"
-                    equipped_qty += it.quantity or 0
-                    if (it.quantity or 0) > 0:
-                        eq_quiver_addrs.append(it.unit_addr)
-                elif it.txt_file_no in BOW_TXT_IDS:
-                    holding_bow_kind = "arrows"
-                    bow_addrs.append(it.unit_addr)
-                elif it.txt_file_no in CROSSBOW_TXT_IDS:
-                    holding_bow_kind = "bolts"
-                    bow_addrs.append(it.unit_addr)
-            elif it.body_loc == 0 and it.inv_page == 0:
-                if it.txt_file_no == TXT_ARROWS and it.quantity:
-                    reserve_arrows += it.quantity
-                    res_arrow_addrs.append(it.unit_addr)
-                elif it.txt_file_no == TXT_BOLTS and it.quantity:
-                    reserve_bolts += it.quantity
-                    res_bolt_addrs.append(it.unit_addr)
+        (
+            equipped_quiver_kind,
+            equipped_qty,
+            holding_bow_kind,
+            reserve_arrows,
+            reserve_bolts,
+            bow_refs,
+            quiv_refs,
+            res_arrow_refs,
+            res_bolt_refs,
+            watched_hands,
+        ) = _scan_player_ammo_and_hands_fast(
+            reader=reader,
+            analyzer=analyzer,
+            player_uid=p_uid,
+            inv_addr=inv_addr,
+            inv_raw=inv_raw,
+            items_table=items_table,
+            next_off=next_off,
+        )
 
         active_kind = equipped_quiver_kind or holding_bow_kind
+        scan_ms = (time.perf_counter() - t_scan0) * 1000.0
 
         if active_kind is None:
-            # Negative Cache: watch non-bow active hand items (`BodyLoc 4/5`, `InvPage 0xFF`) if any,
-            # while always keeping a bounded fallback TTL for unarmed / death / single-empty-hand cases.
-            watched_hands: list[CachedItemRef] = []
-            inspect_all = len(all_raw_items) <= 64
-            for item_addr, txt_no, _item_uid, item_mode in all_raw_items:
-                if txt_no in RELEVANT_AMMO_AND_BOW_TXT_IDS:
-                    continue
-                if item_mode in _ITEM_MODES_UNOWNED_OR_CURSOR:
-                    continue
-                if not inspect_all and item_mode != 1:
-                    continue
-                ref = _build_cached_item_ref(reader, analyzer, item_addr, p_uid, inv_addr)
-                if ref is not None and ref.expected_body_loc in (4, 5) and ref.expected_inv_page == 0xFF:
-                    watched_hands.append(ref)
-
             neg_ttl = (
                 NEGATIVE_UNARMED_OR_DEAD_TTL_SEC
                 if (not watched_hands or p_mode in _PLAYER_MODES_DEAD)
@@ -3383,40 +3649,16 @@ class CachedAmmoPoller:
                     character_name=p_name,
                 ),
                 cache_state,
+                aob_rpm,
+                aob_ms,
+                scan_ms,
             )
 
-        # Positive Cache: build verified CachedItemRef tuples for equipped bows, equipped quivers, and active-kind reserves
         reserve_qty = reserve_arrows if active_kind == "arrows" else reserve_bolts
-        target_res_addrs = res_arrow_addrs if active_kind == "arrows" else res_bolt_addrs
-
-        bow_refs: list[CachedItemRef] = []
-        for addr in bow_addrs:
-            ref = _build_cached_item_ref(reader, analyzer, addr, p_uid, inv_addr)
-            if ref is None:
-                bow_refs = []
-                break
-            bow_refs.append(ref)
-
-        quiv_refs: list[CachedItemRef] = []
-        quiv_refs_ok = True
-        for addr in eq_quiver_addrs:
-            ref = _build_cached_item_ref(reader, analyzer, addr, p_uid, inv_addr)
-            if ref is None:
-                quiv_refs_ok = False
-                break
-            quiv_refs.append(ref)
-
-        res_refs: list[CachedItemRef] = []
-        res_refs_ok = True
-        for addr in target_res_addrs:
-            ref = _build_cached_item_ref(reader, analyzer, addr, p_uid, inv_addr)
-            if ref is None:
-                res_refs_ok = False
-                break
-            res_refs.append(ref)
+        res_refs = res_arrow_refs if active_kind == "arrows" else res_bolt_refs
 
         pos_ttl = POSITIVE_CACHE_TTL_SEC if quiv_refs else POSITIVE_EMPTY_QUIVER_TTL_SEC
-        can_cache = bool(inv_digest) and quiv_refs_ok and res_refs_ok and bool(bow_refs or quiv_refs)
+        can_cache = bool(inv_digest) and bool(bow_refs or quiv_refs)
 
         cache_state = (
             AmmoFastCacheState(
@@ -3460,7 +3702,276 @@ class CachedAmmoPoller:
                 character_name=p_name,
             ),
             cache_state,
+            aob_rpm,
+            aob_ms,
+            scan_ms,
         )
+
+
+def _build_lobby_idle_cache_state(
+    reader: ProcessMemoryReader,
+    ppgame_ptr: int,
+    now: float,
+) -> AmmoFastCacheState:
+    """Lightweight lobby idle state (`*ppgame_ptr == 0`) polling 1 single 8-byte pointer per tick."""
+    return AmmoFastCacheState(
+        pid=reader.pid,
+        base_address=reader.base_address,
+        source_kind="lobby_idle",
+        ppgame_ptr_addr=ppgame_ptr,
+        pgame_addr=0,
+        players_off=OFFSET_PGAME_PLAYERS,
+        players_table_addr=0,
+        items_table_addr=0,
+        next_offset=OFFSET_SERVER_NEXT,
+        player_addr=0,
+        player_uid=0,
+        player_mode=0,
+        player_name="",
+        player_inv_addr=0,
+        player_inv_offset=0,
+        inv_header_digest=b"lobby",
+        is_negative=True,
+        active_kind="",
+        equipped_bows=(),
+        equipped_quivers=(),
+        reserve_quivers=(),
+        watched_nonbow_hands=(),
+        built_at=now,
+        expires_at=now + LOBBY_IDLE_FALLBACK_TTL_SEC,
+    )
+
+
+def _scan_player_ammo_and_hands_fast(
+    *,
+    reader: ProcessMemoryReader,
+    analyzer: D2RMemoryAnalyzer,
+    player_uid: int,
+    inv_addr: int,
+    inv_raw: bytes | None,
+    items_table: int,
+    next_off: int,
+) -> tuple[
+    str | None,
+    int,
+    str | None,
+    int,
+    int,
+    list[CachedItemRef],
+    list[CachedItemRef],
+    list[CachedItemRef],
+    list[CachedItemRef],
+    list[CachedItemRef],
+]:
+    """Single-pass Bow/Crossbow/Quiver collector that NEVER decodes `StatList` trees on charms/potions/stash gear!
+
+    Eliminates the ~5,300 wasted `ReadProcessMemory` calls per `ttl_positive_refresh` caused by
+    walking and double-decoding `StatListEx` affix trees across every backpack charm and stash item.
+    """
+    equipped_quiver_kind: str | None = None
+    equipped_qty = 0
+    holding_bow_kind: str | None = None
+    reserve_arrows = 0
+    reserve_bolts = 0
+
+    bow_refs: list[CachedItemRef] = []
+    quiv_refs: list[CachedItemRef] = []
+    res_arrow_refs: list[CachedItemRef] = []
+    res_bolt_refs: list[CachedItemRef] = []
+
+    visited_addrs: set[int] = set()
+    seen_unit_ids: set[int] = set()
+    # Deferred non-bow candidates (`(unit_addr, txt_no, u_id, u_mode, idata_ptr)`) — inspected ONLY if `active_kind is None`
+    non_ammo_all: list[tuple[int, int, int, int, int]] = []
+    non_ammo_equipped: list[tuple[int, int, int, int, int]] = []
+
+    def _consume_ammo_or_bow_unit(
+        unit_addr: int,
+        txt_no: int,
+        u_id: int,
+        u_mode: int,
+        u_snap: bytes,
+        idata_ptr: int,
+    ) -> None:
+        nonlocal equipped_quiver_kind, equipped_qty, holding_bow_kind, reserve_arrows, reserve_bolts
+        if u_id in seen_unit_ids or u_mode in _ITEM_MODES_UNOWNED_OR_CURSOR:
+            return
+        if not analyzer.is_heap_ptr(idata_ptr):
+            return
+        idata = analyzer._read_struct_prefix(idata_ptr, max_size=0x98, min_size=0x68)
+        if not idata or len(idata) < 0x68:
+            return
+        body_loc, inv_page, matches_owner_id, has_inv_backptr = _extract_itemdata_slot_and_ownership(
+            idata, player_uid, inv_addr
+        )
+        if not (matches_owner_id or has_inv_backptr):
+            return
+
+        seen_unit_ids.add(u_id)
+        ref = CachedItemRef(
+            unit_addr=unit_addr,
+            unit_id=u_id,
+            txt_file_no=txt_no,
+            unit_mode=u_mode,
+            expected_body_loc=body_loc,
+            expected_inv_page=inv_page,
+            require_inv_backptr=has_inv_backptr,
+        )
+
+        if body_loc in (4, 5) and inv_page == 0xFF:
+            if txt_no == TXT_ARROWS:
+                equipped_quiver_kind = "arrows"
+                qty = _fast_read_quiver_quantity(analyzer, unit_addr, u_id, u_snap) or 0
+                equipped_qty += qty
+                if qty > 0:
+                    quiv_refs.append(ref)
+            elif txt_no == TXT_BOLTS:
+                equipped_quiver_kind = "bolts"
+                qty = _fast_read_quiver_quantity(analyzer, unit_addr, u_id, u_snap) or 0
+                equipped_qty += qty
+                if qty > 0:
+                    quiv_refs.append(ref)
+            elif txt_no in BOW_TXT_IDS:
+                holding_bow_kind = "arrows"
+                bow_refs.append(ref)
+            elif txt_no in CROSSBOW_TXT_IDS:
+                holding_bow_kind = "bolts"
+                bow_refs.append(ref)
+        elif body_loc == 0 and inv_page == 0:
+            # Strictly Player Backpack (`inv_page == 0`); town Stash (`inv_page == 4`) skips StatList entirely!
+            if txt_no == TXT_ARROWS:
+                qty = _fast_read_quiver_quantity(analyzer, unit_addr, u_id, u_snap) or 0
+                if qty > 0:
+                    reserve_arrows += qty
+                    res_arrow_refs.append(ref)
+            elif txt_no == TXT_BOLTS:
+                qty = _fast_read_quiver_quantity(analyzer, unit_addr, u_id, u_snap) or 0
+                if qty > 0:
+                    reserve_bolts += qty
+                    res_bolt_refs.append(ref)
+
+    # 1. Primary single-pass sweep of `items_table` (reads ONLY 1 `UnitAny` block per world item!)
+    total_table_units = 0
+    if items_table:
+        raw_buckets = reader.read_bytes(items_table, UNIT_HASH_BUCKETS * 8)
+        if raw_buckets and len(raw_buckets) >= UNIT_HASH_BUCKETS * 8:
+            unit_read_len = max(0x98, next_off + 16)
+            for b_idx in range(UNIT_HASH_BUCKETS):
+                (curr,) = struct.unpack_from("<Q", raw_buckets, b_idx * 8)
+                steps = 0
+                while (
+                    curr
+                    and analyzer.is_heap_ptr(curr)
+                    and steps < MAX_CHAIN_STEPS
+                    and total_table_units < 2048
+                ):
+                    if curr in visited_addrs:
+                        break
+                    visited_addrs.add(curr)
+                    steps += 1
+
+                    snap = reader.read_bytes(curr, unit_read_len)
+                    if not snap or len(snap) < next_off + 8:
+                        break
+
+                    u_type, txt_no, u_id, u_mode = struct.unpack_from("<IIII", snap, 0x00)
+                    if u_type == UNIT_ITEM and u_id != 0xFFFFFFFF:
+                        total_table_units += 1
+                        (idata_ptr,) = struct.unpack_from("<Q", snap, OFFSET_UNIT_DATA)
+                        if txt_no in RELEVANT_AMMO_AND_BOW_TXT_IDS:
+                            _consume_ammo_or_bow_unit(curr, txt_no, u_id, u_mode, snap, idata_ptr)
+                        elif u_mode not in _ITEM_MODES_UNOWNED_OR_CURSOR:
+                            if u_mode == 1:
+                                non_ammo_equipped.append((curr, txt_no, u_id, u_mode, idata_ptr))
+                            elif len(non_ammo_all) < 64:
+                                non_ammo_all.append((curr, txt_no, u_id, u_mode, idata_ptr))
+
+                    (nxt,) = struct.unpack_from("<Q", snap, next_off)
+                    if nxt != 0 and not analyzer.is_heap_ptr(nxt):
+                        alt_off = OFFSET_CLIENT_NEXT if next_off == OFFSET_SERVER_NEXT else OFFSET_SERVER_NEXT
+                        if alt_off + 8 <= len(snap):
+                            (alt_nxt,) = struct.unpack_from("<Q", snap, alt_off)
+                            nxt = alt_nxt if analyzer.is_heap_ptr(alt_nxt) else 0
+                    curr = nxt
+
+    # 2. Fallback `pInventory` header walk ONLY for any seed node not already present in `items_table`
+    #    (still strictly `txt_no`-filtered so charms/potions NEVER decode `StatList`!)
+    if inv_raw and len(inv_raw) >= 0x28:
+        queue: list[int] = []
+        for off in range(0x08, len(inv_raw) - 7, 8):
+            (ptr,) = struct.unpack_from("<Q", inv_raw, off)
+            if analyzer.is_heap_ptr(ptr) and ptr not in visited_addrs:
+                u_peek = reader.read_bytes(ptr, 0x98)
+                if u_peek and len(u_peek) >= 0x20:
+                    ut, _, _, _ = struct.unpack_from("<IIII", u_peek, 0x00)
+                    if ut == UNIT_ITEM:
+                        queue.append(ptr)
+
+        steps = 0
+        while queue and steps < 200:
+            curr_item = queue.pop(0)
+            if curr_item in visited_addrs:
+                continue
+            visited_addrs.add(curr_item)
+            steps += 1
+            u_snap = reader.read_bytes(curr_item, 0x98)
+            if not u_snap or len(u_snap) < 0x20:
+                continue
+            u_type, txt_no, u_id, u_mode = struct.unpack_from("<IIII", u_snap, 0x00)
+            if u_type != UNIT_ITEM or u_id == 0xFFFFFFFF:
+                continue
+            (idata_ptr,) = struct.unpack_from("<Q", u_snap, OFFSET_UNIT_DATA)
+            if txt_no in RELEVANT_AMMO_AND_BOW_TXT_IDS:
+                _consume_ammo_or_bow_unit(curr_item, txt_no, u_id, u_mode, u_snap, idata_ptr)
+
+            # Follow pNextItem links inside ItemData only when `items_table == 0`
+            if not items_table and analyzer.is_heap_ptr(idata_ptr):
+                idata = analyzer._read_struct_prefix(idata_ptr, max_size=0x98, min_size=0x68)
+                if idata and len(idata) >= 0x68:
+                    for ptr_off in range(0x58, len(idata) - 7, 8):
+                        (p_val,) = struct.unpack_from("<Q", idata, ptr_off)
+                        if analyzer.is_heap_ptr(p_val) and p_val not in visited_addrs and p_val != inv_addr:
+                            if analyzer.read_u32(p_val) == UNIT_ITEM:
+                                queue.append(p_val)
+
+    # 3. Only if neither bow nor quiver is active (Negative Cache), inspect equipped non-bow hand candidates (0 StatList reads!)
+    watched_hands: list[CachedItemRef] = []
+    if (equipped_quiver_kind or holding_bow_kind) is None:
+        hand_pool = (non_ammo_equipped + non_ammo_all) if total_table_units <= 64 else non_ammo_equipped
+        for item_addr, txt_no, u_id, u_mode, idata_ptr in hand_pool:
+            if not analyzer.is_heap_ptr(idata_ptr):
+                continue
+            idata = analyzer._read_struct_prefix(idata_ptr, max_size=0x98, min_size=0x68)
+            if not idata or len(idata) < 0x68:
+                continue
+            body_loc, inv_page, matches_owner_id, has_inv_backptr = _extract_itemdata_slot_and_ownership(
+                idata, player_uid, inv_addr
+            )
+            if (matches_owner_id or has_inv_backptr) and body_loc in (4, 5) and inv_page == 0xFF:
+                watched_hands.append(
+                    CachedItemRef(
+                        unit_addr=item_addr,
+                        unit_id=u_id,
+                        txt_file_no=txt_no,
+                        unit_mode=u_mode,
+                        expected_body_loc=body_loc,
+                        expected_inv_page=inv_page,
+                        require_inv_backptr=has_inv_backptr,
+                    )
+                )
+
+    return (
+        equipped_quiver_kind,
+        equipped_qty,
+        holding_bow_kind,
+        reserve_arrows,
+        reserve_bolts,
+        bow_refs,
+        quiv_refs,
+        res_arrow_refs,
+        res_bolt_refs,
+        watched_hands,
+    )
 
 
 def _prune_pattern_cache_except(active_pid: int) -> None:

@@ -174,7 +174,19 @@ def test_ab_comparison_rpm_reduction_and_perf_telemetry() -> None:
     assert perf_b.max_ms >= perf_b.p99_ms >= 0.0
 
     summary_str = perf_b.format_summary()
-    for token in ("polls=6", "hits=5/6", "RPM:", "latency_ms:", "p95=", "p99=", "max=", "cold_start"):
+    for token in (
+        "lifetime:",
+        "polls=6",
+        "hits=5/6",
+        "slow_100ms=0",
+        "RPM:",
+        "recent(window=6/1200):",
+        "p95=",
+        "p99=",
+        "max_ms=",
+        "max_rpm=",
+        "cold_start",
+    ):
         assert token in summary_str
 
 
@@ -517,3 +529,209 @@ def test_ui_data_dedup_independent_from_window_move_minimize_and_focus() -> None
 
     hud.apply_snapshot(BowAmmoSnapshot(should_show=False))
     hud.close()
+
+
+def test_cold_start_in_lobby_avoids_false_positive_544_offset_sweeps_and_enters_lobby_idle() -> None:
+    """Regression test for v1.3.2's 38,451-RPM / 4.56s cold-start spike in Character Selection Lobby."""
+    ctx = _build_populated_act_world(pid=9601, clutter_items=20)
+    reader = ctx["reader"]
+    assert isinstance(reader, FakeProcessMemoryReader)
+    ppgame_rva = int(ctx["ppgame_rva"])
+    pgame_addr = int(ctx["pgame_addr"])
+
+    # Simulate Character Selection Lobby: real `*ppGame` is 0!
+    _PATTERN_CACHE.clear()
+    struct.pack_into("<Q", reader.image, ppgame_rva, 0)
+
+    # Plant 8 false-positive `server-pgame-v3-movtest` (`48 89 05 disp32 48 85 C0 74`) instructions in `.text`
+    # whose `.data` targets point to non-null DirectX/UI heap objects (`0x260000000 + i*0x10000`),
+    # which in v1.3.2 triggered 544-offset blind sweeps per pointer!
+    for i in range(8):
+        fp_instr = 0x2200 + i * 0x40
+        fp_data_rva = 0xB000 + i * 8
+        fp_heap_obj = 0x260000000 + i * 0x10000
+        reader.write_heap(fp_heap_obj, b"\x11" * 0x4000)
+        struct.pack_into("<Q", reader.image, fp_data_rva, fp_heap_obj)
+
+        rel = fp_data_rva - (fp_instr + 7)
+        reader.image[fp_instr : fp_instr + 3] = bytes.fromhex("48 89 05")
+        struct.pack_into("<i", reader.image, fp_instr + 3, rel)
+        reader.image[fp_instr + 7 : fp_instr + 11] = bytes.fromhex("48 85 C0 74")
+
+    poller = CachedAmmoPoller()
+    t = 500.0
+
+    # 1. Cold start in lobby: must NOT sweep 544 offsets across the 8 false-positive heap globals!
+    s_lobby0 = poller.poll(reader, now_monotonic=t)
+    assert (s_lobby0.in_game, s_lobby0.should_show) == (False, False)
+    snap0 = poller.perf.snapshot()
+    assert snap0.lifetime_max_rpm < 40  # Down from 38,451 RPMs!
+
+    # 2. Subsequent polls in lobby hit `lobby_idle` cache in 1 single 8-byte RPM!
+    t += 0.5
+    s_lobby1 = poller.poll(reader, now_monotonic=t)
+    assert (s_lobby1.in_game, s_lobby1.should_show) == (False, False)
+    snap1 = poller.perf.snapshot()
+    assert snap1.negative_hits == 1
+    assert snap1.total_rpm_calls - snap0.total_rpm_calls == 1
+
+    # 3. Player clicks Start Game (`*ppGame` becomes `pgame_addr`) -> next poll transitions via `enter_game`!
+    struct.pack_into("<Q", reader.image, ppgame_rva, pgame_addr)
+    t += 0.5
+    s_ingame = poller.poll(reader, now_monotonic=t)
+    assert (s_ingame.in_game, s_ingame.should_show, s_ingame.equipped_qty) == (True, True, 500)
+    assert poller.perf.snapshot().invalidation_reasons.get("enter_game") == 1
+
+
+def test_ttl_refresh_skips_charm_chain_double_statlist_decoding() -> None:
+    """Regression test for v1.3.2's ~6,037-RPM `ttl_positive_refresh` caused by double-decoding inventory charm chains."""
+    ctx = _build_populated_act_world(pid=9602, clutter_items=120)
+    reader = ctx["reader"]
+    assert isinstance(reader, FakeProcessMemoryReader)
+    pgame_addr = int(ctx["pgame_addr"])
+    pinv_addr = int(ctx["pinv_addr"])
+    player_addr = int(ctx["player_addr"])
+
+    # Chain 90 magic/rare charms along `pInventory -> pFirstItem -> pNextItem` AND register them in `items_table`
+    prev_charm_addr = 0
+    pgame_raw = bytearray(reader.heap[pgame_addr])
+    for idx in range(90):
+        c_uid = 800 + idx
+        c_addr = 0x235000000 + idx * 0x1000
+        _write_24b_item(
+            reader,
+            c_addr,
+            c_uid,
+            618,  # Small Charm
+            6,
+            1,
+            0,
+            0,
+            pinv_addr,
+            prev_charm_addr,
+            base_stats=[(0, 7, 20 << 8)],
+            affix_stats=[(0, 39, 11), (0, 80, 7)],
+        )
+        b_idx = c_uid & 0x7F
+        old_head = struct.unpack_from("<Q", pgame_raw, OFFSET_PGAME_ITEMS + b_idx * 8)[0]
+        if old_head:
+            raw_u = bytearray(reader.heap[c_addr])
+            struct.pack_into("<Q", raw_u, OFFSET_SERVER_NEXT, old_head)
+            reader.write_heap(c_addr, bytes(raw_u))
+        struct.pack_into("<Q", pgame_raw, OFFSET_PGAME_ITEMS + b_idx * 8, c_addr)
+        prev_charm_addr = c_addr
+    reader.write_heap(pgame_addr, bytes(pgame_raw))
+
+    # Point `pInventory.pFirstItem` to the head of the 90-charm chain
+    inv_buf = bytearray(0x48)
+    struct.pack_into("<I", inv_buf, 0x00, INVENTORY_MAGIC_SIGNATURE)
+    struct.pack_into("<Q", inv_buf, 0x08, player_addr)
+    struct.pack_into("<Q", inv_buf, 0x18, prev_charm_addr)
+    reader.write_heap(pinv_addr, bytes(inv_buf))
+
+    legacy_poller = CachedAmmoPoller()
+    fast_poller = CachedAmmoPoller()
+
+    # Legacy A/B unbuffered full scan walks & double-decodes all 90 charms' StatList trees (>2,000 RPMs)
+    snap_legacy = legacy_poller.poll(reader, fast_cache_enabled=False, now_monotonic=10.0)
+    legacy_rpm = legacy_poller.perf.snapshot().total_rpm_calls
+    assert legacy_rpm > 1800
+
+    # v1.3.3 single-pass `txtFileNo`-filtered scan returns the exact same result while skipping all 90 charms' StatLists!
+    snap_fast0 = fast_poller.poll(reader, fast_cache_enabled=True, now_monotonic=10.0)
+    assert snap_fast0 == snap_legacy
+
+    # Trigger `ttl_positive_refresh` at +3.1s and measure exact RPM delta for that TTL miss
+    rpm_before_ttl = fast_poller.perf.snapshot().total_rpm_calls
+    snap_fast_ttl = fast_poller.poll(reader, fast_cache_enabled=True, now_monotonic=10.0 + POSITIVE_CACHE_TTL_SEC + 0.1)
+    ttl_miss_rpm = fast_poller.perf.snapshot().total_rpm_calls - rpm_before_ttl
+
+    assert snap_fast_ttl == snap_legacy
+    # Only 1 UnitAny read per world item + ItemData/StatList on the 2 bow/arrow items (~240 RPMs vs >1,800 RPMs!)
+    assert ttl_miss_rpm < 320
+    assert ttl_miss_rpm < legacy_rpm * 0.20
+
+
+def test_slow_poll_over_100ms_logger_and_sliding_window_vs_lifetime_max(caplog) -> None:
+    """Verify `> threshold` `[AmmoSlowPoll]` diagnostic log and `lifetime_max` vs `recent(window=N/W)` separation."""
+    import logging
+    import time as _time
+
+    ctx = _build_populated_act_world(pid=9603, clutter_items=25)
+    base_reader = ctx["reader"]
+    assert isinstance(base_reader, FakeProcessMemoryReader)
+
+    class _SlowOnceReader:
+        def __init__(self, inner: FakeProcessMemoryReader) -> None:
+            self._inner = inner
+            self.inject_sleep_sec: float = 0.0
+
+        @property
+        def pid(self) -> int:
+            return self._inner.pid
+
+        @property
+        def base_address(self) -> int:
+            return self._inner.base_address
+
+        @property
+        def image_size(self) -> int:
+            return self._inner.image_size
+
+        @property
+        def exe_path(self) -> str:
+            return self._inner.exe_path
+
+        def read_bytes(self, address: int, size: int) -> bytes | None:
+            if self.inject_sleep_sec > 0.0:
+                delay = self.inject_sleep_sec
+                self.inject_sleep_sec = 0.0
+                _time.sleep(delay)
+            return self._inner.read_bytes(address, size)
+
+        def read_module_image(self) -> tuple[bytes, int]:
+            return self._inner.read_module_image()
+
+        def close(self) -> None:
+            self._inner.close()
+
+    slow_reader = _SlowOnceReader(base_reader)
+    # Use a 16-sample rolling window and 25ms slow-poll threshold so the test runs in <0.1s deterministically
+    poller = CachedAmmoPoller(window_size=16, slow_poll_threshold_ms=25.0)
+
+    caplog.set_level(logging.WARNING, logger="src.memory_probe")
+    slow_reader.inject_sleep_sec = 0.035  # 35ms >= 25ms threshold on cold_start
+
+    t = 1000.0
+    s0 = poller.poll(slow_reader, now_monotonic=t)
+    assert s0.should_show is True
+
+    # 1. Verify `[AmmoSlowPoll]` recorded path, reason, RPM breakdown, and stage timings
+    slow_logs = [rec.message for rec in caplog.records if "[AmmoSlowPoll]" in rec.message]
+    assert len(slow_logs) == 1
+    for expected_piece in ("path=cold_aob->full_scan", "reason=cold_start", "rpm=", "stages_ms="):
+        assert expected_piece in slow_logs[0]
+
+    snap_initial = poller.perf.snapshot()
+    assert snap_initial.slow_polls_over_100ms == 1
+    assert snap_initial.lifetime_max_ms >= 25.0
+    initial_max_rpm = snap_initial.lifetime_max_rpm
+    assert initial_max_rpm > 30
+
+    # 2. Run 18 fast cache hits (<1ms, 13 RPMs) so the slow cold_start rolls completely out of `window_size=16`
+    for step in range(18):
+        t += 0.1
+        poller.poll(slow_reader, now_monotonic=t)
+
+    snap_after = poller.perf.snapshot()
+    assert snap_after.total_polls == 19
+    assert snap_after.recent_window_size == 16
+    assert snap_after.recent_samples == 16
+    # Lifetime high-water marks remain intact...
+    assert snap_after.lifetime_max_ms >= 25.0
+    assert snap_after.lifetime_max_rpm == initial_max_rpm
+    assert snap_after.slow_polls_over_100ms == 1
+    # ...while recent 16-poll sliding window reflects ONLY recent fast hits!
+    assert snap_after.recent_max_ms < 20.0
+    assert snap_after.recent_max_rpm <= 16
+
