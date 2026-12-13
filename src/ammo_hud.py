@@ -120,13 +120,17 @@ class BowAmmoHudOverlay(QWidget):
 
     @property
     def current_severity(self) -> str:
-        """Return `'hidden'`, `'normal'`, `'low'`, or `'critical'`."""
+        """Return `'hidden'`, `'normal'`, `'low'`, or `'critical'` based on total carried (`equipped + reserve`) ammo.
+
+        D2R seamlessly auto-equips a spare backpack quiver when the active quiver hits 0, so yellow/red
+        alerts only fire when combined `equipped_qty + reserve_qty` falls below the warning thresholds.
+        """
         if not self._last_snapshot.should_show:
             return "hidden"
-        qty = self._last_snapshot.equipped_qty
-        if qty <= self._critical_warning:
+        total_qty = max(0, self._last_snapshot.equipped_qty) + max(0, self._last_snapshot.reserve_qty)
+        if total_qty <= self._critical_warning:
             return "critical"
-        if qty <= self._low_warning:
+        if total_qty <= self._low_warning:
             return "low"
         return "normal"
 

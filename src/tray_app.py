@@ -232,7 +232,8 @@ class ClownRadarController(QObject):
                     snap.reserve_qty,
                     snap.character_name,
                 )
-                needs_critical_pulse = snap.should_show and snap.equipped_qty <= cfg.ammo_critical_warning
+                total_qty = max(0, snap.equipped_qty) + max(0, snap.reserve_qty)
+                needs_critical_pulse = snap.should_show and total_qty <= cfg.ammo_critical_warning
                 if emit_key != last_emitted_key or needs_critical_pulse:
                     last_emitted_key = emit_key
                     self.ammo_snapshot_signal.emit(snap)
@@ -532,6 +533,14 @@ class ClownRadarController(QObject):
         d2r_rect = find_d2r_client_rect()
         anchor_src = "d2r_window" if d2r_rect is not None else "primary_monitor"
 
+        logger.info(
+            "Valkyrie gossip result: attached=%s in_game=%s found=%s items=%d unit_id=%d",
+            result.attached,
+            result.in_game,
+            result.found,
+            len(result.items),
+            result.unit_id,
+        )
         if not result.attached:
             self._overlay.update_preferences(cfg.overlay_position, cfg.overlay_width, 6.0, lang)
             self._overlay.show_appraisal(

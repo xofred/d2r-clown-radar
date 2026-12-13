@@ -735,3 +735,112 @@ def test_slow_poll_over_100ms_logger_and_sliding_window_vs_lifetime_max(caplog) 
     assert snap_after.recent_max_ms < 20.0
     assert snap_after.recent_max_rpm <= 16
 
+
+def test_clownradar_started_before_d2r_unpacking_self_heals_valkyrie_and_pgame() -> None:
+    """Reproduce starting ClownRadar BEFORE D2R.exe (early `.text` unpacking has `client-unit-hash` but not `server-pgame` yet)."""
+    from src.memory_probe import (
+        OFFSET_PGAME_MONSTERS,
+        TXT_VALKYRIE,
+        UNIT_MONSTER,
+        _INGAME_RESCAN_COUNTS,
+        _LAST_UNVERIFIED_SCAN_AT,
+        _VERIFIED_LIVE_PGAME_KEYS,
+        extract_valkyrie_snapshot_from_reader,
+    )
+    from tests.test_memory_probe import _build_minimal_pe_header
+
+    _PATTERN_CACHE.clear()
+    _VERIFIED_LIVE_PGAME_KEYS.clear()
+    _LAST_UNVERIFIED_SCAN_AT.clear()
+    _INGAME_RESCAN_COUNTS.clear()
+
+    reader = FakeProcessMemoryReader(base_address=0x140000000, image_size=0x20000)
+    reader._pid = 9701
+    _build_minimal_pe_header(reader.image)
+
+    # Phase 1 (`t = 0.2s` of D2R.exe launch): ONLY `client-unit-hash-v3-r14` is decrypted in `.text`!
+    # `server-pgame-v1-strict` at RVA 0x1500 is still encrypted (`0xCC` bytes)!
+    client_tbl_rva = 0xC000
+    c_instr_rva = 0x1200
+    reader.image[c_instr_rva : c_instr_rva + 7] = bytes.fromhex("48 03 C7 49 8B 8C C6")
+    struct.pack_into("<i", reader.image, c_instr_rva + 7, client_tbl_rva)
+    reader.image[0x1500 : 0x1500 + 24] = b"\xCC" * 24
+
+    poller = CachedAmmoPoller()
+    # Early 500ms poll attaches while D2R is still unpacking `.text` (`ppgame_ptr == 0`, `c_tbl != 0`)
+    early_snap = poller.poll(reader, now_monotonic=10.0)
+    assert early_snap.in_game is False
+    assert _PATTERN_CACHE[(reader.pid, reader.base_address)][2] == 0
+
+    # Phase 2 (`t = 2.0s`): D2R finishes unpacking `server-pgame-v1-strict`, player enters single-player map
+    # and summons a Valkyrie (`UnitID=77`, HP 3500/3500, Rare War Pike)!
+    ppgame_rva = 0xA200
+    instr_rva = 0x1500
+    rel_disp = ppgame_rva - (instr_rva + 7)
+    reader.image[instr_rva : instr_rva + 3] = bytes.fromhex("48 89 05")
+    struct.pack_into("<i", reader.image, instr_rva + 3, rel_disp)
+    reader.image[instr_rva + 7 : instr_rva + 19] = bytes.fromhex("48 85 C0 0F 84 10 00 00 00 44 8B C7")
+
+    pgame_addr = 0x220000000
+    struct.pack_into("<Q", reader.image, ppgame_rva, pgame_addr)
+
+    # Populate active Player + summoned Valkyrie in Server `pGame`
+    player_addr = 0x240001000
+    p_buf = bytearray(0x170)
+    struct.pack_into("<IIII", p_buf, 0x00, UNIT_PLAYER, 0, 1, 1)
+    reader.write_heap(player_addr, bytes(p_buf))
+
+    valk_addr = 0x240002000
+    valk_sl = 0x240002300
+    valk_ent = 0x240002600
+    valk_inv = 0x240002900
+    pike_addr = 0x240010000
+    reader.write_heap(valk_ent, struct.pack("<HHi", 0, 6, 3500 << 8) + struct.pack("<HHi", 0, 7, 3500 << 8))
+    vsl_buf = bytearray(0x120)
+    struct.pack_into("<II", vsl_buf, 0x08, UNIT_MONSTER, 77)
+    struct.pack_into("<I", vsl_buf, 0x1C, 0x80000000)
+    struct.pack_into("<QQQ", vsl_buf, OFFSET_STATLIST_BASE_ARR, valk_ent, 2, 4)
+    reader.write_heap(valk_sl, bytes(vsl_buf))
+
+    _write_24b_item(
+        reader,
+        pike_addr,
+        501,
+        252,
+        6,
+        0,
+        4,
+        0xFF,
+        valk_inv,
+        0,
+        base_stats=[(0, 23, 33), (0, 24, 178)],
+        affix_stats=[(0, 17, 195), (0, 18, 195)],
+    )
+    vinv_buf = bytearray(0x48)
+    struct.pack_into("<I", vinv_buf, 0x00, INVENTORY_MAGIC_SIGNATURE)
+    struct.pack_into("<Q", vinv_buf, 0x08, valk_addr)
+    struct.pack_into("<Q", vinv_buf, 0x18, pike_addr)
+    reader.write_heap(valk_inv, bytes(vinv_buf))
+
+    v_buf = bytearray(0x170)
+    struct.pack_into("<IIII", v_buf, 0x00, UNIT_MONSTER, TXT_VALKYRIE, 77, 2)
+    struct.pack_into("<Q", v_buf, OFFSET_UNIT_STATS, valk_sl)
+    struct.pack_into("<Q", v_buf, 0x90, valk_inv)
+    reader.write_heap(valk_addr, bytes(v_buf))
+
+    pgame_buf = bytearray(0x3800)
+    struct.pack_into("<Q", pgame_buf, OFFSET_PGAME_PLAYERS + (1 & 0x7F) * 8, player_addr)
+    struct.pack_into("<Q", pgame_buf, OFFSET_PGAME_MONSTERS + (77 & 0x7F) * 8, valk_addr)
+    struct.pack_into("<Q", pgame_buf, OFFSET_PGAME_ITEMS + (501 & 0x7F) * 8, pike_addr)
+    reader.write_heap(pgame_addr, bytes(pgame_buf))
+
+    # Pressing `F10` MUST self-heal the poisoned `ppgame_ptr == 0` cache entry and find Valkyrie #77!
+    v_snap = extract_valkyrie_snapshot_from_reader(reader)
+    assert v_snap.attached is True
+    assert v_snap.in_game is True
+    assert v_snap.found is True
+    assert v_snap.unit_id == 77
+    assert len(v_snap.items) == 1
+    assert _PATTERN_CACHE[(reader.pid, reader.base_address)][2] == reader.base_address + ppgame_rva
+
+

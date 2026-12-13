@@ -38,6 +38,11 @@ logger = logging.getLogger(__name__)
 
 # In-process cache: (pid, base_address) -> (client_table_addr, client_pat_name, ppgame_addr, pgame_pat_name)
 _PATTERN_CACHE: dict[tuple[int, int], tuple[int, str, int, str]] = {}
+# Tracks `(pid, base_address)` keys whose `ppgame_addr` has been live-validated (`g_score > 0`) inside a map
+_VERIFIED_LIVE_PGAME_KEYS: set[tuple[int, int]] = set()
+# Throttles `.text` re-scans while `D2R.exe` is still unpacking `.text` during the first 1-2s of startup
+_LAST_UNVERIFIED_SCAN_AT: dict[tuple[int, int], float] = {}
+_INGAME_RESCAN_COUNTS: dict[tuple[int, int], int] = {}
 IS_WINDOWS = sys.platform == "win32"
 
 # User-mode valid canonical x64 pointer bounds on Windows
@@ -2323,15 +2328,43 @@ def execute_live_d2r_memory_probe(base_dir: Path | None = None) -> ProbeSummary:
 # ---------------------------------------------------------------------------
 
 
-def resolve_or_cache_tables(reader: ProcessMemoryReader) -> tuple[int, int]:
-    """Return `(client_table_addr, ppgame_ptr_addr)` for `reader`, using `_PATTERN_CACHE` after first scan."""
+def resolve_or_cache_tables(
+    reader: ProcessMemoryReader,
+    *,
+    force_rescan: bool = False,
+) -> tuple[int, int]:
+    """Return `(client_table_addr, ppgame_ptr_addr)` for `reader`, using `_PATTERN_CACHE` once `ppgame_ptr` is resolved.
+
+    Guard against early-startup `.text` unpacking (when ClownRadar is launched BEFORE `D2R.exe`):
+    - Never permanently caches a partial entry where `ppgame_ptr == 0` (which previously caused Bow Ammo
+      to fall back to `ClientTable` forever while `F10` Valkyrie Gossip permanently failed to find `pGame`!).
+    - Allows `force_rescan=True` self-healing if a startup-resolved `ppgame_ptr` fails once the player
+      is confirmed inside a live map.
+    """
     analyzer = D2RMemoryAnalyzer(reader)
     cache_key = (reader.pid, reader.base_address)
-    cached = _PATTERN_CACHE.get(cache_key)
-    if cached is not None:
-        c_tbl, _, ppgame_ptr, _ = cached
-        if c_tbl or ppgame_ptr:
-            return c_tbl, ppgame_ptr
+    now_mono = time.monotonic()
+
+    if force_rescan:
+        _PATTERN_CACHE.pop(cache_key, None)
+        _VERIFIED_LIVE_PGAME_KEYS.discard(cache_key)
+        _LAST_UNVERIFIED_SCAN_AT.pop(cache_key, None)
+    else:
+        cached = _PATTERN_CACHE.get(cache_key)
+        if cached is not None:
+            c_tbl, _, ppgame_ptr, _ = cached
+            if ppgame_ptr:
+                return c_tbl, ppgame_ptr
+            # Legacy/synthetic client-only entry: retry after 1.5s cooldown in case `.text` finished unpacking
+            last_try = _LAST_UNVERIFIED_SCAN_AT.get(cache_key, 0.0)
+            if (now_mono - last_try) < 1.5:
+                return c_tbl, ppgame_ptr
+            _PATTERN_CACHE.pop(cache_key, None)
+        else:
+            # Throttle repeated full-module reads during the 1-2s window while D2R.exe unpacks `.text`
+            last_try = _LAST_UNVERIFIED_SCAN_AT.get(cache_key, -999.0)
+            if (now_mono - last_try) < 1.5:
+                return 0, 0
 
     image_bytes, _ = reader.read_module_image()
     sections = parse_pe_sections_from_image(image_bytes)
@@ -2353,8 +2386,7 @@ def resolve_or_cache_tables(reader: ProcessMemoryReader) -> tuple[int, int]:
     mod_end = mod_start + reader.image_size
 
     for spec in CANDIDATE_PATTERNS:
-        # Once a strict pattern already locked a live scored table (or a unique single-hit ppGame in lobby),
-        # skip looser multi-hit fallback patterns in the same category!
+        # Once a strict pattern already locked a live scored table, skip looser fallback patterns
         if spec.category == "server_pgame" and winning_ppgame_ptr != 0 and best_pgame_score > 0:
             continue
         if spec.category == "client_unit_table" and best_client_table != 0 and best_client_score > 0:
@@ -2366,8 +2398,6 @@ def resolve_or_cache_tables(reader: ProcessMemoryReader) -> tuple[int, int]:
         if not rva_hits:
             continue
 
-        # If a strict single-hit server_pgame signature already locked ppGame in lobby (score==0),
-        # do not overwrite it with ambiguous multi-hit fallback signatures unless one actively scores > 0 at 0x2230
         for rva in rva_hits[:12]:
             target = resolve_pattern_target(image_bytes, reader.base_address, rva, spec)
             if target is None or not (mod_start <= target < mod_end):
@@ -2395,13 +2425,28 @@ def resolve_or_cache_tables(reader: ProcessMemoryReader) -> tuple[int, int]:
             if swept_score > 0:
                 best_pgame_score = swept_score
 
-    if best_client_table or winning_ppgame_ptr:
+    if best_pgame_score > 0:
+        _VERIFIED_LIVE_PGAME_KEYS.add(cache_key)
+
+    # CRITICAL: Only cache permanently once `winning_ppgame_ptr != 0`! If `D2R.exe` was caught mid-unpacking
+    # (`winning_ppgame_ptr == 0`), record `_LAST_UNVERIFIED_SCAN_AT` so we retry cleanly 1.5s later!
+    if winning_ppgame_ptr:
         _PATTERN_CACHE[cache_key] = (
             best_client_table,
             best_client_name,
             winning_ppgame_ptr,
             best_pgame_name,
         )
+        _LAST_UNVERIFIED_SCAN_AT.pop(cache_key, None)
+    else:
+        _LAST_UNVERIFIED_SCAN_AT[cache_key] = now_mono
+        if best_client_table:
+            _PATTERN_CACHE[cache_key] = (
+                best_client_table,
+                best_client_name,
+                0,
+                "",
+            )
     return best_client_table, winning_ppgame_ptr
 
 
@@ -2535,13 +2580,29 @@ def extract_bow_ammo_snapshot_from_reader(reader: ProcessMemoryReader) -> BowAmm
 def extract_valkyrie_snapshot_from_reader(reader: ProcessMemoryReader) -> ValkyrieSnapshot:
     """Read the currently alive summoned Valkyrie (`txtFileNo == 357`) and her 7 rolled items from Server `pGame`."""
     analyzer = D2RMemoryAnalyzer(reader)
+    cache_key = (reader.pid, reader.base_address)
     _, ppgame_ptr = resolve_or_cache_tables(reader)
-    if not ppgame_ptr:
+
+    pgame = 0
+    p_off = OFFSET_PGAME_PLAYERS
+    g_score = 0
+    if ppgame_ptr:
+        pgame, p_off, g_score, _ = analyzer.validate_server_pgame(ppgame_ptr)
+
+    # Self-healing when ClownRadar started BEFORE D2R.exe and initially scanned `.text` before `server-pgame` unpacked!
+    if (not ppgame_ptr or not pgame or g_score <= 0) and cache_key not in _VERIFIED_LIVE_PGAME_KEYS:
+        logger.info(
+            "Valkyrie snapshot: cached ppGame (0x%X) not yet live-verified; forcing fresh AOB table rescan...",
+            ppgame_ptr,
+        )
+        _, ppgame_ptr = resolve_or_cache_tables(reader, force_rescan=True)
+        if ppgame_ptr:
+            pgame, p_off, g_score, _ = analyzer.validate_server_pgame(ppgame_ptr)
+
+    if not ppgame_ptr or not pgame or g_score <= 0:
         return ValkyrieSnapshot(attached=True, in_game=False, found=False)
 
-    pgame, p_off, g_score, _ = analyzer.validate_server_pgame(ppgame_ptr)
-    if not pgame or g_score <= 0:
-        return ValkyrieSnapshot(attached=True, in_game=False, found=False)
+    _VERIFIED_LIVE_PGAME_KEYS.add(cache_key)
 
     monsters_table = pgame + (p_off + 0x400)
     items_table = pgame + (p_off + 0xC00)
@@ -3506,13 +3567,45 @@ class CachedAmmoPoller:
                     items_table = pgame + (p_off + 0xC00)
                     next_off = OFFSET_SERVER_NEXT
                     self._verified_pgame = (reader.pid, pgame, p_off)
+                    _VERIFIED_LIVE_PGAME_KEYS.add((reader.pid, reader.base_address))
 
         c_score = 0
         if not players_table and client_table:
             c_score, _ = analyzer.validate_client_unit_table(client_table)
+            cache_key = (reader.pid, reader.base_address)
+
+            # Self-heal startup unpacking race: ClientTable proves player IS in a map (`c_score > 0`),
+            # yet `ppgame_ptr` was 0 or unverified from an early startup scan before `.text` finished unpacking!
+            if (
+                c_score > 0
+                and cache_key not in _VERIFIED_LIVE_PGAME_KEYS
+                and _INGAME_RESCAN_COUNTS.get(cache_key, 0) < 2
+            ):
+                _INGAME_RESCAN_COUNTS[cache_key] = _INGAME_RESCAN_COUNTS.get(cache_key, 0) + 1
+                t_re0 = time.perf_counter()
+                rpm_re0 = getattr(reader, "rpm_calls", 0)
+                client_table, ppgame_ptr = resolve_or_cache_tables(reader, force_rescan=True)
+                aob_rpm += max(0, getattr(reader, "rpm_calls", 0) - rpm_re0)
+                aob_ms += (time.perf_counter() - t_re0) * 1000.0
+                if ppgame_ptr:
+                    cand_pgame = analyzer.read_u64(ppgame_ptr) or 0
+                    if cand_pgame and analyzer.is_heap_ptr(cand_pgame):
+                        pgame, p_off, g_score, _ = analyzer.validate_server_pgame(
+                            ppgame_ptr, allow_offset_sweep=False
+                        )
+                        if pgame and g_score > 0:
+                            source_kind = "server_pgame"
+                            pgame_addr = pgame
+                            players_off = p_off
+                            players_table = pgame + p_off
+                            items_table = pgame + (p_off + 0xC00)
+                            next_off = OFFSET_SERVER_NEXT
+                            self._verified_pgame = (reader.pid, pgame, p_off)
+                            _VERIFIED_LIVE_PGAME_KEYS.add(cache_key)
+
             # Only if ClientTable confirms we ARE actively in a map while 0x2230 scored 0 (future patch shift!),
             # run a one-time offset sweep on `ppgame_ptr` to self-heal `players_off`.
-            if c_score > 0 and ppgame_ptr and cand_pgame and analyzer.is_heap_ptr(cand_pgame):
+            if not players_table and c_score > 0 and ppgame_ptr and cand_pgame and analyzer.is_heap_ptr(cand_pgame):
                 pgame, p_off, g_score, _ = analyzer.validate_server_pgame(
                     ppgame_ptr, allow_offset_sweep=True
                 )
@@ -3524,6 +3617,7 @@ class CachedAmmoPoller:
                     items_table = pgame + (p_off + 0xC00)
                     next_off = OFFSET_SERVER_NEXT
                     self._verified_pgame = (reader.pid, pgame, p_off)
+                    _VERIFIED_LIVE_PGAME_KEYS.add(cache_key)
 
             if not players_table and c_score > 0:
                 source_kind = "client_table"
@@ -3978,6 +4072,15 @@ def _prune_pattern_cache_except(active_pid: int) -> None:
     for key in list(_PATTERN_CACHE.keys()):
         if key[0] != active_pid:
             _PATTERN_CACHE.pop(key, None)
+    for key in list(_VERIFIED_LIVE_PGAME_KEYS):
+        if key[0] != active_pid:
+            _VERIFIED_LIVE_PGAME_KEYS.discard(key)
+    for key in list(_LAST_UNVERIFIED_SCAN_AT.keys()):
+        if key[0] != active_pid:
+            _LAST_UNVERIFIED_SCAN_AT.pop(key, None)
+    for key in list(_INGAME_RESCAN_COUNTS.keys()):
+        if key[0] != active_pid:
+            _INGAME_RESCAN_COUNTS.pop(key, None)
 
 
 class D2RLiveMemorySession:

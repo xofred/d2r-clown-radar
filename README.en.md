@@ -80,8 +80,8 @@ Hover over any item in-game, press **`L3 + R3`** on your controller (or **`F9`**
 | `ammo_perf_stats_enabled` | `false` | Optional telemetry toggle: when `true`, logs separated `lifetime` high-water marks and `recent(window=N/1200)` (10-min rolling window) `ReadProcessMemory` counts, hit rates, P50/P95/P99/Max latency, and invalidation reasons to `app.log` (plus single-event `[AmmoSlowPoll]` stage breakdowns for any poll `>=100ms`) |
 | `ammo_hud_margin_right` | `140` | Right margin offset in logical px (clears D2R's official low-ammo/low-durability icon column) |
 | `ammo_hud_margin_top` | `108` | Top margin offset in logical px (clears D2R's top-right Area/Difficulty text) |
-| `ammo_low_warning` | `120` | Amber-yellow warning threshold for remaining equipped arrows/bolts |
-| `ammo_critical_warning` | `40` | Pulsing crimson alert threshold (including `0` when quiver runs dry) |
+| `ammo_low_warning` | `120` | Amber-yellow warning threshold evaluated against **total carried ammo (`equipped + backpack reserve`)**—D2R seamlessly auto-equips backpack quivers when your active quiver runs out, eliminating false alarms |
+| `ammo_critical_warning` | `40` | Pulsing crimson alert threshold evaluated against **total carried ammo (`equipped + backpack reserve`)** (including `0` when completely out) |
 | `account_profile` | *(SSF roster profile)* | Your main characters, merc setups, and planned alts for tailored advice |
 
 ---

@@ -6,6 +6,17 @@ This project adheres to Semantic Versioning.
 
 ---
 
+## [v1.3.4] - 2026-12-14 — Fix Launch-Order Valkyrie Lookup Self-Healing & Total-Ammo Alert Thresholds
+
+### 🐛 Bug Fixes & UX Improvements
+- **Fixed `F10` Valkyrie Inspector failing when ClownRadar is launched BEFORE `D2R.exe` (`src/memory_probe.py`)**:
+  - **Root Cause**: When ClownRadar was already polling in the tray before `D2R.exe` launched, it attached within the first 0.5–2 seconds of process creation while `D2R.exe`'s `.text` section was still unpacking in memory—permanently caching a partial `_PATTERN_CACHE` entry with `ClientTable` present but `ppGame == 0` (confirmed in the 7.5-hour live log where Bow Ammo ran on `ClientTable` with `left_game: 0 / player_invalid: 6` while `F10` lacked `Server pGame`).
+  - **Fix**: Never permanently caches an incomplete `ppgame_ptr == 0` snapshot (retries with a 1.5s unpack throttle), and automatically triggers a one-time `force_rescan` self-heal both when `ClientTable` confirms the player entered a map and on-demand when `F10` is pressed before `ppGame` has been live-verified.
+- **Total-Ammo (`Equipped + Backpack Reserve`) Warning Thresholds (`src/ammo_hud.py`, `src/tray_app.py`)**:
+  - Because D2R seamlessly auto-equips spare backpack quivers when the active quiver hits 0, `ammo_low_warning (120)` and `ammo_critical_warning (40)` are now evaluated against **`equipped_qty + reserve_qty`** total carried ammo, eliminating false yellow/crimson alerts while carrying spare quivers.
+
+---
+
 ## [v1.3.3] - 2026-12-14 — Cold-Start & TTL Refresh Slimming, `>100ms` Slow-Poll Diagnostics & Windowed Telemetry
 
 ### ⚡ Targeted Optimizations from 7.5-Hour (54,360-Poll) Live Production Telemetry

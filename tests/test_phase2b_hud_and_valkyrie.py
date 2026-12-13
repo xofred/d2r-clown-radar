@@ -380,17 +380,24 @@ def test_ammo_hud_overlay_severity_and_top_right_card_suppression(tmp_path) -> N
     overlay = ClownRadarOverlay(overlay_position="top_right", language="zh-CN")
     overlay.set_visibility_callback(hud.set_suppressed_by_card)
 
-    # Normal (>120)
+    # Normal (>120 total): equipped=500 + reserve=438 => 938
     hud.apply_snapshot(BowAmmoSnapshot(attached=True, in_game=True, should_show=True, equipped_qty=500, reserve_qty=438))
     assert hud.current_severity == "normal"
     assert hud.isVisible() is True
 
-    # Low (<=120)
-    hud.apply_snapshot(BowAmmoSnapshot(attached=True, in_game=True, should_show=True, equipped_qty=95, reserve_qty=438))
+    # Equipped quiver is low (25 <= 40), BUT backpack has +438 spare arrows (total=463 > 120):
+    # D2R seamlessly auto-equips backpack quivers, so NO false yellow/red warning!
+    hud.apply_snapshot(BowAmmoSnapshot(attached=True, in_game=True, should_show=True, equipped_qty=25, reserve_qty=438))
+    assert hud.current_severity == "normal"
+
+    # Low (total <= 120): equipped=65 + reserve=40 => 105
+    hud.apply_snapshot(BowAmmoSnapshot(attached=True, in_game=True, should_show=True, equipped_qty=65, reserve_qty=40))
     assert hud.current_severity == "low"
 
-    # Critical (<=40 and 0)
-    hud.apply_snapshot(BowAmmoSnapshot(attached=True, in_game=True, should_show=True, equipped_qty=0, reserve_qty=438))
+    # Critical (total <= 40 and 0): equipped=15 + reserve=20 => 35, and 0 + 0 => 0
+    hud.apply_snapshot(BowAmmoSnapshot(attached=True, in_game=True, should_show=True, equipped_qty=15, reserve_qty=20))
+    assert hud.current_severity == "critical"
+    hud.apply_snapshot(BowAmmoSnapshot(attached=True, in_game=True, should_show=True, equipped_qty=0, reserve_qty=0))
     assert hud.current_severity == "critical"
 
     # Opening Valkyrie gossip card in top_right temporarily suppresses mini HUD, and Esc/dismiss restores it!
