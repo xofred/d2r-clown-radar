@@ -254,13 +254,22 @@ def format_bound_demon_gossip_card(
         a1_str = f"{snap.phys_a1_min:,} - {snap.phys_a1_max:,} {phys_word}"
         a2_html = ""
         if snap.phys_a2_max > 0 and (snap.phys_a2_min, snap.phys_a2_max) != (snap.phys_a1_min, snap.phys_a1_max):
-            a2_lbl = ("重击", "重擊", "Heavy")[li]
+            if snap.smite_stun_frames > 0:
+                stun_sec = snap.smite_stun_frames / 25.0
+                a2_txt = (
+                    f"盾击重锤 {snap.phys_a2_min:,} - {snap.phys_a2_max:,} · {stun_sec:.1f}s眩晕",
+                    f"盾擊重錘 {snap.phys_a2_min:,} - {snap.phys_a2_max:,} · {stun_sec:.1f}s眩暈",
+                    f"Smite {snap.phys_a2_min:,} - {snap.phys_a2_max:,} · {stun_sec:.1f}s Stun",
+                )[li]
+            else:
+                a2_lbl = ("重击", "重擊", "Heavy")[li]
+                a2_txt = f"{a2_lbl} {snap.phys_a2_min:,} - {snap.phys_a2_max:,}"
             a2_html = (
                 f' <span style="color:#E5C278; font-size:12px;">'
-                f"({html.escape(a2_lbl)} {snap.phys_a2_min:,} - {snap.phys_a2_max:,})</span>"
+                f"({html.escape(a2_txt)})</span>"
             )
 
-        # Sub-line 1: Formula breakdown (`基础 90-140 + 束缚点伤 +900 × (+694% ED) · 命中 3,874 · 💥25%粉碎 · 5%暴击`)
+        # Sub-line 1: Formula breakdown (`基础 90-140 + 束缚点伤 +900 × (+694% ED) · 命中 8,149 · 💥25%粉碎 · 5%暴击`)
         formula_bits: list[str] = []
         base_lbl = ("基础", "基礎", "Base")[li]
         if snap.flat_normal_damage > 0:
@@ -272,7 +281,16 @@ def format_bound_demon_gossip_card(
             formula_bits.append(f"{base_lbl} {snap.base_a1_min}-{snap.base_a1_max}")
 
         if snap.damage_percent != 0:
-            formula_bits.append(f"× ({ed_sign}{snap.damage_percent}% ED)")
+            if 0 < snap.own_damage_percent < snap.damage_percent:
+                aura_ed = snap.damage_percent - snap.own_damage_percent
+                ed_detail = (
+                    f"× ({ed_sign}{snap.damage_percent}% ED: 自身{snap.own_damage_percent}%+光环{aura_ed}%)",
+                    f"× ({ed_sign}{snap.damage_percent}% ED: 自身{snap.own_damage_percent}%+靈氣{aura_ed}%)",
+                    f"× ({ed_sign}{snap.damage_percent}% ED: {snap.own_damage_percent}% Self+{aura_ed}% Aura)",
+                )[li]
+                formula_bits.append(ed_detail)
+            else:
+                formula_bits.append(f"× ({ed_sign}{snap.damage_percent}% ED)")
 
         if snap.attack_rating > 0:
             ar_lbl = ("命中", "命中", "AR")[li]

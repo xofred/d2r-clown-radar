@@ -968,16 +968,18 @@ def test_urdar_single_hit_club_damage_anti_double_count_and_differential_tainted
             for lay, sid, val in (
                 (0, 6, 2100 << 8),
                 (0, 12, 93),
-                (0, 127, 8),               # +8 All Skills
-                (CLASS_ID_WARLOCK, 83, 3), # +3 Warlock Skills
-                (21, 188, 4),              # +4 Demons Skill Tab (Warlock Only)
+                (0, 13, 2_097_310_703),     # Lv.93 experience > 500,000,000 — must NOT reject FullStats!
+                (0, 30, -1_990_000_000),    # High-level nextexp wrapped in signed int32 — must NOT reject FullStats!
+                (0, 127, 8),                # +8 All Skills
+                (CLASS_ID_WARLOCK, 83, 3),  # +3 Warlock Skills
+                (56, 188, 4),               # +4 Demons Skill Tab (packed `(7 << 3) | 0 = 56`, matching live log!)
             )
         ),
     )
     psl_b = bytearray(0x110)
     struct.pack_into("<II", psl_b, 0x08, UNIT_PLAYER, 1)
     struct.pack_into("<I", psl_b, 0x1C, 0x80000000)
-    struct.pack_into("<QQQ", psl_b, OFFSET_STATLIST_FULL_ARR, p_full_ent, 5, 8)
+    struct.pack_into("<QQQ", psl_b, OFFSET_STATLIST_FULL_ARR, p_full_ent, 7, 8)
     reader.write_heap(psl_addr, bytes(psl_b))
 
     _write_skill_chain(reader, psk_addr, skills_txt_base, [(376, 17), (382, 20)])
@@ -1098,9 +1100,9 @@ def test_urdar_single_hit_club_damage_anti_double_count_and_differential_tainted
     assert (snap_field.phys_a2_min, snap_field.phys_a2_max) == (8098, 8376)
     assert snap_field.crushing_blow_pct == 25
     assert snap_field.crit_pct == 5
-    assert (snap_field.elem_fire_min, snap_field.elem_fire_max) == (59, 140)
-    assert (snap_field.elem_light_min, snap_field.elem_light_max) == (59, 140)
-    assert (snap_field.spectral_hit_min, snap_field.spectral_hit_max) == (59, 140)
+    assert (snap_field.elem_fire_min, snap_field.elem_fire_max) == (66, 100)
+    assert (snap_field.elem_light_min, snap_field.elem_light_max) == (66, 100)
+    assert (snap_field.spectral_hit_min, snap_field.spectral_hit_max) == (66, 100)
     # Differential Tainted Fire Res stripping outside town: 288 -> 223 (+65 stripped!)
     assert snap_field.res_fire_raw == 288
     assert snap_field.tainted_fire_res_stripped == 65
@@ -1113,9 +1115,9 @@ def test_urdar_single_hit_club_damage_anti_double_count_and_differential_tainted
     assert "重击 8,098 - 8,376" in card_cn.html_body
     assert "基础 90-140 + 束缚点伤 +900" in card_cn.html_body
     assert "25%粉碎打击" in card_cn.html_body
-    assert "+59-140火" in card_cn.html_body
-    assert "+59-140电" in card_cn.html_body
-    assert "魔法打击 +59-140随机元素" in card_cn.html_body
+    assert "+66-100火" in card_cn.html_body
+    assert "+66-100电" in card_cn.html_body
+    assert "魔法打击 +66-100随机元素" in card_cn.html_body
     assert "+65%，叠光环后 288%" in card_cn.html_body
 
     card_tw = format_bound_demon_gossip_card(snap_field, "zh-TW")
@@ -1123,7 +1125,7 @@ def test_urdar_single_hit_club_damage_anti_double_count_and_differential_tainted
     assert "重擊 8,098 - 8,376" in card_tw.html_body
     assert "束縛點傷 +900" in card_tw.html_body
     assert "25%粉碎打擊" in card_tw.html_body
-    assert "灌能打擊 +59-140隨機元素" in card_tw.html_body
+    assert "灌能打擊 +66-100隨機元素" in card_tw.html_body
 
     card_en = format_bound_demon_gossip_card(snap_field, "en")
     assert "Melee Hit" in card_en.html_body
@@ -1131,7 +1133,7 @@ def test_urdar_single_hit_club_damage_anti_double_count_and_differential_tainted
     assert "Heavy 8,098 - 8,376" in card_en.html_body
     assert "Bind Flat +900" in card_en.html_body
     assert "25% CB" in card_en.html_body
-    assert "Spectral +59-140 Rand Elem" in card_en.html_body
+    assert "Spectral +66-100 Rand Elem" in card_en.html_body
 
     # Verify `memory_probe.log` Target C outputs `[RawStats]`, `单锤物理伤害`, and `[PlayerSkillCheck]`
     probe_log = tmp_path / "memory_probe_urdar.log"
@@ -1172,5 +1174,102 @@ def test_urdar_single_hit_club_damage_anti_double_count_and_differential_tainted
     assert (snap_town.phys_a2_min, snap_town.phys_a2_max) == (8098, 8376)
     assert snap_town.tainted_fire_res_stripped == 0
     assert snap_town.res_fire == 223
+
+    # Case C: Exact live `memory_probe.log` + `大胖子野外面板.png` reproduction:
+    # - `BaseStats(26)` has `25=694, 48=66, 49=100, 50=66, 51=100, 111=900, 349=73`
+    # - `FullStats` outside town with Act 2 Might Merc (`25=944` = 694 self + 250 Might!), `19=8149`,
+    #   `21=90, 22=140`, `54=85, 55=90` (Holy Freeze Lv.12 cold!), `136=25`, `172=2`,
+    #   PLUS transient `Spectral Hit` last-swing roll (`52=66, 53=100` Magic OR `57=66, 58=100, 59=40` Poison),
+    #   PLUS `Skill 97 (Smite Lv.8 -> 50 frames = 2.0s stun)`!
+    _write_skill_chain(reader, urdar_sk, skills_txt_base, [(97, 8), (365, 12)])
+    base_ent = 0x260020900
+    base_stats_live = [
+        (6, 4526080),
+        (7, 4526080),
+        (12, 88),
+        (19, 4275),
+        (20, 42),
+        (25, 694),
+        (31, 1590),
+        (36, 66),
+        (39, 150),
+        (41, 150),
+        (43, 75),
+        (48, 66),
+        (49, 100),
+        (50, 66),
+        (51, 100),
+        (67, 211),
+        (68, 100),
+        (111, 900),
+        (119, 66),
+        (349, 73),
+    ]
+    reader.write_heap(base_ent, b"".join(struct.pack("<HHi", 0, s, v) for s, v in base_stats_live))
+
+    for transient_spec in ([(52, 66), (53, 100)], [(57, 66), (58, 100), (59, 40)]):
+        full_stats_live = [
+            (6, 4526080),
+            (7, 4526080),
+            (12, 88),
+            (19, 8149),
+            (20, 42),
+            (21, 90),
+            (22, 140),
+            (25, 944),   # 694% self + 250% Act 2 Might Merc!
+            (31, 1590),
+            (36, 66),
+            (39, 288),
+            (41, 223),
+            (43, 148),
+            (45, 73),
+            (48, 66),
+            (49, 100),
+            (50, 66),
+            (51, 100),
+            (54, 85),
+            (55, 90),
+            (67, 211),
+            (68, 125),
+            (111, 900),
+            (136, 25),
+            (172, 2),
+            (349, 73),
+            (350, 365),
+            (351, 12),
+            *transient_spec,
+        ]
+        reader.write_heap(full_ent, b"".join(struct.pack("<HHi", 0, s, v) for s, v in full_stats_live))
+        usl_b = bytearray(0x110)
+        struct.pack_into("<Q", usl_b, 0x00, urdar_addr)
+        struct.pack_into("<II", usl_b, 0x08, UNIT_MONSTER, 2)
+        struct.pack_into("<I", usl_b, 0x1C, 0x80000000)
+        struct.pack_into("<QQQ", usl_b, OFFSET_STATLIST_BASE_ARR, base_ent, len(base_stats_live), len(base_stats_live))
+        struct.pack_into("<QQQ", usl_b, OFFSET_STATLIST_FULL_ARR, full_ent, len(full_stats_live), len(full_stats_live))
+        reader.write_heap(urdar_sl, bytes(usl_b))
+
+        snap_might = extract_bound_demon_snapshot_from_reader(reader)
+        assert (snap_might.phys_a1_min, snap_might.phys_a1_max) == (10335, 10857)
+        assert (snap_might.phys_a2_min, snap_might.phys_a2_max) == (10648, 11014)
+        assert snap_might.own_damage_percent == 694
+        assert snap_might.damage_percent == 944
+        assert snap_might.smite_stun_frames == 50
+        # Permanent enchants + Holy Freeze cold preserved; transient Spectral Hit Magic/Poison stripped!
+        assert (snap_might.elem_fire_min, snap_might.elem_fire_max) == (66, 100)
+        assert (snap_might.elem_light_min, snap_might.elem_light_max) == (66, 100)
+        assert (snap_might.elem_cold_min, snap_might.elem_cold_max) == (85, 90)
+        assert (snap_might.elem_magic_min, snap_might.elem_magic_max) == (0, 0)
+        assert snap_might.elem_poison_total == 0
+        assert (snap_might.spectral_hit_min, snap_might.spectral_hit_max) == (66, 100)
+
+        card_might_cn = format_bound_demon_gossip_card(snap_might, "zh-CN")
+        assert "10,335 - 10,857 物理" in card_might_cn.html_body
+        assert "盾击重锤 10,648 - 11,014 · 2.0s眩晕" in card_might_cn.html_body
+        assert "+944% ED: 自身694%+光环250%" in card_might_cn.html_body
+        assert "+85-90冰" in card_might_cn.html_body
+        assert "+66-100魔" not in card_might_cn.html_body
+        assert "毒/" not in card_might_cn.html_body
+        assert "魔法打击 +66-100随机元素" in card_might_cn.html_body
+
 
 

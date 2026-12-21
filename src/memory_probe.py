@@ -657,6 +657,8 @@ class BoundDemonSnapshot:
     spectral_hit_max: int = 0
     crushing_blow_pct: int = 0
     crit_pct: int = 0
+    own_damage_percent: int = 0
+    smite_stun_frames: int = 0
     error_detail: str = ""
 
 
@@ -1265,7 +1267,10 @@ class D2RMemoryAnalyzer:
         non_zero_entries = 0
         for i in range(len(entries_raw) // 8):
             layer, stat_id, val = struct.unpack_from("<HHi", entries_raw, i * 8)
-            if require_strict_stat_id and (stat_id >= 512 or abs(val) > 500_000_000):
+            # Experience (13, 30) and Gold (14, 15) legitimately exceed 500,000,000 on Lv.80..99 players
+            if require_strict_stat_id and (
+                stat_id >= 512 or (stat_id not in {13, 14, 15, 30} and abs(val) > 500_000_000)
+            ):
                 return 0
             if stat_id < 512:
                 if stat_id != 0 or layer != 0 or val != 0:
@@ -3656,6 +3661,7 @@ def _resolve_bound_demon_combat_damage(
     f_type_flags: int,
     enchants: list[int],
     merged_m: dict[tuple[int, int], int],
+    base_m: dict[tuple[int, int], int] | None = None,
     bind_demon_slvl: int,
 ) -> dict[str, int | str]:
     """Compute exact single-hit physical (A1/A2), elemental/enchant, AR, Crushing Blow, and Crit stats.
@@ -3745,31 +3751,75 @@ def _resolve_bound_demon_combat_damage(
     phys_a2_min = (eff_a2_min * ed_mult) // 100 if eff_a2_max > 0 else 0
     phys_a2_max = (eff_a2_max * ed_mult) // 100 if eff_a2_max > 0 else 0
 
-    # Elemental & Poison stats (direct `Stat#48..59` first, plus `monumod.txt` 66%..100% Unique enchant swing hooks)
+    # Elemental & Poison stats (direct `Stat#48..59` + D2 1.10+/D2R `monlvl.txt L-DM` 66%..100% enchant scaling).
+    # Verified from live D2R 3.4 `memory_probe.log`: `D2Game` scales Unique `Fire/Light/Cold Enchanted` & `Spectral Hit`
+    # off `dm_scale` (`monlvl.txt L-DM`, e.g. `100` at `mlvl=88` -> `+66-100`), writes permanent enchants into `BaseStats`,
+    # AND temporarily writes `Spectral Hit (27)`'s LAST-ROLLED swing element (`52/53` magic, `57/58/59` 40f poison, etc.)
+    # into `FullStats`! We strip that transient last-swing roll so permanent enchants + Holy Freeze (`+85-90` cold)
+    # display without double-counting `Spectral Hit`.
+    b_map = base_m or {}
     f_min, f_max = merged_m.get((48, 0), 0), merged_m.get((49, 0), 0)
     l_min, l_max = merged_m.get((50, 0), 0), merged_m.get((51, 0), 0)
     m_min, m_max = merged_m.get((52, 0), 0), merged_m.get((53, 0), 0)
     c_min, c_max = merged_m.get((54, 0), 0), merged_m.get((55, 0), 0)
-
-    p_total = p_sec = 0
     p_rmin, p_rmax = merged_m.get((57, 0), 0), merged_m.get((58, 0), 0)
     p_frames = merged_m.get((59, 0), 0)
+
+    is_champ_only = (f_type_flags & 0x04) != 0 and (f_type_flags & 0x0A) == 0
+    e_lo, e_hi = (33, 50) if is_champ_only else (66, 100)
+    ench_min = max(1, (dm_scale * e_lo) // 100)
+    ench_max = max(1, (dm_scale * e_hi) // 100)
+
+    spec_min = spec_max = 0
+    if 27 in enchants and (base_a1_max > 0 or f_max > 0 or l_max > 0 or c_max > 0 or m_max > 0 or p_rmax > 0):
+        spec_min, spec_max = ench_min, ench_max
+        # Strip at most ONE transient last-swing Spectral Hit roll from `FullStats`
+        if b_map.get((52, 0), 0) == 0 and abs(m_min - spec_min) <= 1 and abs(m_max - spec_max) <= 1:
+            m_min = m_max = 0
+        elif (
+            b_map.get((57, 0), 0) == 0
+            and p_frames == 40
+            and abs(p_rmin - spec_min) <= 1
+            and abs(p_rmax - spec_max) <= 1
+        ):
+            p_rmin = p_rmax = p_frames = 0
+        elif (
+            b_map
+            and abs((f_min - b_map.get((48, 0), 0)) - spec_min) <= 1
+            and abs((f_max - b_map.get((49, 0), 0)) - spec_max) <= 1
+            and (9 not in enchants or b_map.get((48, 0), 0) >= spec_min)
+        ):
+            f_min = max(0, f_min - spec_min)
+            f_max = max(0, f_max - spec_max)
+        elif (
+            b_map
+            and abs((l_min - b_map.get((50, 0), 0)) - spec_min) <= 1
+            and abs((l_max - b_map.get((51, 0), 0)) - spec_max) <= 1
+            and (17 not in enchants or b_map.get((50, 0), 0) >= spec_min)
+        ):
+            l_min = max(0, l_min - spec_min)
+            l_max = max(0, l_max - spec_max)
+        elif (
+            b_map
+            and abs((c_min - b_map.get((54, 0), 0)) - spec_min) <= 1
+            and abs((c_max - b_map.get((55, 0), 0)) - spec_max) <= 1
+            and (18 not in enchants or b_map.get((54, 0), 0) >= spec_min)
+        ):
+            c_min = max(0, c_min - spec_min)
+            c_max = max(0, c_max - spec_max)
+
+    if base_a1_max > 0:
+        if 9 in enchants and f_max <= 0:
+            f_min, f_max = ench_min, ench_max
+        if 17 in enchants and l_max <= 0:
+            l_min, l_max = ench_min, ench_max
+        if 18 in enchants and c_max <= 0:
+            c_min, c_max = ench_min, ench_max
+
+    p_total = p_sec = 0
     if (p_rmin > 0 or p_rmax > 0) and p_frames > 0:
         p_total = max(1, int(round(((p_rmin + p_rmax) / 2.0) * p_frames / 256.0)))
         p_sec = max(1, int(round(p_frames / 25.0)))
-
-    spec_min = spec_max = 0
-    if base_a1_max > 0:
-        is_champ_only = (f_type_flags & 0x04) != 0 and (f_type_flags & 0x0A) == 0
-        e_lo, e_hi = (33, 50) if is_champ_only else (66, 100)
-        if 9 in enchants and f_max <= 0:
-            f_min, f_max = max(1, (base_a1_min * e_lo) // 100), max(1, (base_a1_max * e_hi) // 100)
-        if 17 in enchants and l_max <= 0:
-            l_min, l_max = max(1, (base_a1_min * e_lo) // 100), max(1, (base_a1_max * e_hi) // 100)
-        if 18 in enchants and c_max <= 0:
-            c_min, c_max = max(1, (base_a1_min * e_lo) // 100), max(1, (base_a1_max * e_hi) // 100)
-        if 27 in enchants:
-            spec_min, spec_max = max(1, (base_a1_min * e_lo) // 100), max(1, (base_a1_max * e_hi) // 100)
 
     mem_ar = merged_m.get((19, 0), 0)
     ar_pct = merged_m.get((119, 0), 0)
@@ -4007,9 +4057,14 @@ def _extract_bound_demon_from_tables(
             f_type_flags=f_flags,
             enchants=enchants,
             merged_m=merged_m,
+            base_m=base_m,
             bind_demon_slvl=bind_demon_slvl,
         )
         final_ar_val = int(combat_dmg["attack_rating"]) or ar_val
+        base_ed_pct = base_m.get((25, 0), 0)
+        own_ed_pct = base_ed_pct if (0 < base_ed_pct < dmg_pct) else dmg_pct
+        smite_slvl = next((sk.skill_level for sk in m_skills if sk.skill_id == 97 and sk.skill_level > 0), 0)
+        smite_stun_f = min(250, 15 + 5 * (smite_slvl - 1)) if smite_slvl > 0 else 0
 
         rank = 0
         if has_bind_state:
@@ -4083,6 +4138,8 @@ def _extract_bound_demon_from_tables(
             spectral_hit_max=int(combat_dmg["spectral_hit_max"]),
             crushing_blow_pct=int(combat_dmg["crushing_blow_pct"]),
             crit_pct=int(combat_dmg["crit_pct"]),
+            own_damage_percent=own_ed_pct,
+            smite_stun_frames=smite_stun_f,
         )
         scored_candidates.append((rank, snap))
 
