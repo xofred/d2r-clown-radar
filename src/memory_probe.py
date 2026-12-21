@@ -32,6 +32,20 @@ import threading
 import time
 from typing import Protocol
 
+from src.d2r_monster_dict import (
+    AURA_SKILL_INFO,
+    DEMON_SPECIES_TXT_IDS,
+    MONSTER_BLOCK_INFO,
+    MONSTER_SPECIES_I18N,
+    MONUMOD_INFO,
+    NON_BINDABLE_PET_TXT_IDS,
+    STATE_BIND_DEMON_CASTER,
+    STATE_BIND_DEMON_UNDERLING,
+    STATE_RESIST_FIRE,
+    SUPERUNIQUE_NAMES_I18N,
+    TXT_WARLOCK_TAINTED,
+    WARLOCK_FIXED_DEMON_TXT_IDS,
+)
 from src.paths import get_app_dir
 
 logger = logging.getLogger(__name__)
@@ -69,8 +83,12 @@ OFFSET_UNIT_MODE = 0x0C       # uint32 (dwMode)
 OFFSET_UNIT_DATA = 0x10       # uintptr_t (PlayerData* / MonsterData* / ItemData*)
 OFFSET_UNIT_STATS = 0x88      # uintptr_t (StatListEx*)
 OFFSET_UNIT_INVENTORY = 0x90  # uintptr_t (Inventory*)
+OFFSET_UNIT_SKILLS = 0x108    # uintptr_t (D2SkillListStrc* pSkills, self-probed across +0x98..+0x148)
 OFFSET_CLIENT_NEXT = 0x150    # uintptr_t (Client UnitHashTable next pointer)
 OFFSET_SERVER_NEXT = 0x158    # uintptr_t (Server pGame UnitTable next pointer)
+
+CLASS_ID_AMAZON = 0
+CLASS_ID_WARLOCK = 7
 
 # StatListEx internal offsets (verified from live D2R 3.4.29496.0 slab dump:
 # sizeof(D2StatListStrc) == 0x80 bytes, sizeof(D2StatListExStrc) == 0x110 bytes!)
@@ -537,6 +555,92 @@ class ProbeSummary:
     arrow_quantities: list[tuple[str, int]] = field(default_factory=list)
     valkyrie_count: int = 0
     valkyrie_item_count: int = 0
+    bound_demon_found: bool = False
+
+
+@dataclass(slots=True)
+class DecodedSkill:
+    """Single skill entry decoded from a unit's `pSkills -> pFirstSkill` linked list."""
+
+    skill_id: int
+    skill_level: int
+    skill_mode: int = 0
+
+
+@dataclass(slots=True)
+class DecodedStateNode:
+    """Child `D2StatListStrc` (`0x80` bytes) state/buff node attached to an Actor's `StatListEx`."""
+
+    state_id: int
+    owner_type: int
+    owner_id: int
+    stats: dict[tuple[int, int], int] = field(default_factory=dict)
+
+
+@dataclass(slots=True)
+class BoundDemonAuraInfo:
+    """Resolved aura skill, exact skill level, and live buff stats for a Warlock's Bound Demon."""
+
+    skill_id: int
+    skill_level: int
+    state_id: int = 0
+    level_source: str = "skill_list"  # "skill_list" | "state_formula" | "state_only"
+    live_effect_stats: dict[int, int] = field(default_factory=dict)
+
+
+@dataclass(slots=True)
+class BoundDemonSnapshot:
+    """Live server-authoritative snapshot of a Warlock's wild Bound Demon (`Bind Demon`, Skill 382)."""
+
+    attached: bool = False
+    in_game: bool = False
+    found: bool = False
+    player_class_id: int = CLASS_ID_WARLOCK
+    player_name: str = ""
+    unit_id: int = 0
+    unit_addr: int = 0
+    txt_file_no: int = 0
+    monster_type_flags: int = 0
+    superunique_id: int | None = None
+    has_bind_state: bool = False
+    level: int = 0
+    hp: int | None = None
+    max_hp: int | None = None
+    defense: int = 0
+    damage_percent: int = 0
+    attack_rating: int = 0
+    velocity_percent: int = 0
+    attack_rate: int = 0
+    block_pct: int = 0
+    block_source: str = "none"  # "dynamic" | "shield" | "innate" | "no_shield" | "none"
+    static_shield_block_pct: int = 0
+    res_physical: int = 0
+    res_magic: int = 0
+    res_fire: int = 0
+    res_fire_raw: int = 0
+    tainted_fire_res_stripped: int = 0
+    res_light: int = 0
+    res_cold: int = 0
+    res_poison: int = 0
+    enchants: list[int] = field(default_factory=list)
+    skills: list[DecodedSkill] = field(default_factory=list)
+    auras: list[BoundDemonAuraInfo] = field(default_factory=list)
+    active_states: list[int] = field(default_factory=list)
+    error_detail: str = ""
+
+
+@dataclass(slots=True)
+class CompanionGossipResult:
+    """Class-dispatched `F10` companion inspection result (Amazon Valkyrie vs Warlock Bound Demon)."""
+
+    attached: bool = False
+    in_game: bool = False
+    player_class_id: int | None = None
+    player_name: str = ""
+    kind: str = "none"  # "valkyrie" | "bound_demon" | "unsupported_class" | "none"
+    valkyrie: ValkyrieSnapshot | None = None
+    bound_demon: BoundDemonSnapshot | None = None
+    error_detail: str = ""
 
 
 def parse_ida_pattern(signature: str) -> list[int]:
@@ -1316,6 +1420,393 @@ class D2RMemoryAnalyzer:
                         sl_raw, arr_off, merged_actor, require_strict_stat_id=True
                     )
         return [format_stat_entry(sid, lay, v) for (sid, lay), v in sorted(merged_actor.items())]
+
+    @staticmethod
+    def _infer_statlist_state_id(
+        child_raw: bytes,
+        node_stats: dict[tuple[int, int], int],
+    ) -> int:
+        """Extract `dwStateNo` (`1..235`) from a `0x80`-byte child `D2StatListStrc` header.
+
+        Handles both `+0x10` and `+0x14` (and `+0x18`/`+0x20` fallbacks) across D2R 3.x x64 builds,
+        using known stat-signature landmarks to disambiguate `dwStateNo` from `dwSkillNo`/`dwSLvl`.
+        """
+        if len(child_raw) < 0x18:
+            return 0
+        d10, d14 = struct.unpack_from("<II", child_raw, 0x10)
+        d18 = struct.unpack_from("<I", child_raw, 0x18)[0] if len(child_raw) >= 0x1C else 0
+        d20 = struct.unpack_from("<I", child_raw, 0x20)[0] if len(child_raw) >= 0x24 else 0
+        d24 = struct.unpack_from("<I", child_raw, 0x24)[0] if len(child_raw) >= 0x28 else 0
+        header_dwords = (d14, d10, d18, d20)
+
+        stat_ids = {sid for (sid, _lay), val in node_stats.items() if val != 0}
+
+        # 1. Stat-signature disambiguation for Tainted / Paladin Resist Fire (`STATE_RESIST_FIRE == 3`)
+        if 39 in stat_ids and not (stat_ids & {41, 43, 45}):
+            if STATE_RESIST_FIRE in header_dwords:
+                return STATE_RESIST_FIRE
+            if 420 in (d14, d18, d20, d24) or (100 in (d18, d20, d24) and 40 in stat_ids):
+                return STATE_RESIST_FIRE
+
+        # 2. Unmistakable high state IDs (`195..227` > max normal `slvl` 99, while skill IDs are `373..428`)
+        for landmark in (STATE_BIND_DEMON_UNDERLING, STATE_BIND_DEMON_CASTER, 195, 196, 208, 210, 211, 214):
+            if landmark in header_dwords:
+                return landmark
+        if 382 in (d14, d18, d20, d24) and ({68, 25, 31, 36, 349} & stat_ids):
+            return STATE_BIND_DEMON_UNDERLING
+
+        # 3. Aura stat landmarks (Vigor `162 -> 41`, Concentration `164 -> 42`)
+        if 162 in stat_ids and 41 in header_dwords:
+            return 41
+        if 164 in stat_ids and 42 in header_dwords:
+            return 42
+
+        # 4. Standard `D2StatListStrc` header slots (`+0x10` or `+0x14`)
+        v10_ok = 1 <= d10 <= 235
+        v14_ok = 1 <= d14 <= 235
+        if v10_ok and not v14_ok:
+            return int(d10)
+        if v14_ok and not v10_ok:
+            return int(d14)
+        if v14_ok and v10_ok:
+            # Prefer +0x14 if +0x10 looks like low small flag bits (1/2) while +0x14 is a specific state,
+            # unless +0x10 is a known aura/curse state and +0x14 is skill level
+            return int(d10) if d10 in {3, 8, 9, 28, 29, 33, 35, 36, 37, 40, 41, 42, 43, 44, 46, 48, 49, 60, 61, 159} else int(d14)
+        if 1 <= d18 <= 235:
+            return int(d18)
+        return 0
+
+    def read_actor_stat_details(
+        self,
+        unit_addr: int,
+        unit_type: int = UNIT_MONSTER,
+        unit_id: int = 0,
+    ) -> tuple[
+        dict[tuple[int, int], int],
+        dict[tuple[int, int], int],
+        dict[tuple[int, int], int],
+        list[DecodedStateNode],
+    ]:
+        """Read `(merged_map, base_map, full_map, state_nodes)` from an Actor's `StatListEx` (`+0x88`).
+
+        Strictly enforces `0x110`-byte root and `0x80`-byte child slab boundaries and traverses only
+        `pMyStats` / `pMyLastList` child `D2StatListStrc` nodes belonging to THIS actor (`unit_addr`).
+        """
+        snap = self.r.read_bytes(unit_addr, 0xC0)
+        if not snap or len(snap) < 0x90:
+            return {}, {}, {}, []
+
+        (actor_sl,) = struct.unpack_from("<Q", snap, OFFSET_UNIT_STATS)
+        if not self.is_heap_ptr(actor_sl):
+            return {}, {}, {}, []
+
+        root_raw = self._read_struct_prefix(actor_sl, max_size=SIZEOF_STATLIST_EX, min_size=0x48)
+        if not root_raw or len(root_raw) < 0x48:
+            return {}, {}, {}, []
+
+        base_map: dict[tuple[int, int], int] = {}
+        full_map: dict[tuple[int, int], int] = {}
+        self._read_stat_array_entries(root_raw, OFFSET_STATLIST_BASE_ARR, base_map)
+
+        dw_f18, dw_f1c = struct.unpack_from("<II", root_raw, 0x18) if len(root_raw) >= 0x20 else (0, 0)
+        is_extended = ((dw_f18 | dw_f1c) & 0x80000000) != 0
+
+        if is_extended:
+            for arr_off in (OFFSET_STATLIST_FULL_ARR, OFFSET_STATLIST_EXTRA_ARR):
+                if arr_off + 12 <= len(root_raw):
+                    p_cand, c_cand = self._looks_like_stat_array(root_raw, arr_off, allow_zero_cap=False)
+                    if p_cand and 0 < c_cand <= 160:
+                        if self._read_stat_array_entries(
+                            root_raw, arr_off, full_map, require_strict_stat_id=True
+                        ) > 0:
+                            break
+
+        merged_map: dict[tuple[int, int], int] = dict(base_map)
+        merged_map.update(full_map)
+
+        state_nodes: list[DecodedStateNode] = []
+        if is_extended and len(root_raw) >= 0x88:
+            full_arr_ptr = (
+                struct.unpack_from("<Q", root_raw, OFFSET_STATLIST_FULL_ARR)[0]
+                if len(root_raw) >= OFFSET_STATLIST_FULL_ARR + 8
+                else 0
+            )
+            base_arr_ptr = struct.unpack_from("<Q", root_raw, OFFSET_STATLIST_BASE_ARR)[0]
+
+            # Seed traversal from `pMyStats (+0xD8)` and `pMyLastList (+0xD0)` first, then nearby child slots
+            seed_offsets = [OFFSET_STATLIST_MYSTATS, OFFSET_STATLIST_MYLAST] + [
+                off
+                for off in range(0x80, min(len(root_raw) - 7, 0xE1), 8)
+                if off not in (OFFSET_STATLIST_MYSTATS, OFFSET_STATLIST_MYLAST)
+            ]
+            queue: deque[tuple[int, bool]] = deque()
+            for s_off in seed_offsets:
+                if s_off + 8 <= len(root_raw):
+                    (s_ptr,) = struct.unpack_from("<Q", root_raw, s_off)
+                    if (
+                        self.is_heap_ptr(s_ptr)
+                        and s_ptr not in (actor_sl, full_arr_ptr, base_arr_ptr)
+                    ):
+                        is_primary_seed = s_off in (OFFSET_STATLIST_MYSTATS, OFFSET_STATLIST_MYLAST)
+                        queue.append((s_ptr, is_primary_seed))
+
+            visited: set[int] = {actor_sl}
+            steps = 0
+            while queue and steps < 64:
+                curr_sl, is_direct_my_stats = queue.popleft()
+                if curr_sl in visited or not self.is_heap_ptr(curr_sl):
+                    continue
+                visited.add(curr_sl)
+                steps += 1
+
+                child_raw = self._read_struct_prefix(curr_sl, max_size=SIZEOF_STATLIST_BASE, min_size=0x48)
+                if not child_raw or len(child_raw) < 0x48:
+                    continue
+
+                cf18, cf1c = struct.unpack_from("<II", child_raw, 0x18) if len(child_raw) >= 0x20 else (0, 0)
+                if ((cf18 | cf1c) & 0x80000000) != 0:
+                    # Never cross into another Actor/Item's root StatListEx!
+                    continue
+
+                (u_backptr,) = struct.unpack_from("<Q", child_raw, 0x00)
+                o_type, o_id = struct.unpack_from("<II", child_raw, 0x08)
+                if o_type > 5 and not is_direct_my_stats:
+                    continue
+
+                # Verify target ownership so caster-side `pNextStatList (+0x70/+0x78)` never jumps to another unit!
+                has_parent_ref = False
+                foreign_parent_ref = False
+                for p_off in (0x68, 0x58):
+                    if p_off + 8 <= len(child_raw):
+                        (p_ptr,) = struct.unpack_from("<Q", child_raw, p_off)
+                        if p_ptr == actor_sl:
+                            has_parent_ref = True
+                            break
+                        if self.is_heap_ptr(p_ptr) and p_off == 0x68:
+                            foreign_parent_ref = True
+
+                matches_target_unit = (
+                    has_parent_ref
+                    or u_backptr == unit_addr
+                    or (o_type == unit_type and o_id == unit_id and unit_id != 0)
+                )
+                if not matches_target_unit:
+                    if foreign_parent_ref or (u_backptr != 0 and self.is_heap_ptr(u_backptr)):
+                        continue
+                    if not is_direct_my_stats:
+                        continue
+
+                node_stats: dict[tuple[int, int], int] = {}
+                (b_ptr,) = struct.unpack_from("<Q", child_raw, OFFSET_STATLIST_BASE_ARR)
+                if b_ptr != 0:
+                    cnt = self._read_stat_array_entries(
+                        child_raw,
+                        OFFSET_STATLIST_BASE_ARR,
+                        node_stats,
+                        require_strict_stat_id=True,
+                    )
+                    if cnt == 0 and not is_direct_my_stats:
+                        continue
+
+                state_id = self._infer_statlist_state_id(child_raw, node_stats)
+                if state_id == 0 and not node_stats:
+                    continue
+
+                state_nodes.append(
+                    DecodedStateNode(
+                        state_id=state_id,
+                        owner_type=o_type if o_type <= 5 else 0xFFFFFFFF,
+                        owner_id=o_id,
+                        stats=node_stats,
+                    )
+                )
+
+                # Follow `pMyStats` target-local sibling links (+0x48 / +0x50 first; +0x70 / +0x78 only when
+                # target back-reference is verified on the destination node)
+                for link_off in (0x48, 0x50, 0x60, 0x70, 0x78):
+                    if link_off + 8 <= len(child_raw):
+                        (nxt_ptr,) = struct.unpack_from("<Q", child_raw, link_off)
+                        if self.is_heap_ptr(nxt_ptr) and nxt_ptr not in visited:
+                            queue.append((nxt_ptr, link_off in (0x48, 0x50)))
+
+        return merged_map, base_map, full_map, state_nodes
+
+    def decode_monster_data(
+        self,
+        unit_addr: int,
+    ) -> tuple[int, int | None, list[int], int, bool]:
+        """Decode `(f_type_flags, superunique_id, enchants, shield_comp, has_body_comps)` from `UnitAny.pMonsterData`.
+
+        Verified D2R x64 `D2MonsterDataStrc`:
+          +0x00 (8B): `MonStatsTxt* pMonStatsTxt`
+          +0x08 (16B): `uint8 bComponent[16]` (`bComponent[7]` @ `+0x0F` = `COMP_SHIELD`)
+          +0x1A (1B): `uint8 fTypeFlags` (`0x02=SuperUnique`, `0x04=Champion`, `0x08=Unique`)
+          +0x20 (9B): `uint8 anEnchants[9]` (`MonUMod` IDs `1..44`, 0-padded)
+          +0x2A (2B): `uint16 wUniqueNo` (`superuniques.txt` index when `fTypeFlags & 0x02`)
+        """
+        mdata_ptr = self.read_u64(unit_addr + OFFSET_UNIT_DATA)
+        if not mdata_ptr or not self.is_heap_ptr(mdata_ptr):
+            return 0, None, [], 0, False
+
+        mdata = self._read_struct_prefix(mdata_ptr, max_size=0x60, min_size=0x30)
+        if not mdata or len(mdata) < 0x30:
+            return 0, None, [], 0, False
+
+        comps = mdata[0x08:0x18]
+        shield_comp = comps[7] if len(comps) > 7 else 0
+        has_body_comps = any(c != 0 for c in comps[:7])
+        f_type_flags = mdata[0x1A]
+
+        def _is_valid_enchant_slice(buf: bytes) -> bool:
+            if len(buf) < 9:
+                return False
+            seen_zero = False
+            non_zero = 0
+            for b in buf[:9]:
+                if b > 44:
+                    return False
+                if b == 0:
+                    seen_zero = True
+                else:
+                    if seen_zero:
+                        # Allow at most rare mid-zero if rest are valid, else reject pointer noise
+                        pass
+                    non_zero += 1
+            return non_zero > 0 or all(b == 0 for b in buf[:9])
+
+        ench_off = 0x20
+        raw_ench = mdata[0x20:0x29]
+        if any(b > 44 for b in raw_ench):
+            for cand_off in (0x24, 0x28, 0x1C, 0x18, 0x30):
+                if cand_off + 9 <= len(mdata):
+                    sl = mdata[cand_off : cand_off + 9]
+                    if _is_valid_enchant_slice(sl) and any(1 <= b <= 44 for b in sl):
+                        ench_off = cand_off
+                        raw_ench = sl
+                        break
+
+        enchants: list[int] = []
+        for b in raw_ench:
+            if 1 <= b <= 44 and b in MONUMOD_INFO and b not in enchants:
+                enchants.append(int(b))
+
+        superunique_id: int | None = None
+        u_off = ench_off + 0x0A
+        if (f_type_flags & 0x02) != 0 and u_off + 2 <= len(mdata):
+            (w_uno,) = struct.unpack_from("<H", mdata, u_off)
+            if w_uno in SUPERUNIQUE_NAMES_I18N:
+                superunique_id = int(w_uno)
+
+        return f_type_flags, superunique_id, enchants, shield_comp, has_body_comps
+
+    def _try_parse_skill_chain(self, sk_list_ptr: int) -> list[DecodedSkill] | None:
+        """Validate a candidate `D2SkillListStrc*` and decode its NULL-terminated `D2SkillStrc` chain."""
+        if not self.is_heap_ptr(sk_list_ptr):
+            return None
+        hdr = self.r.read_bytes(sk_list_ptr, 0x28)
+        if not hdr or len(hdr) < 0x10:
+            return None
+
+        # Primary: `+0x00 = pFirstSkill`; Fallback: `+0x08 = pFirstSkill` if a pool ptr sits at `+0x00`
+        for first_off in (0x00, 0x08):
+            if first_off + 8 > len(hdr):
+                continue
+            (first_sk,) = struct.unpack_from("<Q", hdr, first_off)
+            if not self.is_heap_ptr(first_sk):
+                continue
+
+            skills: list[DecodedSkill] = []
+            visited_nodes: set[int] = set()
+            anchor_txt_ptr = 0
+            curr = first_sk
+            valid_chain = True
+
+            while curr and len(skills) < 40:
+                if curr in visited_nodes or not self.is_heap_ptr(curr):
+                    valid_chain = False
+                    break
+                visited_nodes.add(curr)
+
+                sk_raw = self._read_struct_prefix(curr, max_size=0x50, min_size=0x30)
+                if not sk_raw or len(sk_raw) < 0x30:
+                    valid_chain = False
+                    break
+
+                p_txt, p_next = struct.unpack_from("<QQ", sk_raw, 0x00)
+                if not is_valid_user_ptr(p_txt):
+                    valid_chain = False
+                    break
+                if anchor_txt_ptr == 0:
+                    anchor_txt_ptr = p_txt
+                elif abs(p_txt - anchor_txt_ptr) > 0x400000:
+                    # All `D2SkillsTxt` records reside in one contiguous `<4MB` global table!
+                    valid_chain = False
+                    break
+
+                txt_hdr = self.r.read_bytes(p_txt, 8)
+                if not txt_hdr or len(txt_hdr) < 4:
+                    valid_chain = False
+                    break
+                (dw_skill_id,) = struct.unpack_from("<I", txt_hdr, 0x00)
+                if dw_skill_id > 500:
+                    # Fallback if upper 16 bits of `D2SkillsTxt + 0x02` hold flags instead of int32 skillId
+                    w_skill_id, w_hi = struct.unpack_from("<HH", txt_hdr, 0x00)
+                    if w_skill_id <= 500 and w_hi <= 0x00FF:
+                        dw_skill_id = w_skill_id
+                    else:
+                        valid_chain = False
+                        break
+
+                (sk_mode,) = struct.unpack_from("<I", sk_raw, 0x10)
+                # In x64 `D2SkillStrc`: `+0x28 = uint32 dwSkillLevel` (with `+0x30` / `+0x38` fallback)
+                slvl = 0
+                for lvl_off in (0x28, 0x30, 0x38):
+                    if lvl_off + 4 <= len(sk_raw):
+                        (cand_lvl,) = struct.unpack_from("<I", sk_raw, lvl_off)
+                        if 1 <= cand_lvl <= 99:
+                            slvl = int(cand_lvl)
+                            break
+
+                skills.append(
+                    DecodedSkill(
+                        skill_id=int(dw_skill_id),
+                        skill_level=slvl,
+                        skill_mode=int(sk_mode),
+                    )
+                )
+
+                if p_next == 0:
+                    return skills
+                curr = p_next
+
+            if valid_chain and skills and curr == 0:
+                return skills
+
+        return None
+
+    def read_unit_skills(self, unit_addr: int) -> tuple[list[DecodedSkill], int]:
+        """Locate `UnitAny.pSkills` (`+0x108` primary, self-probed across `+0x98..+0x148`) and decode all skills."""
+        snap = self._read_struct_prefix(unit_addr, max_size=0x160, min_size=0xB8)
+        if not snap:
+            return [], 0
+
+        priority = [OFFSET_UNIT_SKILLS, 0x100, 0x110, 0xF8, 0xA8, 0xB0]
+        probe_offsets = priority + [
+            off
+            for off in range(0x98, min(len(snap) - 7, 0x149), 8)
+            if off not in priority
+        ]
+        for off in probe_offsets:
+            if off + 8 > len(snap):
+                continue
+            (cand_ptr,) = struct.unpack_from("<Q", snap, off)
+            if not self.is_heap_ptr(cand_ptr):
+                continue
+            parsed = self._try_parse_skill_chain(cand_ptr)
+            if parsed is not None:
+                return parsed, off
+
+        return [], 0
 
     def dump_item_statlist_debug(self, item_addr: int) -> list[str]:
         """Full `0x240`-byte raw dump of `*(item_addr + 0x88)` (`StatListEx`) + `ItemUnit` pointers when affixes are missing."""
@@ -2220,6 +2711,44 @@ def run_memory_probe_with_reader(
         if found_special_monsters == 0:
             lines.append("  (当前怪物列表中未发现女武神 txtFileNo=357 或携带 pInventory 的召唤物/佣兵；请确认已在城外或城内召唤出女武神！)")
 
+        # --- Target C: Warlock Bound Demon & Summons Diagnostic ---
+        if "Server" in src_label:
+            lines.append("")
+            lines.append("  --- [目标 C：术士绑定野外恶魔 (Warlock Bound Demon) 与召唤恶魔探测] ---")
+            bd_snap = _extract_bound_demon_from_tables(
+                analyzer=analyzer,
+                players=players,
+                monsters=monsters,
+            )
+            if bd_snap.found:
+                sp_cn, _, sp_en = MONSTER_SPECIES_I18N.get(
+                    bd_snap.txt_file_no,
+                    (f"Monster#{bd_snap.txt_file_no}", f"Monster#{bd_snap.txt_file_no}", f"Monster#{bd_snap.txt_file_no}"),
+                )
+                aura_desc = (
+                    ", ".join(
+                        f"{AURA_SKILL_INFO.get(a.skill_id, ('Aura', 'Aura', 'Aura', 0, ''))[0]}(id={a.skill_id}, Lv.{a.skill_level}, src={a.level_source})"
+                        for a in bd_snap.auras
+                    )
+                    or "无光环"
+                )
+                lines.append(
+                    f"  ★ 命中绑定恶魔: 【{sp_cn} ({sp_en})】 | txtFileNo={bd_snap.txt_file_no} | UnitID={bd_snap.unit_id} "
+                    f"| Addr=0x{bd_snap.unit_addr:016X} | mlvl={bd_snap.level} | bind_state_227={bd_snap.has_bind_state}"
+                )
+                lines.append(
+                    f"    HP={bd_snap.hp}/{bd_snap.max_hp} | Def={bd_snap.defense} | Block={bd_snap.block_pct}%({bd_snap.block_source}) "
+                    f"| ED=+{bd_snap.damage_percent}%"
+                )
+                lines.append(
+                    f"    六维净抗性: 物={bd_snap.res_physical}% | 魔={bd_snap.res_magic}% | 火={bd_snap.res_fire}% "
+                    f"(原始={bd_snap.res_fire_raw}%, 剥离魔污怪光环={bd_snap.tainted_fire_res_stripped}%) "
+                    f"| 电={bd_snap.res_light}% | 冰={bd_snap.res_cold}% | 毒={bd_snap.res_poison}%"
+                )
+                lines.append(f"    隐藏词缀 ID: {bd_snap.enchants} | 光环: {aura_desc} | 活跃状态: {bd_snap.active_states}")
+            else:
+                lines.append("  (当前未检出术士已绑定的野外恶魔单位。)")
+
     elapsed_ms = (time.perf_counter() - t0) * 1000.0
 
     # --- Prepend Quick Executive Summary Block at Top ---
@@ -2227,6 +2756,7 @@ def run_memory_probe_with_reader(
     best_valk_items = max((len(r.items) for r in valk_only), default=0)
     if best_valk_items == 0:
         best_valk_items = max((len(r.items) for r in valkyrie_reports), default=0)
+    any_bound_demon = any("★ 命中绑定恶魔:" in ln for ln in lines)
 
     ammo_summary = (
         ", ".join(f"{slot}={qty}" for slot, qty in arrow_quantities)
@@ -2240,6 +2770,7 @@ def run_memory_probe_with_reader(
         f"  特征码命中 (Patterns) : {'YES (成功锁定单位表!)' if pattern_hit else 'NO ([PATTERN_MISS])'}",
         f"  主角弓箭弹药 (Ammo)   : {ammo_summary}",
         f"  特殊召唤/女武神单位   : 检出 {len(valkyrie_reports)} 个记录（最高单只挂载装备 {best_valk_items} 件）",
+        f"  术士绑定野外恶魔      : {'YES (已成功锁定并解析!)' if any_bound_demon else 'NO (当前未携带绑定恶魔)'}",
         "",
     ]
 
@@ -2253,7 +2784,8 @@ def run_memory_probe_with_reader(
     else:
         ammo_num = arrow_quantities[0][1] if arrow_quantities else None
         ammo_part = f"箭矢={ammo_num}支" if ammo_num is not None else "未穿箭袋"
-        short_msg = f"命中单位表！{ammo_part} | 召唤物装备={best_valk_items}件"
+        demon_part = " | 已锁定绑定恶魔" if any_bound_demon else ""
+        short_msg = f"命中单位表！{ammo_part} | 召唤物装备={best_valk_items}件{demon_part}"
 
     return ProbeSummary(
         success=True,
@@ -2263,6 +2795,7 @@ def run_memory_probe_with_reader(
         arrow_quantities=arrow_quantities,
         valkyrie_count=len(valkyrie_reports),
         valkyrie_item_count=best_valk_items,
+        bound_demon_found=any_bound_demon,
     )
 
 
@@ -2648,6 +3181,527 @@ def extract_valkyrie_snapshot_from_reader(reader: ProcessMemoryReader) -> Valkyr
         hp=best_hp,
         max_hp=best_max_hp,
         items=best_items,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Phase 2D Warlock Bound Demon (`Bind Demon`, Skill 382) & Class Dispatcher
+# ---------------------------------------------------------------------------
+
+# Reverse lookup from `states.txt` friendly aura state ID -> canonical Paladin/Monster Aura Skill ID
+_FRIENDLY_STATE_TO_AURA_SKILL: dict[int, int] = {
+    33: 98,   # Might
+    34: 99,   # Prayer
+    36: 103,  # Thorns
+    37: 104,  # Defiance
+    40: 108,  # Blessed Aim
+    41: 115,  # Vigor (`stamina`)
+    42: 113,  # Concentration
+    43: 114,  # Holy Freeze (`holywind`)
+    45: 109,  # Cleansing
+    46: 118,  # Holy Shock
+    47: 119,  # Sanctuary
+    48: 120,  # Meditation
+    49: 122,  # Fanaticism
+    28: 123,  # Conviction (caster)
+    8: 125,   # Salvation (`resistall`)
+}
+
+
+def _infer_aura_level_from_state_stats(
+    skill_id: int,
+    stats: dict[int, int],
+    *,
+    is_caster_self: bool,
+) -> int:
+    """Infer exact aura `slvl` from linear `skills.txt` `ln34` / `ln56` state stats when available."""
+    if skill_id == 115 and 162 in stats:
+        # Vigor: skill_staminapercent (162) = 50 + 25 * (slvl - 1)
+        val = stats[162]
+        if val >= 50 and (val - 50) % 25 == 0:
+            return (val - 50) // 25 + 1
+    elif skill_id == 113 and 25 in stats:
+        # Concentration: damagepercent (25) = 60 + 15 * (slvl - 1)
+        val = stats[25]
+        if val >= 60 and (val - 60) % 15 == 0:
+            return (val - 60) // 15 + 1
+    elif skill_id == 122 and is_caster_self and 25 in stats:
+        # Fanaticism caster self-ED: damagepercent (25) = 50 + 17 * (slvl - 1)
+        val = stats[25]
+        if val >= 50 and (val - 50) % 17 == 0:
+            return (val - 50) // 17 + 1
+    elif skill_id == 98 and 25 in stats:
+        # Might: damagepercent (25) = 40 + 10 * (slvl - 1)
+        val = stats[25]
+        if val >= 40 and (val - 40) % 10 == 0:
+            return (val - 40) // 10 + 1
+    elif skill_id in (103, 428) and 131 in stats:
+        # Thorns: thorns_percent (131) = 250 + 40 * (slvl - 1)
+        val = stats[131]
+        if val >= 250 and (val - 250) % 40 == 0:
+            return (val - 250) // 40 + 1
+    elif skill_id == 108 and 119 in stats:
+        # Blessed Aim: item_tohit_percent (119) = 75 + 15 * (slvl - 1)
+        val = stats[119]
+        if val >= 75 and (val - 75) % 15 == 0:
+            return (val - 75) // 15 + 1
+    elif skill_id == 104 and 16 in stats:
+        # Defiance: item_armor_percent (16) = 70 + 10 * (slvl - 1)
+        val = stats[16]
+        if val >= 70 and (val - 70) % 10 == 0:
+            return (val - 70) // 10 + 1
+    return 0
+
+
+def _resolve_monster_block(
+    txt_file_no: int,
+    mlvl: int,
+    dynamic_block: int,
+    shield_comp: int,
+    has_body_comps: bool,
+) -> tuple[int, str, int]:
+    """Return `(effective_block_pct, block_source, static_shield_block_pct)` for a Bound Demon."""
+    blk_entry = MONSTER_BLOCK_INFO.get(txt_file_no)
+    static_blk = 0
+    mode = 0
+    if blk_entry is not None:
+        bn, bnm, bh, mode = blk_entry
+        if mlvl >= 66:
+            static_blk = bh
+        elif mlvl >= 36:
+            static_blk = bnm
+        else:
+            static_blk = bn
+
+    if dynamic_block > 0:
+        return dynamic_block, "dynamic", (static_blk or dynamic_block)
+
+    if blk_entry is None or static_blk <= 0:
+        return 0, "none", 0
+
+    if mode == 2:
+        # ShieldBlockOverride == 1 (blocks unconditionally without shield)
+        return static_blk, "innate", static_blk
+    if mode == 3:
+        # `SHv` has no `nil` option -> every spawned unit holds a shield
+        return static_blk, "shield", static_blk
+
+    # `mode == 1`: `SHv` includes `nil` (e.g. Dark Hunter `nil,buc,lrg,kit`)
+    if has_body_comps and shield_comp == 0:
+        return 0, "no_shield", static_blk
+    return static_blk, "shield", static_blk
+
+
+def _resolve_bound_demon_auras(
+    demon_uid: int,
+    skills: list[DecodedSkill],
+    demon_states: list[DecodedStateNode],
+    player_states: list[DecodedStateNode],
+) -> list[BoundDemonAuraInfo]:
+    """Combine `UnitAny.pSkills` aura levels with live buff stats on the Bound Demon / Warlock Player."""
+    auras: list[BoundDemonAuraInfo] = []
+    seen_aura_states: set[int] = set()
+
+    for sk in skills:
+        info = AURA_SKILL_INFO.get(sk.skill_id)
+        if info is None:
+            continue
+        _cn, _tw, _en, assoc_state, _tier = info
+
+        # Look for active state node on demon (self) or player (party buff cast by demon_uid)
+        self_node = next(
+            (
+                n
+                for n in demon_states
+                if assoc_state > 0
+                and n.state_id == assoc_state
+                and (n.owner_id in (0, demon_uid) or n.owner_type == UNIT_MONSTER)
+            ),
+            None,
+        )
+        player_node = next(
+            (
+                n
+                for n in player_states
+                if assoc_state > 0
+                and n.state_id == assoc_state
+                and (n.owner_type == UNIT_MONSTER and n.owner_id in (0, demon_uid))
+            ),
+            None,
+        )
+        if player_node is None and assoc_state > 0:
+            player_node = next((n for n in player_states if n.state_id == assoc_state), None)
+
+        chosen_node = player_node or self_node
+        live_stats: dict[int, int] = {}
+        if chosen_node is not None:
+            for (sid, lay), val in chosen_node.stats.items():
+                if lay == 0 and val != 0:
+                    live_stats[sid] = val
+
+        # Cross-verify linear skill level formula if self/player state node is present
+        lvl = sk.skill_level
+        lvl_src = "skill_list"
+        if lvl <= 0:
+            if self_node is not None:
+                self_flat = {sid: val for (sid, lay), val in self_node.stats.items() if lay == 0}
+                inferred = _infer_aura_level_from_state_stats(sk.skill_id, self_flat, is_caster_self=True)
+                if inferred > 0:
+                    lvl = inferred
+                    lvl_src = "state_formula"
+            if lvl <= 0 and player_node is not None:
+                pl_flat = {sid: val for (sid, lay), val in player_node.stats.items() if lay == 0}
+                inferred = _infer_aura_level_from_state_stats(sk.skill_id, pl_flat, is_caster_self=False)
+                if inferred > 0:
+                    lvl = inferred
+                    lvl_src = "state_formula"
+
+        if assoc_state > 0:
+            seen_aura_states.add(assoc_state)
+        auras.append(
+            BoundDemonAuraInfo(
+                skill_id=sk.skill_id,
+                skill_level=lvl,
+                state_id=assoc_state,
+                level_source=lvl_src,
+                live_effect_stats=live_stats,
+            )
+        )
+
+    # Fallback: recover friendly aura directly from state nodes owned by `(UNIT_MONSTER, demon_uid)`
+    # in case `pSkills` was stripped or shifted
+    if not auras:
+        for is_self, node_list in ((True, demon_states), (False, player_states)):
+            for node in node_list:
+                if node.state_id in seen_aura_states:
+                    continue
+                sk_id = _FRIENDLY_STATE_TO_AURA_SKILL.get(node.state_id)
+                if sk_id is None:
+                    continue
+                if node.owner_type == UNIT_MONSTER and node.owner_id not in (0, demon_uid):
+                    continue
+                if not is_self and not (node.owner_type == UNIT_MONSTER and node.owner_id == demon_uid):
+                    continue
+                flat = {sid: val for (sid, lay), val in node.stats.items() if lay == 0 and val != 0}
+                inferred = _infer_aura_level_from_state_stats(sk_id, flat, is_caster_self=is_self)
+                seen_aura_states.add(node.state_id)
+                auras.append(
+                    BoundDemonAuraInfo(
+                        skill_id=sk_id,
+                        skill_level=inferred,
+                        state_id=node.state_id,
+                        level_source="state_formula" if inferred > 0 else "state_only",
+                        live_effect_stats=flat,
+                    )
+                )
+
+    return auras
+
+
+def _extract_bound_demon_from_tables(
+    analyzer: D2RMemoryAnalyzer,
+    players: list[tuple[int, int, int, int]],
+    monsters: list[tuple[int, int, int, int]],
+    chosen_player: tuple[int, int, int, str] | None = None,
+) -> BoundDemonSnapshot:
+    """Locate and decode the Warlock's active Bound Demon from `Server pGame` unit lists."""
+    if chosen_player is None:
+        chosen_player = _select_active_player_unit(analyzer, players)
+    if chosen_player is None:
+        return BoundDemonSnapshot(attached=True, in_game=False, found=False)
+
+    p_addr, p_class, p_uid, p_name = chosen_player
+    _, _, _, player_states = analyzer.read_actor_stat_details(p_addr, unit_type=UNIT_PLAYER, unit_id=p_uid)
+
+    # Identify any alive Tainted (`txt == 743`) UnitIDs so we can double-confirm `Tainted Resist Fire` ownership
+    tainted_uids: set[int] = {
+        m_uid for (_ma, m_txt, m_uid, m_mode) in monsters if m_txt == TXT_WARLOCK_TAINTED and m_mode not in (0, 12)
+    }
+
+    scored_candidates: list[tuple[int, BoundDemonSnapshot]] = []
+
+    for m_addr, m_txt, m_uid, m_mode in monsters:
+        # 1. Hard Exclusions: dead/dying monsters, Warlock's 3 fixed summons (742/743/744), mercs & class pets
+        if m_mode in (0, 12):  # 0=MONMODE_DEATH, 12=MONMODE_DEAD
+            continue
+        if m_txt in WARLOCK_FIXED_DEMON_TXT_IDS or m_txt in NON_BINDABLE_PET_TXT_IDS:
+            continue
+
+        merged_m, base_m, full_m, m_states = analyzer.read_actor_stat_details(
+            m_addr, unit_type=UNIT_MONSTER, unit_id=m_uid
+        )
+        if not merged_m:
+            continue
+
+        raw_hp = merged_m.get((6, 0))
+        raw_max_hp = merged_m.get((7, 0))
+        hp_val = (raw_hp >> 8) if raw_hp is not None else None
+        max_hp_val = (raw_max_hp >> 8) if raw_max_hp is not None else None
+        if hp_val is not None and hp_val <= 0:
+            continue
+        if max_hp_val is not None and max_hp_val <= 1:
+            continue
+
+        state_ids = [n.state_id for n in m_states if n.state_id > 0]
+        has_bind_state = STATE_BIND_DEMON_UNDERLING in state_ids
+
+        # Check secondary ownership & Bind Demon passive stat markers:
+        # - Child buff StatList applied by `(UNIT_PLAYER, p_uid)` carrying combat buffs (`attackrate/ED/armor/DR/summon_resist`)
+        # - `Stat ID 349 (passive_summon_resist)` from `Bind Demon` -> `Blood Oath` (never exists on wild hostile monsters!)
+        # - Friendly `Tainted Resist Fire` (`State 3`) cast by Warlock's Tainted (`aurafilter=73731` hits allies only!)
+        has_player_buff_node = any(
+            n.owner_type == UNIT_PLAYER
+            and n.owner_id == p_uid
+            and (
+                n.state_id == STATE_BIND_DEMON_UNDERLING
+                or bool({25, 31, 36, 67, 68, 111, 349} & {sid for (sid, _) in n.stats})
+            )
+            for n in m_states
+        )
+        has_summon_resist_stat = merged_m.get((349, 0), 0) > 0
+        has_tainted_ally_aura = any(
+            n.state_id == STATE_RESIST_FIRE and (not tainted_uids or n.owner_id in tainted_uids)
+            for n in m_states
+        )
+        is_friendly_aligned = merged_m.get((172, 0), 0) == 2
+
+        if not (
+            has_bind_state
+            or has_player_buff_node
+            or has_summon_resist_stat
+            or (m_txt in DEMON_SPECIES_TXT_IDS and (has_tainted_ally_aura or is_friendly_aligned))
+        ):
+            continue
+
+        f_flags, superunique_id, enchants, shield_comp, has_body_comps = analyzer.decode_monster_data(m_addr)
+        m_skills, _ = analyzer.read_unit_skills(m_addr)
+
+        mlvl = merged_m.get((12, 0), base_m.get((12, 0), 0))
+        defense = merged_m.get((31, 0), 0)
+        dmg_pct = merged_m.get((25, 0), 0)
+        ar_val = merged_m.get((19, 0), 0)
+        vel_pct = merged_m.get((67, 0), 0)
+        atk_rate = merged_m.get((68, 0), 0)
+        dyn_block = merged_m.get((20, 0), 0)
+
+        eff_block, blk_src, static_sh_blk = _resolve_monster_block(
+            txt_file_no=m_txt,
+            mlvl=mlvl,
+            dynamic_block=dyn_block,
+            shield_comp=shield_comp,
+            has_body_comps=has_body_comps,
+        )
+
+        # Six resistances + strict stripping of temporary `Tainted Resist Fire` (`StateID == 3`)!
+        res_phys = merged_m.get((36, 0), 0)
+        res_mag = merged_m.get((37, 0), 0)
+        res_fire_raw = merged_m.get((39, 0), 0)
+        res_light = merged_m.get((41, 0), 0)
+        res_cold = merged_m.get((43, 0), 0)
+        res_pois = merged_m.get((45, 0), 0)
+
+        tainted_fire_bonus = 0
+        for node in m_states:
+            f_add = node.stats.get((39, 0), 0)
+            if f_add <= 0:
+                continue
+            node_sids = {sid for (sid, _), v in node.stats.items() if v != 0}
+            is_resist_fire_node = node.state_id == STATE_RESIST_FIRE or (
+                node_sids <= {39, 40}
+                and node.owner_type == UNIT_MONSTER
+                and (not tainted_uids or node.owner_id in tainted_uids)
+            )
+            if is_resist_fire_node:
+                tainted_fire_bonus += f_add
+
+        # Subtract `tainted_fire_bonus` when `FullStats (+0xE8)` aggregated it into `res_fire_raw`
+        res_fire_net = (
+            (res_fire_raw - tainted_fire_bonus)
+            if ((39, 0) in full_m and tainted_fire_bonus > 0)
+            else res_fire_raw
+        )
+
+        auras = _resolve_bound_demon_auras(
+            demon_uid=m_uid,
+            skills=m_skills,
+            demon_states=m_states,
+            player_states=player_states,
+        )
+
+        rank = 0
+        if has_bind_state:
+            rank += 100_000
+        if has_player_buff_node:
+            rank += 40_000
+        if has_summon_resist_stat:
+            rank += 25_000
+        if m_txt in DEMON_SPECIES_TXT_IDS:
+            rank += 10_000
+        if enchants:
+            rank += 2_000 + len(enchants) * 100
+        rank += m_uid
+
+        snap = BoundDemonSnapshot(
+            attached=True,
+            in_game=True,
+            found=True,
+            player_class_id=p_class,
+            player_name=p_name,
+            unit_id=m_uid,
+            unit_addr=m_addr,
+            txt_file_no=m_txt,
+            monster_type_flags=f_flags,
+            superunique_id=superunique_id,
+            has_bind_state=has_bind_state,
+            level=mlvl,
+            hp=hp_val,
+            max_hp=max_hp_val,
+            defense=defense,
+            damage_percent=dmg_pct,
+            attack_rating=ar_val,
+            velocity_percent=vel_pct,
+            attack_rate=atk_rate,
+            block_pct=eff_block,
+            block_source=blk_src,
+            static_shield_block_pct=static_sh_blk,
+            res_physical=res_phys,
+            res_magic=res_mag,
+            res_fire=res_fire_net,
+            res_fire_raw=res_fire_raw,
+            tainted_fire_res_stripped=tainted_fire_bonus if (39, 0) in full_m else 0,
+            res_light=res_light,
+            res_cold=res_cold,
+            res_poison=res_pois,
+            enchants=enchants,
+            skills=m_skills,
+            auras=auras,
+            active_states=sorted(set(state_ids)),
+        )
+        scored_candidates.append((rank, snap))
+
+    if not scored_candidates:
+        return BoundDemonSnapshot(
+            attached=True,
+            in_game=True,
+            found=False,
+            player_class_id=p_class,
+            player_name=p_name,
+        )
+
+    scored_candidates.sort(key=lambda pair: pair[0], reverse=True)
+    return scored_candidates[0][1]
+
+
+def extract_bound_demon_snapshot_from_reader(reader: ProcessMemoryReader) -> BoundDemonSnapshot:
+    """Read the Warlock's currently active wild Bound Demon from offline `Server pGame`."""
+    analyzer = D2RMemoryAnalyzer(reader)
+    cache_key = (reader.pid, reader.base_address)
+    _, ppgame_ptr = resolve_or_cache_tables(reader)
+
+    pgame = 0
+    p_off = OFFSET_PGAME_PLAYERS
+    g_score = 0
+    if ppgame_ptr:
+        pgame, p_off, g_score, _ = analyzer.validate_server_pgame(ppgame_ptr)
+
+    if (not ppgame_ptr or not pgame or g_score <= 0) and cache_key not in _VERIFIED_LIVE_PGAME_KEYS:
+        logger.info(
+            "Bound Demon snapshot: cached ppGame (0x%X) not yet live-verified; forcing fresh AOB table rescan...",
+            ppgame_ptr,
+        )
+        _, ppgame_ptr = resolve_or_cache_tables(reader, force_rescan=True)
+        if ppgame_ptr:
+            pgame, p_off, g_score, _ = analyzer.validate_server_pgame(ppgame_ptr)
+
+    if not ppgame_ptr or not pgame or g_score <= 0:
+        return BoundDemonSnapshot(attached=True, in_game=False, found=False)
+
+    _VERIFIED_LIVE_PGAME_KEYS.add(cache_key)
+
+    players_table = pgame + p_off
+    monsters_table = pgame + (p_off + 0x400)
+    players = analyzer.enumerate_units_in_table(players_table, UNIT_PLAYER, OFFSET_SERVER_NEXT, max_total=32)
+    monsters = analyzer.enumerate_units_in_table(monsters_table, UNIT_MONSTER, OFFSET_SERVER_NEXT)
+    return _extract_bound_demon_from_tables(analyzer=analyzer, players=players, monsters=monsters)
+
+
+def extract_companion_gossip_from_reader(reader: ProcessMemoryReader) -> CompanionGossipResult:
+    """Auto-dispatch `F10` companion inspection by active player class (`0=Amazon` -> Valkyrie, `7=Warlock` -> Bound Demon)."""
+    analyzer = D2RMemoryAnalyzer(reader)
+    cache_key = (reader.pid, reader.base_address)
+    _, ppgame_ptr = resolve_or_cache_tables(reader)
+
+    pgame = 0
+    p_off = OFFSET_PGAME_PLAYERS
+    g_score = 0
+    if ppgame_ptr:
+        pgame, p_off, g_score, _ = analyzer.validate_server_pgame(ppgame_ptr)
+
+    if (not ppgame_ptr or not pgame or g_score <= 0) and cache_key not in _VERIFIED_LIVE_PGAME_KEYS:
+        _, ppgame_ptr = resolve_or_cache_tables(reader, force_rescan=True)
+        if ppgame_ptr:
+            pgame, p_off, g_score, _ = analyzer.validate_server_pgame(ppgame_ptr)
+
+    if not ppgame_ptr or not pgame or g_score <= 0:
+        return CompanionGossipResult(attached=True, in_game=False, kind="none")
+
+    _VERIFIED_LIVE_PGAME_KEYS.add(cache_key)
+
+    players_table = pgame + p_off
+    players = analyzer.enumerate_units_in_table(players_table, UNIT_PLAYER, OFFSET_SERVER_NEXT, max_total=32)
+    chosen = _select_active_player_unit(analyzer, players)
+    if chosen is None:
+        return CompanionGossipResult(attached=True, in_game=False, kind="none")
+
+    _p_addr, p_class, _p_uid, p_name = chosen
+
+    if p_class == CLASS_ID_WARLOCK:
+        monsters_table = pgame + (p_off + 0x400)
+        monsters = analyzer.enumerate_units_in_table(monsters_table, UNIT_MONSTER, OFFSET_SERVER_NEXT)
+        bd_snap = _extract_bound_demon_from_tables(
+            analyzer=analyzer,
+            players=players,
+            monsters=monsters,
+            chosen_player=chosen,
+        )
+        return CompanionGossipResult(
+            attached=True,
+            in_game=True,
+            player_class_id=p_class,
+            player_name=p_name,
+            kind="bound_demon",
+            bound_demon=bd_snap,
+        )
+
+    if p_class == CLASS_ID_AMAZON:
+        valk_snap = extract_valkyrie_snapshot_from_reader(reader)
+        return CompanionGossipResult(
+            attached=True,
+            in_game=True,
+            player_class_id=p_class,
+            player_name=p_name,
+            kind="valkyrie",
+            valkyrie=valk_snap,
+        )
+
+    # Off-class check: support `Peace` / `Harmony` oSkill/CTC Valkyrie if one is actively summoned!
+    valk_snap = extract_valkyrie_snapshot_from_reader(reader)
+    if valk_snap.found and valk_snap.items:
+        return CompanionGossipResult(
+            attached=True,
+            in_game=True,
+            player_class_id=p_class,
+            player_name=p_name,
+            kind="valkyrie",
+            valkyrie=valk_snap,
+        )
+
+    return CompanionGossipResult(
+        attached=True,
+        in_game=True,
+        player_class_id=p_class,
+        player_name=p_name,
+        kind="unsupported_class",
     )
 
 
@@ -4186,5 +5240,67 @@ class D2RLiveMemorySession:
                     attached=False,
                     in_game=False,
                     found=False,
+                    error_detail=str(exc),
+                )
+
+    def read_bound_demon_snapshot(self) -> BoundDemonSnapshot:
+        """Thread-safe on-demand Warlock Bound Demon snapshot."""
+        if not IS_WINDOWS:
+            return BoundDemonSnapshot(
+                attached=False,
+                in_game=False,
+                found=False,
+                error_detail="non_windows",
+            )
+        with self._lock:
+            reader = self._ensure_reader_locked()
+            if reader is None:
+                return BoundDemonSnapshot(
+                    attached=False,
+                    in_game=False,
+                    found=False,
+                    error_detail="d2r_not_running",
+                )
+            try:
+                return extract_bound_demon_snapshot_from_reader(reader)
+            except Exception as exc:
+                logger.warning("Bound Demon snapshot read failed: %s", exc)
+                self._reader.close()
+                self._reader = None
+                return BoundDemonSnapshot(
+                    attached=False,
+                    in_game=False,
+                    found=False,
+                    error_detail=str(exc),
+                )
+
+    def read_companion_gossip_snapshot(self) -> CompanionGossipResult:
+        """Thread-safe class-aware `F10` companion inspection (Amazon Valkyrie / Warlock Bound Demon)."""
+        if not IS_WINDOWS:
+            return CompanionGossipResult(
+                attached=False,
+                in_game=False,
+                kind="none",
+                error_detail="non_windows",
+            )
+        with self._lock:
+            reader = self._ensure_reader_locked()
+            if reader is None:
+                return CompanionGossipResult(
+                    attached=False,
+                    in_game=False,
+                    kind="none",
+                    error_detail="d2r_not_running",
+                )
+            try:
+                return extract_companion_gossip_from_reader(reader)
+            except Exception as exc:
+                logger.warning("Companion gossip snapshot read failed: %s", exc)
+                self._reader.close()
+                self._reader = None
+                return CompanionGossipResult(
+                    attached=False,
+                    in_game=False,
+                    kind="none",
                     error_detail=str(exc),
                 )

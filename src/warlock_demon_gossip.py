@@ -1,0 +1,480 @@
+"""Pure-local tri-language (`zh-CN`, `zh-TW`, `en`) Warlock Bound Demon overlay formatter.
+
+Zero API calls, zero latency: turns a read-only `BoundDemonSnapshot` from offline `Server pGame`
+into a compact, high-contrast Diablo II HTML card exposing the bound demon's true species, monster
+level (`mlvl`), effective HP (with 3.2+ cap callout), defense/block, 6-way NET resistances (stripping
+temporary `Tainted Resist Fire` aura inflation!), hidden `MonUMod` affixes, and exact Aura skill level.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+import html
+
+from src.d2r_monster_dict import (
+    AURA_SKILL_INFO,
+    BIND_DEMON_GRANTED_UMODS,
+    MONSTER_SPECIES_I18N,
+    MONUMOD_INFO,
+    STATE_AMPLIFY_DAMAGE,
+    STATE_CONVICTED,
+    STATE_DECREPIFY,
+    STATE_LOWER_RESIST,
+    SUPERUNIQUE_NAMES_I18N,
+)
+from src.memory_probe import BoundDemonAuraInfo, BoundDemonSnapshot
+
+
+@dataclass(frozen=True, slots=True)
+class BoundDemonGossipView:
+    """Rendered local Warlock Bound Demon overlay payload ready for `ClownRadarOverlay`."""
+
+    title: str
+    one_liner: str
+    html_body: str
+    has_jackpot: bool = False
+
+
+def _lang_idx(lang: str) -> int:
+    if lang == "zh-TW":
+        return 1
+    if lang == "en":
+        return 2
+    return 0
+
+
+def _dm_formula(slvl: int, val_min: int, val_max: int) -> int:
+    """Blizzard D2 diminishing-returns `dm` curve: `((110*slvl)*(max-min))/(100*(slvl+6)) + min`."""
+    if slvl <= 0:
+        return 0
+    return int(((110 * slvl) * (val_max - val_min)) // (100 * (slvl + 6)) + val_min)
+
+
+def _format_aura_effect_subline(aura: BoundDemonAuraInfo, lang: str) -> str:
+    """Format live buff stats (or exact `skills.txt` enemy-debuff curve when in town) for `aura`."""
+    li = _lang_idx(lang)
+    st = aura.live_effect_stats
+    bits: list[str] = []
+
+    if 68 in st and st[68] != 0:
+        bits.append((f"+{st[68]}% 攻速", f"+{st[68]}% 攻速", f"+{st[68]}% IAS")[li])
+    if 67 in st and st[67] != 0:
+        bits.append((f"+{st[67]}% 高跑", f"+{st[67]}% 高跑", f"+{st[67]}% FRW")[li])
+    if 25 in st and st[25] != 0:
+        bits.append((f"+{st[25]}% 增伤", f"+{st[25]}% 增傷", f"+{st[25]}% ED")[li])
+    if 119 in st and st[119] != 0:
+        bits.append((f"+{st[119]}% 准确率", f"+{st[119]}% 準確率", f"+{st[119]}% AR")[li])
+    if 164 in st and st[164] > 0:
+        bits.append((f"{st[164]}% 防打断", f"{st[164]}% 防中斷", f"{st[164]}% Uninterruptible")[li])
+    if 162 in st and st[162] > 0:
+        bits.append((f"+{st[162]}% 耐力上限", f"+{st[162]}% 精力上限", f"+{st[162]}% Max Stamina")[li])
+    if 16 in st and st[16] > 0:
+        bits.append((f"+{st[16]}% 防御", f"+{st[16]}% 防禦", f"+{st[16]}% Defense")[li])
+    if 131 in st and st[131] > 0:
+        bits.append((f"反伤 {st[131]}%", f"反傷 {st[131]}%", f"{st[131]}% Thorns")[li])
+
+    if bits:
+        prefix = ("当前光环实效: ", "目前靈氣實效: ", "Active Bonus: ")[li]
+        return prefix + " · ".join(bits)
+
+    # Fallback curve descriptions for offensive enemy-debuff auras (or out-of-range / town state)
+    slvl = aura.skill_level
+    if slvl <= 0:
+        return ""
+
+    if aura.skill_id in (114, 365):
+        # Holy Freeze / MonHolyFreeze (`skills.txt` Param3=25, Param4=60)
+        slow_pct = _dm_formula(slvl, 25, 60)
+        return (
+            f"光环控场效果: 全场敌军减速 -{slow_pct}%",
+            f"靈氣控場效果: 全場敵軍減速 -{slow_pct}%",
+            f"Aura Effect: Slows nearby enemies by -{slow_pct}%",
+        )[li]
+
+    if aura.skill_id == 123:
+        # Conviction (`skills.txt`: -30 - 5*(slvl-1) enemy res capped at -150%)
+        res_pen = min(150, 30 + 5 * (slvl - 1))
+        def_pen = _dm_formula(slvl, 40, 95)
+        return (
+            f"光环破抗效果: 敌方火/电/冰抗 -{res_pen}% · 防御 -{def_pen}%",
+            f"靈氣破抗效果: 敵方火/電/冰抗 -{res_pen}% · 防禦 -{def_pen}%",
+            f"Aura Effect: Enemy F/L/C Res -{res_pen}% · Defense -{def_pen}%",
+        )[li]
+
+    if aura.skill_id == 122:
+        ias = _dm_formula(slvl, 10, 40)
+        self_ed = 50 + 17 * (slvl - 1)
+        ally_ed = self_ed // 2
+        ar = 40 + 5 * (slvl - 1)
+        return (
+            f"光环面板效果: +{ias}% 攻速 · 自身+{self_ed}%/友军+{ally_ed}% 增伤 · +{ar}% 准确率",
+            f"靈氣面板效果: +{ias}% 攻速 · 自身+{self_ed}%/友軍+{ally_ed}% 增傷 · +{ar}% 準確率",
+            f"Aura Effect: +{ias}% IAS · +{self_ed}% Self / +{ally_ed}% Party ED · +{ar}% AR",
+        )[li]
+
+    if aura.skill_id == 113:
+        ed = 60 + 15 * (slvl - 1)
+        return (
+            f"光环面板效果: +{ed}% 增伤 · 20% 攻击不被打断",
+            f"靈氣面板效果: +{ed}% 增傷 · 20% 攻擊不被中斷",
+            f"Aura Effect: +{ed}% ED · 20% Uninterruptible Attack",
+        )[li]
+
+    if aura.skill_id == 115:
+        frw = _dm_formula(slvl, 7, 50)
+        stam = 50 + 25 * (slvl - 1)
+        return (
+            f"光环面板效果: +{frw}% 高跑 · +{stam}% 耐力上限与恢复",
+            f"靈氣面板效果: +{frw}% 高跑 · +{stam}% 精力上限與恢復",
+            f"Aura Effect: +{frw}% FRW · +{stam}% Max Stamina & Regen",
+        )[li]
+
+    if aura.skill_id in (103, 428):
+        th = 250 + 40 * (slvl - 1)
+        return (
+            f"光环面板效果: 近战受击反伤 {th}%",
+            f"靈氣面板效果: 近戰受擊反傷 {th}%",
+            f"Aura Effect: {th}% Damage Returned",
+        )[li]
+
+    if aura.skill_id == 98:
+        ed = 40 + 10 * (slvl - 1)
+        return (
+            f"光环面板效果: 全队 +{ed}% 物理增伤",
+            f"靈氣面板效果: 全隊 +{ed}% 物理增傷",
+            f"Aura Effect: +{ed}% Party Physical Damage",
+        )[li]
+
+    if aura.skill_id == 108:
+        ar = 75 + 15 * (slvl - 1)
+        return (
+            f"光环面板效果: 全队 +{ar}% 攻击准确率",
+            f"靈氣面板效果: 全隊 +{ar}% 攻擊準確率",
+            f"Aura Effect: +{ar}% Party Attack Rating",
+        )[li]
+
+    return ""
+
+
+def _format_res_cell(
+    label: str,
+    icon: str,
+    label_color: str,
+    val: int,
+    immune_word: str,
+) -> str:
+    """Format one resistance cell with automatic `>= 100%` IMMUNE badge & `< 0%` vulnerability tint."""
+    if val >= 100:
+        val_html = (
+            f'<span style="color:#FFE066; font-weight:800;">{val}%</span> '
+            f'<span style="color:#1A1408; background-color:#F5C451; border-radius:3px; '
+            f'padding:0px 3px; font-size:10.5px; font-weight:800;">{html.escape(immune_word)}</span>'
+        )
+    elif val < 0:
+        val_html = f'<span style="color:#FF6B63; font-weight:700;">{val}%</span>'
+    elif val >= 75:
+        val_html = f'<span style="color:#72F29C; font-weight:700;">{val}%</span>'
+    else:
+        val_html = f'<span style="color:#EAE2D3; font-weight:600;">{val}%</span>'
+
+    return (
+        f'<span style="color:{label_color}; font-weight:700;">{icon}{html.escape(label)}</span> {val_html}'
+    )
+
+
+def format_bound_demon_gossip_card(
+    snap: BoundDemonSnapshot,
+    lang: str = "zh-CN",
+) -> BoundDemonGossipView:
+    """Render a `BoundDemonSnapshot` into a tri-language Diablo II dark-gold HTML card."""
+    li = _lang_idx(lang)
+
+    sp_triple = MONSTER_SPECIES_I18N.get(
+        snap.txt_file_no,
+        (f"恶魔#{snap.txt_file_no}", f"惡魔#{snap.txt_file_no}", f"Demon#{snap.txt_file_no}"),
+    )
+    sp_local = sp_triple[li]
+    sp_en = sp_triple[2]
+
+    if snap.superunique_id is not None and snap.superunique_id in SUPERUNIQUE_NAMES_I18N:
+        su_local = SUPERUNIQUE_NAMES_I18N[snap.superunique_id][li]
+        name_part = f"★ {su_local} [{sp_local}]"
+    elif lang == "en" or sp_local == sp_en:
+        name_part = sp_local
+    else:
+        name_part = f"{sp_local} ({sp_en})"
+
+    if snap.level > 0:
+        tz_prefix = "🔥TZ " if snap.level >= 90 else ""
+        title = f"{name_part}  ·  {tz_prefix}Lv.{snap.level}"
+    else:
+        title = name_part
+
+    # --- Section 1: Vitals, Defense, Block & Bonus ED ---
+    hp_cur = snap.hp if snap.hp is not None else 0
+    hp_max = snap.max_hp if snap.max_hp is not None else hp_cur
+    hp_str = f"{hp_cur:,} / {hp_max:,}" if hp_max > 0 else "N/A"
+    cap_tag = ""
+    if hp_max >= 13200:
+        cap_word = ("3.2+封顶", "3.2+封頂", "3.2+ Cap")[li]
+        cap_tag = (
+            f' <span style="color:#F5C451; font-size:11px;">({html.escape(cap_word)})</span>'
+        )
+
+    if snap.block_source == "dynamic":
+        blk_str = f"{snap.block_pct}%"
+    elif snap.block_source == "shield":
+        blk_note = ("持盾生效", "持盾生效", "Shield")[li]
+        blk_str = f"{snap.block_pct}% ({blk_note})"
+    elif snap.block_source == "innate":
+        blk_note = ("原生格挡", "原生格擋", "Innate")[li]
+        blk_str = f"{snap.block_pct}% ({blk_note})"
+    elif snap.block_source == "no_shield":
+        blk_note = (
+            f"无盾个体/持盾种{snap.static_shield_block_pct}%",
+            f"無盾個體/持盾種{snap.static_shield_block_pct}%",
+            f"Unshielded / {snap.static_shield_block_pct}% w/ Shield",
+        )[li]
+        blk_str = f"0% ({blk_note})"
+    else:
+        blk_str = "0%"
+
+    lbl_hp = ("生命", "生命", "Life")[li]
+    lbl_def = ("防御", "防禦", "Def")[li]
+    lbl_blk = ("格挡", "格擋", "Block")[li]
+    lbl_ed = ("额外ED", "額外ED", "Bonus ED")[li]
+
+    ed_sign = "+" if snap.damage_percent >= 0 else ""
+    ed_html = (
+        f'&nbsp;&nbsp;<span style="color:#6E6559;">|</span>&nbsp;&nbsp;'
+        f'<span style="color:#A89B87; font-weight:600;">⚔️ {lbl_ed}:</span> '
+        f'<span style="color:#F5D962; font-weight:700;">{ed_sign}{snap.damage_percent}%</span>'
+        if snap.damage_percent != 0
+        else ""
+    )
+
+    vitals_html = (
+        f'<div style="margin-bottom:6px; line-height:1.45;">'
+        f'<span style="color:#A89B87; font-weight:600;">❤️ {lbl_hp}:</span> '
+        f'<span style="color:#FF857D; font-weight:700;">{html.escape(hp_str)}</span>{cap_tag}'
+        f'&nbsp;&nbsp;<span style="color:#6E6559;">|</span>&nbsp;&nbsp;'
+        f'<span style="color:#A89B87; font-weight:600;">🛡️ {lbl_def}:</span> '
+        f'<span style="color:#E8E2D5; font-weight:700;">{snap.defense:,}</span><br/>'
+        f'<span style="color:#A89B87; font-weight:600;">🔰 {lbl_blk}:</span> '
+        f'<span style="color:#D8D0C2; font-weight:600;">{html.escape(blk_str)}</span>'
+        f"{ed_html}"
+        f"</div>"
+    )
+
+    # --- Section 2: 6-Way Net Resistances (Tainted Fire Aura Stripped!) ---
+    imm_word = ("免", "免", "IMM")[li]
+    res_lbls = (
+        ("物", "魔", "火", "电", "冰", "毒"),
+        ("物", "魔", "火", "電", "冰", "毒"),
+        ("Phys", "Mag", "Fire", "Light", "Cold", "Pois"),
+    )[li]
+    sep = ' &nbsp;<span style="color:#5E564B;">|</span>&nbsp; '
+    res_row1 = sep.join(
+        [
+            _format_res_cell(res_lbls[0], "🛡️", "#C8BFA8", snap.res_physical, imm_word),
+            _format_res_cell(res_lbls[1], "✨", "#B695FF", snap.res_magic, imm_word),
+            _format_res_cell(res_lbls[2], "🔥", "#FF785A", snap.res_fire, imm_word),
+        ]
+    )
+    res_row2 = sep.join(
+        [
+            _format_res_cell(res_lbls[3], "⚡", "#FFE066", snap.res_light, imm_word),
+            _format_res_cell(res_lbls[4], "❄️", "#72C8FF", snap.res_cold, imm_word),
+            _format_res_cell(res_lbls[5], "🧪", "#5CE878", snap.res_poison, imm_word),
+        ]
+    )
+
+    extra_res_notes: list[str] = []
+    if snap.tainted_fire_res_stripped > 0:
+        tainted_note = (
+            f"💡 火抗已剥离魔污怪临时光环 (+{snap.tainted_fire_res_stripped}%，叠光环后 {snap.res_fire_raw}%)",
+            f"💡 火抗已剝離魔汙怪臨時靈氣 (+{snap.tainted_fire_res_stripped}%，疊靈氣後 {snap.res_fire_raw}%)",
+            f"💡 Net Fire Res strips Tainted aura (+{snap.tainted_fire_res_stripped}%; {snap.res_fire_raw}% w/ aura)",
+        )[li]
+        extra_res_notes.append(
+            f'<div style="color:#9FD8E5; font-size:11.5px; margin-top:2px;">{html.escape(tainted_note)}</div>'
+        )
+
+    active_debuffs = set(snap.active_states) & {
+        STATE_AMPLIFY_DAMAGE,
+        STATE_DECREPIFY,
+        STATE_LOWER_RESIST,
+        STATE_CONVICTED,
+    }
+    if active_debuffs:
+        debuff_note = (
+            "⚠️ 当前受敌方诅咒/信念减抗影响，显示的为减抗后实时值",
+            "⚠️ 目前受敵方詛咒/信念減抗影響，顯示為減抗後即時值",
+            "⚠️ Currently afflicted by enemy Curse/Conviction debuff",
+        )[li]
+        extra_res_notes.append(
+            f'<div style="color:#FF9B73; font-size:11.5px; margin-top:2px;">{html.escape(debuff_note)}</div>'
+        )
+
+    res_header = ("净抗性", "淨抗性", "Net Res")[li]
+    res_html = (
+        f'<div style="margin-bottom:6px; padding:5px 7px; background-color:rgba(255,255,255,10); '
+        f'border-radius:4px; line-height:1.45;">'
+        f'<span style="color:#A89B87; font-weight:600;">{res_header}:</span> {res_row1}<br/>'
+        f'<span style="padding-left:46px;">{res_row2}</span>'
+        f'{"".join(extra_res_notes)}'
+        f"</div>"
+    )
+
+    # --- Section 3: Hidden Monster Enchants & Exact Aura Level ---
+    has_jackpot = False
+    wild_enchants = [e for e in snap.enchants if e not in BIND_DEMON_GRANTED_UMODS]
+    granted_enchants = [e for e in snap.enchants if e in BIND_DEMON_GRANTED_UMODS]
+    ordered_enchants = wild_enchants + granted_enchants
+
+    enchant_chips: list[str] = []
+    for umod_id in ordered_enchants:
+        info = MONUMOD_INFO.get(umod_id)
+        if info is None:
+            enchant_chips.append(f'<span style="color:#D8D0C2;">[Mod#{umod_id}]</span>')
+            continue
+        cn, tw, en, tier = info
+        if tier == "internal":
+            continue
+        label = (cn, tw, en)[li]
+        if umod_id == 7:
+            label = ("诅咒(5%破免)", "施加詛咒(5%破免)", "Cursed (5% Amp)")[li]
+
+        esc = html.escape(label)
+        if tier == "mega":
+            has_jackpot = True
+            enchant_chips.append(
+                f'<span style="color:#FFE066; background-color:rgba(210,140,20,55); '
+                f'border:1px solid #F5B841; border-radius:3px; padding:0px 4px; font-weight:700;">★ {esc}</span>'
+            )
+        elif umod_id in BIND_DEMON_GRANTED_UMODS and umod_id != 30:
+            # Bind Demon baseline skill-granted mods (5, 6, 27)
+            enchant_chips.append(f'<span style="color:#BFB6A6;">[{esc}]</span>')
+        elif tier == "good":
+            enchant_chips.append(f'<span style="color:#7EE8FA; font-weight:600;">★ {esc}</span>')
+        else:
+            enchant_chips.append(f'<span style="color:#E5DEC9;">[{esc}]</span>')
+
+    if not enchant_chips:
+        no_mod = ("(普通白板恶魔，无额外头目词缀)", "(普通白板惡魔，無額外頭目詞綴)", "(Normal Demon — no boss affixes)")[li]
+        enchant_chips.append(f'<span style="color:#8E8578;">{no_mod}</span>')
+
+    lbl_affix = ("词缀", "詞綴", "Affixes")[li]
+    affix_html = (
+        f'<div style="margin-bottom:5px; line-height:1.45;">'
+        f'<span style="color:#A89B87; font-weight:600;">🏷️ {lbl_affix}:</span> '
+        f'{" ".join(enchant_chips)}'
+        f"</div>"
+    )
+
+    # Aura Lines
+    lbl_aura = ("光环", "靈氣", "Aura")[li]
+    aura_lines: list[str] = []
+    top_aura_id = 0
+    top_aura_name = ""
+
+    for aura in snap.auras:
+        a_info = AURA_SKILL_INFO.get(
+            aura.skill_id,
+            (f"光环#{aura.skill_id}", f"靈氣#{aura.skill_id}", f"Aura#{aura.skill_id}", 0, "normal"),
+        )
+        a_local = a_info[li]
+        a_en = a_info[2]
+        a_tier = a_info[4]
+        if top_aura_id == 0 or a_tier == "mega":
+            top_aura_id = aura.skill_id
+            top_aura_name = a_local
+
+        disp_name = a_local if (lang == "en" or a_local == a_en) else f"{a_local} ({a_en})"
+        lvl_txt = f"Lv.{aura.skill_level}" if aura.skill_level > 0 else ("等级未知", "等級未知", "Lv.?")[li]
+
+        if a_tier == "mega":
+            has_jackpot = True
+            aura_badge = (
+                f'<span style="color:#FFE066; background-color:rgba(210,140,20,55); '
+                f'border:1px solid #F5B841; border-radius:3px; padding:0px 5px; font-weight:700;">'
+                f"★ {html.escape(disp_name)} {html.escape(lvl_txt)}</span>"
+            )
+        else:
+            aura_badge = (
+                f'<span style="color:#7EE8FA; font-weight:700;">'
+                f"★ {html.escape(disp_name)} {html.escape(lvl_txt)}</span>"
+            )
+
+        subline = _format_aura_effect_subline(aura, lang)
+        sub_html = (
+            f'<br/><span style="color:#ABA192; font-size:11.5px; padding-left:14px;">'
+            f"└ {html.escape(subline)}</span>"
+            if subline
+            else ""
+        )
+        aura_lines.append(
+            f'<div style="line-height:1.42;">'
+            f'<span style="color:#A89B87; font-weight:600;">🌀 {lbl_aura}:</span> '
+            f"{aura_badge}{sub_html}</div>"
+        )
+
+    if not aura_lines:
+        no_aura = ("无灵气强化", "無靈氣強化", "None")[li]
+        aura_lines.append(
+            f'<div style="line-height:1.42;">'
+            f'<span style="color:#A89B87; font-weight:600;">🌀 {lbl_aura}:</span> '
+            f'<span style="color:#8E8578;">{no_aura}</span></div>'
+        )
+
+    # --- Veteran Archetype One-Liner ---
+    has_cursed = 7 in snap.enchants
+    has_stoneskin = 28 in snap.enchants
+
+    if has_cursed and top_aura_id in {122, 113, 114, 365, 115, 123, 98}:
+        one_liner = (
+            f"🔥 诅咒破免 + {top_aura_name}光环毕业神宠！千万别手滑解绑！",
+            f"🔥 詛咒破免 + {top_aura_name}靈氣畢業神寵！千萬別手滑解綁！",
+            f"🔥 GG Cursed + {top_aura_name} Trophy Demon! Do NOT unbind!",
+        )[li]
+        has_jackpot = True
+    elif has_cursed:
+        one_liner = (
+            "🔥 自带诅咒（击中触发伤害加深破物免），物理与恶魔系极品打手！",
+            "🔥 自帶施加詛咒（擊中觸發傷害加深破物免），物理與惡魔系極品打手！",
+            "🔥 Cursed Demon (5% Amplify Damage on hit)—melts Physical Immunes!",
+        )[li]
+        has_jackpot = True
+    elif top_aura_id in {122, 113, 114, 365, 123}:
+        one_liner = (
+            f"⚡ 顶级【{top_aura_name}】光环工具宠，全队白嫖强力光环！",
+            f"⚡ 頂級【{top_aura_name}】靈氣工具寵，全隊白嫖強力靈氣！",
+            f"⚡ S-Tier {top_aura_name} Aura Demon—massive party force multiplier!",
+        )[li]
+        has_jackpot = True
+    elif top_aura_id != 0:
+        one_liner = (
+            f"🌀 携带【{top_aura_name}】实用光环，刷图跑图省心好帮手",
+            f"🌀 攜帶【{top_aura_name}】實用靈氣，刷圖跑圖省心好幫手",
+            f"🌀 Solid {top_aura_name} Aura companion for smooth farming",
+        )[li]
+    elif has_stoneskin:
+        one_liner = (
+            "🛡️ 硬化外皮重甲肉盾胚子，前排抗揍稳如泰山",
+            "🛡️ 硬化外皮重甲肉盾胚子，前排抗揍穩如泰山",
+            "🛡️ Stone Skin tank demon—rock-solid frontline meatshield",
+        )[li]
+    else:
+        one_liner = (
+            "⚖️ 常规过渡绑定恶魔，高TZ遇到「诅咒 + 狂热/专注/神圣冰冻/活力」可换血",
+            "⚖️ 常規過渡束縛惡魔，高TZ遇到「施加詛咒 + 狂熱/專注/神聖冰凍/活力」可換血",
+            "⚖️ Standard Bound Demon—upgrade to Cursed + Fanaticism/Conc/Holy Freeze/Vigor in TZ!",
+        )[li]
+
+    html_body = vitals_html + res_html + affix_html + "".join(aura_lines)
+    return BoundDemonGossipView(
+        title=title,
+        one_liner=one_liner,
+        html_body=html_body,
+        has_jackpot=has_jackpot,
+    )

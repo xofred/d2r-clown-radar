@@ -23,7 +23,9 @@ from src.gemini_judge import AppraisalCardData, GeminiJudge
 from src.hotkey_listener import GlobalHotkeyListener
 from src.i18n import tr
 from src.memory_probe import (
+    BoundDemonSnapshot,
     BowAmmoSnapshot,
+    CompanionGossipResult,
     D2RLiveMemorySession,
     ProbeSummary,
     ValkyrieSnapshot,
@@ -34,6 +36,7 @@ from src.overlay_window import ClownRadarOverlay
 from src.paths import get_log_path
 from src.screen_capture import RawScreenShot, encode_raw_screenshot, grab_raw_screen
 from src.valkyrie_gossip import format_valkyrie_gossip_card
+from src.warlock_demon_gossip import format_bound_demon_gossip_card
 from src.win32_helper import find_d2r_client_rect
 
 logger = logging.getLogger(__name__)
@@ -486,12 +489,12 @@ class ClownRadarController(QObject):
             self._overlay.dismiss_immediately()
 
     def _on_valkyrie_trigger_main_thread(self, source: str) -> None:
-        """Handle `F10` / tray menu local Valkyrie rolled equipment gossip card."""
+        """Handle `F10` / tray menu class-aware companion gossip (Amazon Valkyrie / Warlock Bound Demon)."""
         cfg = self._config_mgr.config
         lang = cfg.resolved_language
 
         if not cfg.memory_probe_enabled:
-            logger.info("Valkyrie gossip requested via [%s], but memory_probe_enabled is false.", source)
+            logger.info("Companion gossip requested via [%s], but memory_probe_enabled is false.", source)
             self._overlay.update_preferences(cfg.overlay_position, cfg.overlay_width, 5.0, lang)
             self._overlay.show_appraisal(
                 AppraisalCardData(
@@ -511,35 +514,56 @@ class ClownRadarController(QObject):
             return
         self._valk_running = True
         self._session_id += 1
-        logger.info("Reading live Valkyrie rolled gear triggered by [%s]...", source)
+        logger.info("Reading live companion gossip (Valkyrie / Bound Demon) triggered by [%s]...", source)
 
         def _valk_worker() -> None:
             try:
-                snap = self._live_mem.read_valkyrie_snapshot()
+                snap = self._live_mem.read_companion_gossip_snapshot()
             except Exception as exc:
-                logger.exception("Valkyrie snapshot worker unexpected error: %s", exc)
-                snap = ValkyrieSnapshot(error_detail=str(exc))
+                logger.exception("Companion snapshot worker unexpected error: %s", exc)
+                snap = CompanionGossipResult(error_detail=str(exc))
             finally:
                 self._valk_running = False
             self.valkyrie_ready_signal.emit(snap)
 
-        threading.Thread(target=_valk_worker, name="d2r-valk-gossip", daemon=True).start()
+        threading.Thread(target=_valk_worker, name="d2r-companion-gossip", daemon=True).start()
 
     def _on_valkyrie_ready(self, result: object) -> None:
-        if not isinstance(result, ValkyrieSnapshot):
+        # Backward-compatible coercion if a caller emits a direct ValkyrieSnapshot or BoundDemonSnapshot
+        if isinstance(result, ValkyrieSnapshot):
+            result = CompanionGossipResult(
+                attached=result.attached,
+                in_game=result.in_game,
+                player_class_id=0,
+                kind="valkyrie",
+                valkyrie=result,
+                error_detail=result.error_detail,
+            )
+        elif isinstance(result, BoundDemonSnapshot):
+            result = CompanionGossipResult(
+                attached=result.attached,
+                in_game=result.in_game,
+                player_class_id=result.player_class_id,
+                player_name=result.player_name,
+                kind="bound_demon",
+                bound_demon=result,
+                error_detail=result.error_detail,
+            )
+        elif not isinstance(result, CompanionGossipResult):
             return
+
         cfg = self._config_mgr.config
         lang = cfg.resolved_language
+        hk_upper = cfg.memory_probe_hotkey.upper()
         d2r_rect = find_d2r_client_rect()
         anchor_src = "d2r_window" if d2r_rect is not None else "primary_monitor"
 
         logger.info(
-            "Valkyrie gossip result: attached=%s in_game=%s found=%s items=%d unit_id=%d",
+            "Companion gossip result: attached=%s in_game=%s class_id=%s kind=%s",
             result.attached,
             result.in_game,
-            result.found,
-            len(result.items),
-            result.unit_id,
+            result.player_class_id,
+            result.kind,
         )
         if not result.attached:
             self._overlay.update_preferences(cfg.overlay_position, cfg.overlay_width, 6.0, lang)
@@ -567,20 +591,61 @@ class ClownRadarController(QObject):
             self._overlay.update_preferences(cfg.overlay_position, cfg.overlay_width, cfg.display_seconds, lang)
             return
 
-        if not result.found or not result.items:
+        if result.kind == "bound_demon":
+            bd = result.bound_demon
+            if bd is None or not bd.found:
+                self._overlay.update_preferences(cfg.overlay_position, cfg.overlay_width, 6.0, lang)
+                self._overlay.show_appraisal(
+                    AppraisalCardData(
+                        verdict="STASH",
+                        item_name=tr(lang, "demon_none_title"),
+                        one_liner=tr(lang, "demon_none_oneliner"),
+                        bullets=[tr(lang, "demon_none_b1", hotkey=hk_upper)],
+                    )
+                )
+                self._overlay.update_preferences(cfg.overlay_position, cfg.overlay_width, cfg.display_seconds, lang)
+                return
+
+            bd_view = format_bound_demon_gossip_card(bd, lang=lang)
+            self._overlay.update_preferences(cfg.overlay_position, cfg.overlay_width, cfg.display_seconds, lang)
+            self._overlay.show_bound_demon_gossip(
+                title=bd_view.title,
+                one_liner=bd_view.one_liner,
+                html_body=bd_view.html_body,
+                has_jackpot=bd_view.has_jackpot,
+                region=d2r_rect,
+                source=anchor_src,
+            )
+            return
+
+        if result.kind == "unsupported_class":
+            self._overlay.update_preferences(cfg.overlay_position, cfg.overlay_width, 6.0, lang)
+            self._overlay.show_appraisal(
+                AppraisalCardData(
+                    verdict="STASH",
+                    item_name=tr(lang, "companion_unsupported_title"),
+                    one_liner=tr(lang, "companion_unsupported_oneliner", hotkey=hk_upper),
+                    bullets=[tr(lang, "companion_unsupported_b1", hotkey=hk_upper)],
+                )
+            )
+            self._overlay.update_preferences(cfg.overlay_position, cfg.overlay_width, cfg.display_seconds, lang)
+            return
+
+        valk = result.valkyrie
+        if valk is None or not valk.found or not valk.items:
             self._overlay.update_preferences(cfg.overlay_position, cfg.overlay_width, 6.0, lang)
             self._overlay.show_appraisal(
                 AppraisalCardData(
                     verdict="STASH",
                     item_name=tr(lang, "valk_none_title"),
                     one_liner=tr(lang, "valk_none_oneliner"),
-                    bullets=[tr(lang, "valk_none_b1", hotkey=cfg.memory_probe_hotkey.upper())],
+                    bullets=[tr(lang, "valk_none_b1", hotkey=hk_upper)],
                 )
             )
             self._overlay.update_preferences(cfg.overlay_position, cfg.overlay_width, cfg.display_seconds, lang)
             return
 
-        view = format_valkyrie_gossip_card(result, lang=lang)
+        view = format_valkyrie_gossip_card(valk, lang=lang)
         self._overlay.update_preferences(cfg.overlay_position, cfg.overlay_width, cfg.display_seconds, lang)
         self._overlay.show_valkyrie_gossip(
             title=view.title,

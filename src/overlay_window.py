@@ -97,6 +97,14 @@ VERDICT_PALETTES: dict[str, VerdictPalette] = {
         card_border_color=QColor(218, 176, 92, 232),
         top_glow_color=QColor(126, 216, 248, 48),
     ),
+    "BOUND_DEMON": VerdictPalette(
+        verdict_key="verdict_BOUND_DEMON",
+        text_hex="#FFB38A",
+        badge_bg_rgba="rgba(86, 26, 38, 235)",
+        badge_border_hex="#E86F58",
+        card_border_color=QColor(224, 112, 88, 232),
+        top_glow_color=QColor(196, 68, 140, 56),
+    ),
 }
 
 SCANNING_BORDER_COLOR = QColor(199, 166, 98, 215)
@@ -532,8 +540,9 @@ class ClownRadarOverlay(QWidget):
         has_jackpot: bool = False,
         region: tuple[int, int, int, int] | None = None,
         source: str = "primary_monitor",
+        badge_kind: str = "VALKYRIE",
     ) -> None:
-        """Pop the pure-local 7-slot Valkyrie rolled equipment gossip card."""
+        """Pop the pure-local companion gossip card (Amazon Valkyrie 7-slot gear or Warlock Bound Demon)."""
         self._stop_all_animations()
         self._is_active_session = True
         self._active_width_override = max(self._overlay_width, 500)
@@ -541,15 +550,15 @@ class ClownRadarOverlay(QWidget):
             self._anchor_region = region
             self._anchor_source = source
 
-        palette = VERDICT_PALETTES["UPGRADE" if has_jackpot else "VALKYRIE"]
-        valk_badge = VERDICT_PALETTES["VALKYRIE"]
-        self._surface.set_accent(palette.card_border_color, palette.top_glow_color)
+        badge_palette = VERDICT_PALETTES.get(badge_kind, VERDICT_PALETTES["VALKYRIE"])
+        surface_palette = VERDICT_PALETTES["UPGRADE"] if has_jackpot else badge_palette
+        self._surface.set_accent(surface_palette.card_border_color, surface_palette.top_glow_color)
 
-        self._verdict_badge.setText(tr(self._language, valk_badge.verdict_key))
+        self._verdict_badge.setText(tr(self._language, badge_palette.verdict_key))
         self._verdict_badge.setStyleSheet(
-            f"color: {valk_badge.text_hex};"
-            f"background-color: {valk_badge.badge_bg_rgba};"
-            f"border: 1.5px solid {valk_badge.badge_border_hex};"
+            f"color: {badge_palette.text_hex};"
+            f"background-color: {badge_palette.badge_bg_rgba};"
+            f"border: 1.5px solid {badge_palette.badge_border_hex};"
             f"font-family: {FONT_FAMILY_CSS};"
             "font-size: 15px;"
             "font-weight: 800;"
@@ -575,6 +584,26 @@ class ClownRadarOverlay(QWidget):
         self._remaining_ms = self._total_ms
         self._countdown_bar.setValue(1000)
         self._countdown_timer.start()
+
+    def show_bound_demon_gossip(
+        self,
+        title: str,
+        one_liner: str,
+        html_body: str,
+        has_jackpot: bool = False,
+        region: tuple[int, int, int, int] | None = None,
+        source: str = "primary_monitor",
+    ) -> None:
+        """Pop the pure-local Warlock Bound Demon stats, net resists, affixes & aura level card."""
+        self.show_valkyrie_gossip(
+            title=title,
+            one_liner=one_liner,
+            html_body=html_body,
+            has_jackpot=has_jackpot,
+            region=region,
+            source=source,
+            badge_kind="BOUND_DEMON",
+        )
 
     def _apply_full_card_geometry(self, apply_immediately: bool = True) -> QRect:
         w = self._active_width_override or self._overlay_width
