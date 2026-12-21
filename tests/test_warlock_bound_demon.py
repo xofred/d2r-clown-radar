@@ -708,3 +708,225 @@ def test_f10_class_dispatch_and_controller_overlay_routing(tmp_path: Path) -> No
         ctrl._overlay.dismiss_immediately()
         ctrl._ammo_hud.hide()
         ctrl._tray.hide()
+
+
+def test_mid_unpack_pgame_poisoning_urdar_block_gate_mempool_statlists_and_skilltxt_flags() -> None:
+    """Live D2R 3.4.29496.0 regression test reproducing all 4 findings from real-machine `app.log` & `memory_probe.log`:
+
+    1. Early `.text` unpacking (`ClientTable == 0`, `server-pgame-v1-strict` still encrypted, 1 single
+       `server-pgame-v3-movtest` match pointing to a non-game DirectX/UI heap block) MUST NOT poison
+       `_PATTERN_CACHE` or `_VERIFIED_LIVE_PGAME_KEYS`, and `F10` MUST self-heal even if pre-poisoned!
+    2. Caster-owned `D2StatListStrc` nodes where `+0x00` is a `pMemPool` heap pointer (`!= unit_addr`),
+       `+0x08/+0x0C` is the caster (`Warlock` / `Tainted`), `+0x68` is a sibling node pointer (`!= actor_sl`),
+       and `pParent == actor_sl` sits at `+0x58` MUST still decode `State 227` & strip Tainted's `+66%` Fire Res!
+    3. `D2SkillsTxt` records with non-zero flag bits in `+0x02..+0x03` (`w_hi = 0x2820 > 0x00FF`) and
+       `UnitAny.pSkills` at `+0x178` MUST decode `MonHolyFreeze (365)` + `slvl` cleanly!
+    4. Bound Urdar (`txt=189`) with `Stat ID 20 = 42` in `FullStats` MUST report `0%` block (`none`) because
+       Urdar lacks `ShieldBlockOverride` and `mBL & SH`.
+    """
+    from src.memory_probe import (
+        CachedAmmoPoller,
+        _INGAME_RESCAN_COUNTS,
+        _LAST_UNVERIFIED_SCAN_AT,
+        _PATTERN_CACHE,
+        _VERIFIED_LIVE_PGAME_KEYS,
+    )
+    from tests.test_memory_probe import _build_minimal_pe_header
+
+    _PATTERN_CACHE.clear()
+    _VERIFIED_LIVE_PGAME_KEYS.clear()
+    _LAST_UNVERIFIED_SCAN_AT.clear()
+    _INGAME_RESCAN_COUNTS.clear()
+
+    reader = FakeProcessMemoryReader(base_address=0x140000000, image_size=0x30000)
+    reader._pid = 10476
+    _build_minimal_pe_header(reader.image)
+
+    # Phase 1: D2R.exe mid-unpacking (`ClientTable == 0`, `v1-strict` at 0x1500 still encrypted `0xCC`,
+    # while ONE `server-pgame-v3-movtest` at 0x2200 points to a fake DirectX heap object with unit-like bytes!)
+    reader.image[0x1500 : 0x1500 + 24] = b"\xCC" * 24
+    bogus_ppgame_rva = 0xB100
+    bogus_heap_addr = 0x210000000
+    bogus_player_like = 0x210010000
+    # Plant accidental bytes at `bogus_heap_addr + 0x1A00` that would have scored >= 30 on an unguarded 544-offset sweep!
+    reader.write_heap(bogus_player_like, struct.pack("<IIII", UNIT_PLAYER, 0, 1, 1) + b"\x00" * 0x40)
+    bogus_block = bytearray(0x4000)
+    struct.pack_into("<Q", bogus_block, 0x1A00, bogus_player_like)
+    reader.write_heap(bogus_heap_addr, bytes(bogus_block))
+    struct.pack_into("<Q", reader.image, bogus_ppgame_rva, bogus_heap_addr)
+
+    fp_instr = 0x2200
+    rel_fp = bogus_ppgame_rva - (fp_instr + 7)
+    reader.image[fp_instr : fp_instr + 3] = bytes.fromhex("48 89 05")
+    struct.pack_into("<i", reader.image, fp_instr + 3, rel_fp)
+    reader.image[fp_instr + 7 : fp_instr + 11] = bytes.fromhex("48 85 C0 74")
+
+    poller = CachedAmmoPoller()
+    early_poll = poller.poll(reader, now_monotonic=100.0)
+    assert early_poll.in_game is False
+    # MUST NOT have poisoned `_PATTERN_CACHE` or `_VERIFIED_LIVE_PGAME_KEYS` with `bogus_ppgame_rva`!
+    cache_key = (reader.pid, reader.base_address)
+    assert cache_key not in _PATTERN_CACHE
+    assert cache_key not in _VERIFIED_LIVE_PGAME_KEYS
+
+    # Phase 2: D2R finishes unpacking `server-pgame-v1-strict` at 0x1500 -> `ppgame_rva = 0xA200`
+    ppgame_rva = 0xA200
+    instr_rva = 0x1500
+    rel_disp = ppgame_rva - (instr_rva + 7)
+    reader.image[instr_rva : instr_rva + 3] = bytes.fromhex("48 89 05")
+    struct.pack_into("<i", reader.image, instr_rva + 3, rel_disp)
+    reader.image[instr_rva + 7 : instr_rva + 19] = bytes.fromhex("48 85 C0 0F 84 10 00 00 00 44 8B C7")
+
+    pgame_addr = 0x220000000
+    struct.pack_into("<Q", reader.image, ppgame_rva, pgame_addr)
+
+    # Populate Warlock `WinnieOff` + Tainted (`743`, uid=50) + Bound Urdar (`189`, uid=2) in town/field!
+    player_addr = 0x250001000
+    pdata_addr = 0x250001300
+    reader.write_heap(pdata_addr, b"WinnieOff\x00" + b"\x00" * 22)
+    _write_actor_unit(
+        reader,
+        player_addr,
+        unit_type=UNIT_PLAYER,
+        txt_no=CLASS_ID_WARLOCK,
+        unit_id=1,
+        mode=5,
+        unit_data_addr=pdata_addr,
+    )
+
+    tainted_addr = 0x250012000
+    t_sl = tainted_addr + 0x300
+    t_ent = tainted_addr + 0x500
+    reader.write_heap(t_ent, struct.pack("<HHi", 0, 6, 7235 << 8) + struct.pack("<HHi", 0, 7, 7235 << 8))
+    tsl_b = bytearray(0x110)
+    struct.pack_into("<II", tsl_b, 0x08, UNIT_MONSTER, 50)
+    struct.pack_into("<I", tsl_b, 0x1C, 0x80000000)
+    struct.pack_into("<QQQ", tsl_b, OFFSET_STATLIST_BASE_ARR, t_ent, 2, 2)
+    reader.write_heap(t_sl, bytes(tsl_b))
+    _write_actor_unit(reader, tainted_addr, unit_type=UNIT_MONSTER, txt_no=TXT_WARLOCK_TAINTED, unit_id=50, mode=2, statlist_addr=t_sl)
+
+    # Bound Urdar (`txt=189`, uid=2, mlvl=88, HP=17680/17680, Stat#20=42, FireRes=289 raw w/ +66 Tainted -> 223 net!)
+    urdar_addr = 0x250020000
+    urdar_md = 0x250020300
+    urdar_sl = 0x250020600
+    urdar_sk = 0x250022000
+    mempool_ptr = 0x250099000
+    reader.write_heap(mempool_ptr, b"\xAA" * 0x40)
+
+    md_b = bytearray(0x40)
+    md_b[0x1A] = 0x08
+    md_b[0x20:0x27] = bytes([7, 9, 17, 5, 6, 27, 30])
+    reader.write_heap(urdar_md, bytes(md_b))
+
+    # Build child `D2StatListStrc` nodes with `+0x00 = mempool_ptr (!= urdar_addr)`, `pParent @ +0x58 == urdar_sl`,
+    # AND `+0x68 = sibling_node_ptr (!= urdar_sl)` — the exact layout that previously failed `matches_target_unit`!
+    node_bind = 0x250021000
+    node_fire = 0x250021200
+    ent_bind = 0x250021500
+    ent_fire = 0x250021700
+
+    reader.write_heap(ent_bind, struct.pack("<HHi", 0, 25, 694) + struct.pack("<HHi", 0, 349, 73))
+    nb_buf = bytearray(0x80)
+    struct.pack_into("<Q", nb_buf, 0x00, mempool_ptr)
+    struct.pack_into("<II", nb_buf, 0x08, UNIT_PLAYER, 1)
+    struct.pack_into("<I", nb_buf, 0x14, STATE_BIND_DEMON_UNDERLING)
+    struct.pack_into("<I", nb_buf, 0x1C, 0x20)
+    struct.pack_into("<QQQ", nb_buf, OFFSET_STATLIST_BASE_ARR, ent_bind, 2, 2)
+    struct.pack_into("<Q", nb_buf, 0x58, urdar_sl)  # pParent at +0x58!
+    reader.write_heap(node_bind, bytes(nb_buf))
+
+    reader.write_heap(ent_fire, struct.pack("<HHi", 0, 39, 66))
+    nf_buf = bytearray(0x80)
+    struct.pack_into("<Q", nf_buf, 0x00, mempool_ptr)
+    struct.pack_into("<II", nf_buf, 0x08, UNIT_MONSTER, 50)
+    struct.pack_into("<I", nf_buf, 0x14, STATE_RESIST_FIRE)
+    struct.pack_into("<I", nf_buf, 0x1C, 0x20)
+    struct.pack_into("<QQQ", nf_buf, OFFSET_STATLIST_BASE_ARR, ent_fire, 1, 1)
+    struct.pack_into("<Q", nf_buf, 0x58, urdar_sl)   # pParent at +0x58!
+    struct.pack_into("<Q", nf_buf, 0x68, node_bind)  # Sibling link at +0x68!
+    reader.write_heap(node_fire, bytes(nf_buf))
+
+    full_ent = 0x250020C00
+    reader.write_heap(
+        full_ent,
+        b"".join(
+            struct.pack("<HHi", 0, sid, val)
+            for sid, val in (
+                (6, 17680 << 8),
+                (7, 17680 << 8),
+                (12, 88),
+                (20, 42),   # Engine-populated ToBlock=42 on Urdar — must be gated to 0% ('none')!
+                (25, 694),
+                (31, 1590),
+                (36, 66),
+                (37, 0),
+                (39, 289),  # 223 own + 66 Tainted aura -> must strip back to 223!
+                (41, 223),
+                (43, 148),
+                (45, 73),
+                (349, 73),
+            )
+        ),
+    )
+    usl_b = bytearray(0x110)
+    struct.pack_into("<II", usl_b, 0x08, UNIT_MONSTER, 2)
+    struct.pack_into("<I", usl_b, 0x1C, 0x80000000)
+    struct.pack_into("<QQQ", usl_b, OFFSET_STATLIST_FULL_ARR, full_ent, 13, 16)
+    struct.pack_into("<Q", usl_b, OFFSET_STATLIST_MYSTATS, node_fire)
+    reader.write_heap(urdar_sl, bytes(usl_b))
+
+    # Build `D2SkillsTxt` entries WITH high flag bits at `+0x02..+0x03` (`0x2820 > 0x00FF`)
+    # and store `pSkills` on `UnitAny + 0x178` (beyond old 0x160 read cap!), with `dwSkillLevel` at `+0x38`
+    # while `+0x28` holds `par3 = 1`!
+    skills_txt_base = 0x2A0000000
+    for sk_id in (0, 365):
+        t_addr = skills_txt_base + sk_id * 0x260
+        reader.write_heap(t_addr, struct.pack("<HHIII", sk_id, 0x2820, 0x11223344, 0, 0))
+
+    sk_node0 = urdar_sk + 0x100
+    sk_node1 = urdar_sk + 0x180
+    n0 = bytearray(0x48)
+    struct.pack_into("<QQ", n0, 0x00, skills_txt_base + 0 * 0x260, sk_node1)
+    struct.pack_into("<I", n0, 0x38, 1)
+    reader.write_heap(sk_node0, bytes(n0))
+
+    n1 = bytearray(0x48)
+    struct.pack_into("<QQ", n1, 0x00, skills_txt_base + 365 * 0x260, 0)
+    struct.pack_into("<I", n1, 0x28, 1)   # Non-level param=1 at +0x28
+    struct.pack_into("<I", n1, 0x38, 15)  # Real MonHolyFreeze Lv.15 at +0x38!
+    reader.write_heap(sk_node1, bytes(n1))
+
+    reader.write_heap(urdar_sk, struct.pack("<QQQQ", sk_node0, sk_node0, 0, 0))
+
+    u_raw = bytearray(0x190)
+    struct.pack_into("<IIII", u_raw, 0x00, UNIT_MONSTER, 189, 2, 2)
+    struct.pack_into("<Q", u_raw, OFFSET_UNIT_DATA, urdar_md)
+    struct.pack_into("<Q", u_raw, OFFSET_UNIT_STATS, urdar_sl)
+    struct.pack_into("<Q", u_raw, 0x178, urdar_sk)
+    reader.write_heap(urdar_addr, bytes(u_raw))
+
+    pgame_buf = bytearray(0x3800)
+    struct.pack_into("<Q", pgame_buf, OFFSET_PGAME_PLAYERS + (1 & 0x7F) * 8, player_addr)
+    struct.pack_into("<Q", pgame_buf, OFFSET_PGAME_MONSTERS + (2 & 0x7F) * 8, urdar_addr)
+    struct.pack_into("<Q", pgame_buf, OFFSET_PGAME_MONSTERS + (50 & 0x7F) * 8, tainted_addr)
+    reader.write_heap(pgame_addr, bytes(pgame_buf))
+
+    # Deliberately poison BOTH `_PATTERN_CACHE` AND `_VERIFIED_LIVE_PGAME_KEYS` to prove `F10` STILL self-heals!
+    _PATTERN_CACHE[cache_key] = (0, "", reader.base_address + bogus_ppgame_rva, "server-pgame-v3-movtest")
+    _VERIFIED_LIVE_PGAME_KEYS.add(cache_key)
+
+    comp = extract_companion_gossip_from_reader(reader)
+    assert comp.in_game is True
+    assert comp.kind == "bound_demon"
+    bd = comp.bound_demon
+    assert bd is not None and bd.found is True
+    assert bd.txt_file_no == 189
+    assert bd.has_bind_state is True
+    assert bd.block_pct == 0 and bd.block_source == "none"
+    assert bd.res_fire_raw == 289
+    assert bd.tainted_fire_res_stripped == 66
+    assert bd.res_fire == 223
+    assert len(bd.auras) == 1
+    assert bd.auras[0].skill_id == 365
+    assert bd.auras[0].skill_level == 15
+

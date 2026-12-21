@@ -565,6 +565,7 @@ class DecodedSkill:
     skill_id: int
     skill_level: int
     skill_mode: int = 0
+    raw_dwords: tuple[int, ...] = ()
 
 
 @dataclass(slots=True)
@@ -575,6 +576,7 @@ class DecodedStateNode:
     owner_type: int
     owner_id: int
     stats: dict[tuple[int, int], int] = field(default_factory=dict)
+    header_dwords: tuple[int, ...] = ()
 
 
 @dataclass(slots=True)
@@ -959,6 +961,26 @@ class D2RMemoryAnalyzer:
                     + counts[UNIT_OBJECT] * 2
                 )
                 if score >= 25:
+                    # Extra guard for non-0x2230 blind sweeps: verify at least one genuine Player unit
+                    # (with valid ASCII PlayerData name or 0x01020304 pInventory) so DirectX/UI heap
+                    # buffers can NEVER false-positive during early D2R.exe `.text` unpacking!
+                    if base_off != OFFSET_PGAME_PLAYERS:
+                        verified_player = False
+                        for b_idx in range(UNIT_HASH_BUCKETS):
+                            (p_ptr,) = struct.unpack_from("<Q", block, b_idx * 8)
+                            if not p_ptr or not self.is_heap_ptr(p_ptr):
+                                continue
+                            p_hdr = self.r.read_bytes(p_ptr, 16)
+                            if not p_hdr or len(p_hdr) < 16:
+                                continue
+                            ut, tno, uid, _ = struct.unpack("<IIII", p_hdr)
+                            if ut == UNIT_PLAYER and uid != 0xFFFFFFFF and tno <= 16:
+                                inv_a, _ = self.find_unit_inventory(p_ptr)
+                                if inv_a != 0 or self.read_player_name(p_ptr) != "":
+                                    verified_player = True
+                                    break
+                        if not verified_player:
+                            continue
                     return pgame, base_off, score, counts
 
         return pgame, OFFSET_PGAME_PLAYERS, 0, empty
@@ -1532,12 +1554,17 @@ class D2RMemoryAnalyzer:
                 else 0
             )
             base_arr_ptr = struct.unpack_from("<Q", root_raw, OFFSET_STATLIST_BASE_ARR)[0]
+            excluded_root_offs = {
+                OFFSET_STATLIST_FULL_ARR,
+                OFFSET_STATLIST_FULL_ARR + 8,
+                OFFSET_STATLIST_FULL_ARR + 16,
+            }
 
-            # Seed traversal from `pMyStats (+0xD8)` and `pMyLastList (+0xD0)` first, then nearby child slots
+            # Seed traversal from `pMyStats (+0xD8)` and `pMyLastList (+0xD0)` first, then all extended child pointer slots
             seed_offsets = [OFFSET_STATLIST_MYSTATS, OFFSET_STATLIST_MYLAST] + [
                 off
-                for off in range(0x80, min(len(root_raw) - 7, 0xE1), 8)
-                if off not in (OFFSET_STATLIST_MYSTATS, OFFSET_STATLIST_MYLAST)
+                for off in range(0x80, len(root_raw) - 7, 8)
+                if off not in (OFFSET_STATLIST_MYSTATS, OFFSET_STATLIST_MYLAST) and off not in excluded_root_offs
             ]
             queue: deque[tuple[int, bool]] = deque()
             for s_off in seed_offsets:
@@ -1553,7 +1580,7 @@ class D2RMemoryAnalyzer:
             visited: set[int] = {actor_sl}
             steps = 0
             while queue and steps < 64:
-                curr_sl, is_direct_my_stats = queue.popleft()
+                curr_sl, is_direct_seed = queue.popleft()
                 if curr_sl in visited or not self.is_heap_ptr(curr_sl):
                     continue
                 visited.add(curr_sl)
@@ -1565,51 +1592,74 @@ class D2RMemoryAnalyzer:
 
                 cf18, cf1c = struct.unpack_from("<II", child_raw, 0x18) if len(child_raw) >= 0x20 else (0, 0)
                 if ((cf18 | cf1c) & 0x80000000) != 0:
-                    # Never cross into another Actor/Item's root StatListEx!
+                    # Never cross into an equipped Item's or another Actor's 0x110-byte root StatListEx!
                     continue
 
                 (u_backptr,) = struct.unpack_from("<Q", child_raw, 0x00)
                 o_type, o_id = struct.unpack_from("<II", child_raw, 0x08)
-                if o_type > 5 and not is_direct_my_stats:
+                if o_type > 5:
+                    o_type_10, o_id_10 = struct.unpack_from("<II", child_raw, 0x10)
+                    if o_type_10 <= 5:
+                        o_type, o_id = o_type_10, o_id_10
+                    elif not is_direct_seed:
+                        continue
+
+                # Note: On buff/aura `D2StatListStrc` nodes (e.g. Warlock's `Bind Demon` or Tainted's `Resist Fire`),
+                # `+0x08/+0x0C` holds the CASTER's `(o_type, o_id)` and `+0x00` may hold `pMemPool` or `pCasterUnit`!
+                # Check ALL link slots `+0x40..+0x78` for `pParent == actor_sl` so caster-owned buffs on THIS actor
+                # are 100% preserved while cross-actor caster links (`pParent == other_actor_sl`) are rejected!
+                link_ptrs: list[tuple[int, int]] = []
+                for l_off in range(0x40, min(len(child_raw) - 7, 0x79), 8):
+                    (l_ptr,) = struct.unpack_from("<Q", child_raw, l_off)
+                    if self.is_heap_ptr(l_ptr):
+                        link_ptrs.append((l_off, l_ptr))
+
+                has_actor_parent = any(l_ptr == actor_sl for (_loff, l_ptr) in link_ptrs)
+                points_to_foreign_root_sl = False
+                if not has_actor_parent:
+                    for _loff, l_ptr in link_ptrs:
+                        l_hdr = self.r.read_bytes(l_ptr, 0x20)
+                        if l_hdr and len(l_hdr) >= 0x20:
+                            lf18, lf1c = struct.unpack_from("<II", l_hdr, 0x18)
+                            if ((lf18 | lf1c) & 0x80000000) != 0 and l_ptr != actor_sl:
+                                points_to_foreign_root_sl = True
+                                break
+
+                if points_to_foreign_root_sl:
                     continue
 
-                # Verify target ownership so caster-side `pNextStatList (+0x70/+0x78)` never jumps to another unit!
-                has_parent_ref = False
-                foreign_parent_ref = False
-                for p_off in (0x68, 0x58):
-                    if p_off + 8 <= len(child_raw):
-                        (p_ptr,) = struct.unpack_from("<Q", child_raw, p_off)
-                        if p_ptr == actor_sl:
-                            has_parent_ref = True
-                            break
-                        if self.is_heap_ptr(p_ptr) and p_off == 0x68:
-                            foreign_parent_ref = True
-
                 matches_target_unit = (
-                    has_parent_ref
+                    has_actor_parent
                     or u_backptr == unit_addr
                     or (o_type == unit_type and o_id == unit_id and unit_id != 0)
+                    or is_direct_seed
                 )
                 if not matches_target_unit:
-                    if foreign_parent_ref or (u_backptr != 0 and self.is_heap_ptr(u_backptr)):
-                        continue
-                    if not is_direct_my_stats:
-                        continue
+                    continue
 
                 node_stats: dict[tuple[int, int], int] = {}
                 (b_ptr,) = struct.unpack_from("<Q", child_raw, OFFSET_STATLIST_BASE_ARR)
-                if b_ptr != 0:
-                    cnt = self._read_stat_array_entries(
+                if b_ptr != 0 and self.is_heap_ptr(b_ptr):
+                    self._read_stat_array_entries(
                         child_raw,
                         OFFSET_STATLIST_BASE_ARR,
                         node_stats,
                         require_strict_stat_id=True,
                     )
-                    if cnt == 0 and not is_direct_my_stats:
-                        continue
+
+                hdr_dwords: tuple[int, ...] = ()
+                if len(child_raw) >= 0x2C:
+                    hdr_dwords = struct.unpack_from("<7I", child_raw, 0x10)
+                elif len(child_raw) >= 0x20:
+                    hdr_dwords = struct.unpack_from("<4I", child_raw, 0x10)
 
                 state_id = self._infer_statlist_state_id(child_raw, node_stats)
                 if state_id == 0 and not node_stats:
+                    # Still traverse sibling links from a dummy head node if directly seeded from `actor_sl`
+                    if is_direct_seed or has_actor_parent:
+                        for l_off, nxt_ptr in link_ptrs:
+                            if nxt_ptr != actor_sl and nxt_ptr not in visited:
+                                queue.append((nxt_ptr, False))
                     continue
 
                 state_nodes.append(
@@ -1618,16 +1668,13 @@ class D2RMemoryAnalyzer:
                         owner_type=o_type if o_type <= 5 else 0xFFFFFFFF,
                         owner_id=o_id,
                         stats=node_stats,
+                        header_dwords=hdr_dwords,
                     )
                 )
 
-                # Follow `pMyStats` target-local sibling links (+0x48 / +0x50 first; +0x70 / +0x78 only when
-                # target back-reference is verified on the destination node)
-                for link_off in (0x48, 0x50, 0x60, 0x70, 0x78):
-                    if link_off + 8 <= len(child_raw):
-                        (nxt_ptr,) = struct.unpack_from("<Q", child_raw, link_off)
-                        if self.is_heap_ptr(nxt_ptr) and nxt_ptr not in visited:
-                            queue.append((nxt_ptr, link_off in (0x48, 0x50)))
+                for l_off, nxt_ptr in link_ptrs:
+                    if nxt_ptr != actor_sl and nxt_ptr not in visited:
+                        queue.append((nxt_ptr, False))
 
         return merged_map, base_map, full_map, state_nodes
 
@@ -1700,24 +1747,44 @@ class D2RMemoryAnalyzer:
         return f_type_flags, superunique_id, enchants, shield_comp, has_body_comps
 
     def _try_parse_skill_chain(self, sk_list_ptr: int) -> list[DecodedSkill] | None:
-        """Validate a candidate `D2SkillListStrc*` and decode its NULL-terminated `D2SkillStrc` chain."""
+        """Validate a candidate `D2SkillListStrc*` and decode its NULL-terminated `D2SkillStrc` chain.
+
+        CRITICAL D2R FIX: In `D2SkillsTxt`, `+0x00` is `uint16 wSkillId` (`0..460`) immediately followed
+        by `uint8 bFlags[...]` at `+0x02` (where aura/passive/town flags frequently set bits in byte `+0x03`,
+        making `w_hi > 0x00FF`!). Validates `D2SkillsTxt` pointers via table stride consistency + `D2SkillListStrc`
+        active-skill pointer membership rather than assuming `+0x02..+0x03` is zero padding!
+        """
         if not self.is_heap_ptr(sk_list_ptr):
             return None
         hdr = self.r.read_bytes(sk_list_ptr, 0x28)
-        if not hdr or len(hdr) < 0x10:
+        if not hdr or len(hdr) < 0x18:
             return None
 
         # Primary: `+0x00 = pFirstSkill`; Fallback: `+0x08 = pFirstSkill` if a pool ptr sits at `+0x00`
         for first_off in (0x00, 0x08):
-            if first_off + 8 > len(hdr):
+            if first_off + 16 > len(hdr):
                 continue
             (first_sk,) = struct.unpack_from("<Q", hdr, first_off)
             if not self.is_heap_ptr(first_sk):
                 continue
 
+            # Check sibling pointers on `D2SkillListStrc` (`pLeftSkill`, `pRightSkill`, `pUsedSkill`):
+            # in a genuine `D2SkillListStrc`, each slot is either NULL (0) or a valid heap `D2SkillStrc*`!
+            aux_ptrs: list[int] = []
+            aux_ok = True
+            for aux_off in range(first_off + 8, min(len(hdr) - 7, first_off + 25), 8):
+                (ap,) = struct.unpack_from("<Q", hdr, aux_off)
+                if ap != 0:
+                    if not self.is_heap_ptr(ap):
+                        aux_ok = False
+                        break
+                    aux_ptrs.append(ap)
+            if not aux_ok:
+                continue
+
             skills: list[DecodedSkill] = []
             visited_nodes: set[int] = set()
-            anchor_txt_ptr = 0
+            txt_pairs: list[tuple[int, int]] = []
             curr = first_sk
             valid_chain = True
 
@@ -1727,7 +1794,7 @@ class D2RMemoryAnalyzer:
                     break
                 visited_nodes.add(curr)
 
-                sk_raw = self._read_struct_prefix(curr, max_size=0x50, min_size=0x30)
+                sk_raw = self._read_struct_prefix(curr, max_size=0x58, min_size=0x30)
                 if not sk_raw or len(sk_raw) < 0x30:
                     valid_chain = False
                     break
@@ -1736,46 +1803,87 @@ class D2RMemoryAnalyzer:
                 if not is_valid_user_ptr(p_txt):
                     valid_chain = False
                     break
-                if anchor_txt_ptr == 0:
-                    anchor_txt_ptr = p_txt
-                elif abs(p_txt - anchor_txt_ptr) > 0x400000:
+                if txt_pairs and abs(p_txt - txt_pairs[0][0]) > 0x400000:
                     # All `D2SkillsTxt` records reside in one contiguous `<4MB` global table!
                     valid_chain = False
                     break
 
-                txt_hdr = self.r.read_bytes(p_txt, 8)
+                txt_hdr = self.r.read_bytes(p_txt, 16)
                 if not txt_hdr or len(txt_hdr) < 4:
                     valid_chain = False
                     break
-                (dw_skill_id,) = struct.unpack_from("<I", txt_hdr, 0x00)
-                if dw_skill_id > 500:
-                    # Fallback if upper 16 bits of `D2SkillsTxt + 0x02` hold flags instead of int32 skillId
-                    w_skill_id, w_hi = struct.unpack_from("<HH", txt_hdr, 0x00)
-                    if w_skill_id <= 500 and w_hi <= 0x00FF:
-                        dw_skill_id = w_skill_id
+
+                # `D2SkillsTxt + 0x00` is `int16 nSkillId` (`0..460`); `+0x02` is `bFlags` (arbitrary bits!).
+                # Also allow `+0x08` fallback if `+0x00` holds an 8-byte name pointer in a modded table layout.
+                (w_skill_id,) = struct.unpack_from("<H", txt_hdr, 0x00)
+                if w_skill_id > 460:
+                    cand_p0 = struct.unpack_from("<Q", txt_hdr, 0x00)[0] if len(txt_hdr) >= 12 else 0
+                    w_id_08 = struct.unpack_from("<H", txt_hdr, 0x08)[0] if len(txt_hdr) >= 10 else 9999
+                    if is_valid_user_ptr(cand_p0) and w_id_08 <= 460:
+                        w_skill_id = w_id_08
                     else:
                         valid_chain = False
                         break
 
+                # Verify uniform `sizeof(D2SkillsTxt)` stride across distinct skills in the chain!
+                if txt_pairs:
+                    p0, id0 = txt_pairs[0]
+                    dp = p_txt - p0
+                    did = int(w_skill_id) - id0
+                    if did == 0 and dp != 0:
+                        valid_chain = False
+                        break
+                    if did != 0:
+                        if (dp > 0) != (did > 0) or (dp % did) != 0:
+                            valid_chain = False
+                            break
+                        stride = dp // did
+                        if not (32 <= stride <= 4096):
+                            valid_chain = False
+                            break
+                txt_pairs.append((p_txt, int(w_skill_id)))
+
                 (sk_mode,) = struct.unpack_from("<I", sk_raw, 0x10)
-                # In x64 `D2SkillStrc`: `+0x28 = uint32 dwSkillLevel` (with `+0x30` / `+0x38` fallback)
-                slvl = 0
-                for lvl_off in (0x28, 0x30, 0x38):
+                raw_dwords: list[int] = []
+                for dw_off in range(0x18, min(len(sk_raw) - 3, 0x49), 4):
+                    raw_dwords.append(struct.unpack_from("<I", sk_raw, dw_off)[0])
+
+                # Extract `dwSkillLevel`: check `+0x28`, `+0x30`, `+0x38`, `+0x3C`, `+0x24`.
+                # For Aura skills (`w_skill_id in AURA_SKILL_INFO`), prefer an offset holding `>= 2` if `+0x28`
+                # holds `0` or a `1` flag/param while `+0x30`/`+0x38` holds the true rolled aura level (`2..60`)!
+                cand_levels: list[tuple[int, int]] = []
+                for lvl_off in (0x28, 0x30, 0x38, 0x3C, 0x24):
                     if lvl_off + 4 <= len(sk_raw):
                         (cand_lvl,) = struct.unpack_from("<I", sk_raw, lvl_off)
                         if 1 <= cand_lvl <= 99:
-                            slvl = int(cand_lvl)
+                            cand_levels.append((lvl_off, int(cand_lvl)))
+
+                slvl = cand_levels[0][1] if cand_levels else 0
+                if int(w_skill_id) in AURA_SKILL_INFO and slvl <= 1:
+                    for _loff, clvl in cand_levels:
+                        if 2 <= clvl <= 60:
+                            slvl = clvl
                             break
 
                 skills.append(
                     DecodedSkill(
-                        skill_id=int(dw_skill_id),
+                        skill_id=int(w_skill_id),
                         skill_level=slvl,
                         skill_mode=int(sk_mode),
+                        raw_dwords=tuple(raw_dwords),
                     )
                 )
 
                 if p_next == 0:
+                    # Single-node chain extra verification: ensure any non-null `pLeftSkill/pRightSkill`
+                    # on `D2SkillListStrc` points into `visited_nodes` (or `sk_mode <= 64` & `slvl > 0`)!
+                    if len(skills) == 1:
+                        if aux_ptrs and not any(ap in visited_nodes for ap in aux_ptrs):
+                            valid_chain = False
+                            break
+                        if sk_mode > 64 or slvl == 0:
+                            valid_chain = False
+                            break
                     return skills
                 curr = p_next
 
@@ -1785,16 +1893,17 @@ class D2RMemoryAnalyzer:
         return None
 
     def read_unit_skills(self, unit_addr: int) -> tuple[list[DecodedSkill], int]:
-        """Locate `UnitAny.pSkills` (`+0x108` primary, self-probed across `+0x98..+0x148`) and decode all skills."""
-        snap = self._read_struct_prefix(unit_addr, max_size=0x160, min_size=0xB8)
+        """Locate `UnitAny.pSkills` (`+0x108` primary, self-probed across `+0x40..+0x218`) and decode all skills."""
+        snap = self._read_struct_prefix(unit_addr, max_size=0x220, min_size=0xB8)
         if not snap:
             return [], 0
 
-        priority = [OFFSET_UNIT_SKILLS, 0x100, 0x110, 0xF8, 0xA8, 0xB0]
+        skip_known = {OFFSET_UNIT_DATA, OFFSET_UNIT_STATS, OFFSET_UNIT_INVENTORY, OFFSET_CLIENT_NEXT, OFFSET_SERVER_NEXT}
+        priority = [OFFSET_UNIT_SKILLS, 0x100, 0x110, 0xF8, 0xA8, 0xB0, 0x118, 0x120, 0x160, 0x168]
         probe_offsets = priority + [
             off
-            for off in range(0x98, min(len(snap) - 7, 0x149), 8)
-            if off not in priority
+            for off in list(range(0x98, len(snap) - 7, 8)) + list(range(0x40, min(len(snap) - 7, 0x81), 8))
+            if off not in priority and off not in skip_known
         ]
         for off in probe_offsets:
             if off + 8 > len(snap):
@@ -2746,6 +2855,35 @@ def run_memory_probe_with_reader(
                     f"| 电={bd_snap.res_light}% | 冰={bd_snap.res_cold}% | 毒={bd_snap.res_poison}%"
                 )
                 lines.append(f"    隐藏词缀 ID: {bd_snap.enchants} | 光环: {aura_desc} | 活跃状态: {bd_snap.active_states}")
+                if bd_snap.skills:
+                    sk_dump = ", ".join(
+                        f"id={s.skill_id}(Lv.{s.skill_level},mode={s.skill_mode},dw={list(s.raw_dwords[:6])})"
+                        for s in bd_snap.skills
+                    )
+                    lines.append(f"    技能链表 ({len(bd_snap.skills)} 项): {sk_dump}")
+                else:
+                    lines.append("    [Debug] 未检出技能链表，打印绑定恶魔 UnitAny 指针槽 (+0x40..+0x200) 供偏移核对：")
+                    u_dbg = analyzer._read_struct_prefix(bd_snap.unit_addr, max_size=0x208, min_size=0xC0)
+                    if u_dbg:
+                        ptr_notes: list[str] = []
+                        for uoff in range(0x40, len(u_dbg) - 7, 8):
+                            (uq,) = struct.unpack_from("<Q", u_dbg, uoff)
+                            if analyzer.is_heap_ptr(uq):
+                                peek_q = analyzer.read_u64(uq) or 0
+                                ptr_notes.append(f"+0x{uoff:03X}=0x{uq:X}(*0x{peek_q:X})")
+                        lines.append(f"      UnitAny ptrs: {', '.join(ptr_notes)}")
+                _, _, _, dbg_states = analyzer.read_actor_stat_details(
+                    bd_snap.unit_addr, unit_type=UNIT_MONSTER, unit_id=bd_snap.unit_id
+                )
+                if dbg_states:
+                    for sn in dbg_states:
+                        lines.append(
+                            f"      [StateNode] state={sn.state_id} owner=({sn.owner_type},{sn.owner_id}) "
+                            f"hdr_10_28={list(sn.header_dwords)} stats={dict(sn.stats)}"
+                        )
+                else:
+                    lines.append("    [Debug] 未检出 pMyStats 子状态节点，打印 StatListEx 非零槽位：")
+                    lines.extend(analyzer.dump_item_statlist_debug(bd_snap.unit_addr))
             else:
                 lines.append("  (当前未检出术士已绑定的野外恶魔单位。)")
 
@@ -2943,8 +3081,18 @@ def resolve_or_cache_tables(
                     best_client_name = spec.name
             elif spec.category == "server_pgame":
                 # Screen candidates strictly at known 0x2230 without 544-offset sweeps on non-pGame globals!
+                # CRITICAL STARTUP RACE GUARD: While D2R.exe is unpacking `.text` during launch, loose patterns
+                # `server-pgame-v2-branch` (24 total matches) or `server-pgame-v3-movtest` (23 total matches)
+                # can temporarily see `len(rva_hits) == 1` on a non-game `.data` global before `server-pgame-v1-strict`
+                # finishes decrypting! Only `server-pgame-v1-strict` (with `*target == 0` in Character Lobby) is
+                # allowed to tentatively claim `winning_ppgame_ptr` when `score == 0`!
                 _, _, score, _ = analyzer.validate_server_pgame(target, allow_offset_sweep=False)
-                if score > best_pgame_score or (winning_ppgame_ptr == 0 and len(rva_hits) == 1):
+                is_strict_lobby_null = (
+                    spec.name == "server-pgame-v1-strict"
+                    and len(rva_hits) == 1
+                    and (analyzer.read_u64(target) or 0) == 0
+                )
+                if score > best_pgame_score or (winning_ppgame_ptr == 0 and is_strict_lobby_null):
                     best_pgame_score = score
                     best_pgame_name = spec.name
                     winning_ppgame_ptr = target
@@ -3122,11 +3270,13 @@ def extract_valkyrie_snapshot_from_reader(reader: ProcessMemoryReader) -> Valkyr
     if ppgame_ptr:
         pgame, p_off, g_score, _ = analyzer.validate_server_pgame(ppgame_ptr)
 
-    # Self-healing when ClownRadar started BEFORE D2R.exe and initially scanned `.text` before `server-pgame` unpacked!
-    if (not ppgame_ptr or not pgame or g_score <= 0) and cache_key not in _VERIFIED_LIVE_PGAME_KEYS:
+    # Self-healing when ClownRadar started BEFORE D2R.exe (or cached a lobby/early-unpack ppGame):
+    # `F10` is an explicit on-demand user action, so ALWAYS try one fresh `.text` rescan if `g_score <= 0`!
+    if not ppgame_ptr or not pgame or g_score <= 0:
         logger.info(
-            "Valkyrie snapshot: cached ppGame (0x%X) not yet live-verified; forcing fresh AOB table rescan...",
+            "Valkyrie snapshot: cached ppGame (0x%X, score=%d) inactive; forcing fresh AOB table rescan...",
             ppgame_ptr,
+            g_score,
         )
         _, ppgame_ptr = resolve_or_cache_tables(reader, force_rescan=True)
         if ppgame_ptr:
@@ -3188,18 +3338,19 @@ def extract_valkyrie_snapshot_from_reader(reader: ProcessMemoryReader) -> Valkyr
 # Phase 2D Warlock Bound Demon (`Bind Demon`, Skill 382) & Class Dispatcher
 # ---------------------------------------------------------------------------
 
-# Reverse lookup from `states.txt` friendly aura state ID -> canonical Paladin/Monster Aura Skill ID
+# Reverse lookup from `states.txt` caster/target aura state ID -> canonical Paladin/Monster Aura Skill ID
 _FRIENDLY_STATE_TO_AURA_SKILL: dict[int, int] = {
     33: 98,   # Might
     34: 99,   # Prayer
+    35: 102,  # Holy Fire (`holyfire` caster state)
     36: 103,  # Thorns
     37: 104,  # Defiance
     40: 108,  # Blessed Aim
     41: 115,  # Vigor (`stamina`)
     42: 113,  # Concentration
-    43: 114,  # Holy Freeze (`holywind`)
+    43: 114,  # Holy Freeze (`holywind` caster state)
     45: 109,  # Cleansing
-    46: 118,  # Holy Shock
+    46: 118,  # Holy Shock (`holyshock` caster state)
     47: 119,  # Sanctuary
     48: 120,  # Meditation
     49: 122,  # Fanaticism
@@ -3260,36 +3411,40 @@ def _resolve_monster_block(
     shield_comp: int,
     has_body_comps: bool,
 ) -> tuple[int, str, int]:
-    """Return `(effective_block_pct, block_source, static_shield_block_pct)` for a Bound Demon."""
+    """Return `(effective_block_pct, block_source, static_shield_block_pct)` for a Bound Demon.
+
+    CRITICAL LIVE D2R 3.4 VERIFICATION: `D2Game` populates `Stat ID 20 (toblock)` from `monstats.txt`
+    on ALL monsters (e.g. Urdar `txt=189` gets `Stat#20 = 42`), but combat block checks gate `Stat#20`
+    strictly on `ShieldBlockOverride || (mBL && SH && bComponent[COMP_SHIELD])`! Therefore species absent
+    from `MONSTER_BLOCK_INFO` cannot block (`0%`, `'none'`).
+    """
     blk_entry = MONSTER_BLOCK_INFO.get(txt_file_no)
-    static_blk = 0
-    mode = 0
-    if blk_entry is not None:
-        bn, bnm, bh, mode = blk_entry
-        if mlvl >= 66:
-            static_blk = bh
-        elif mlvl >= 36:
-            static_blk = bnm
-        else:
-            static_blk = bn
+    if blk_entry is None:
+        return 0, "none", 0
 
-    if dynamic_block > 0:
-        return dynamic_block, "dynamic", (static_blk or dynamic_block)
+    bn, bnm, bh, mode = blk_entry
+    if mlvl >= 66:
+        static_blk = bh
+    elif mlvl >= 36:
+        static_blk = bnm
+    else:
+        static_blk = bn
 
-    if blk_entry is None or static_blk <= 0:
+    eff_pct = dynamic_block if dynamic_block > 0 else static_blk
+    if eff_pct <= 0:
         return 0, "none", 0
 
     if mode == 2:
         # ShieldBlockOverride == 1 (blocks unconditionally without shield)
-        return static_blk, "innate", static_blk
+        return eff_pct, "innate", static_blk
     if mode == 3:
         # `SHv` has no `nil` option -> every spawned unit holds a shield
-        return static_blk, "shield", static_blk
+        return eff_pct, "shield", static_blk
 
     # `mode == 1`: `SHv` includes `nil` (e.g. Dark Hunter `nil,buc,lrg,kit`)
     if has_body_comps and shield_comp == 0:
         return 0, "no_shield", static_blk
-    return static_blk, "shield", static_blk
+    return eff_pct, "shield", static_blk
 
 
 def _resolve_bound_demon_auras(
@@ -3342,19 +3497,17 @@ def _resolve_bound_demon_auras(
         # Cross-verify linear skill level formula if self/player state node is present
         lvl = sk.skill_level
         lvl_src = "skill_list"
-        if lvl <= 0:
-            if self_node is not None:
-                self_flat = {sid: val for (sid, lay), val in self_node.stats.items() if lay == 0}
-                inferred = _infer_aura_level_from_state_stats(sk.skill_id, self_flat, is_caster_self=True)
-                if inferred > 0:
-                    lvl = inferred
-                    lvl_src = "state_formula"
-            if lvl <= 0 and player_node is not None:
-                pl_flat = {sid: val for (sid, lay), val in player_node.stats.items() if lay == 0}
-                inferred = _infer_aura_level_from_state_stats(sk.skill_id, pl_flat, is_caster_self=False)
-                if inferred > 0:
-                    lvl = inferred
-                    lvl_src = "state_formula"
+        inferred_lvl = 0
+        if self_node is not None:
+            self_flat = {sid: val for (sid, lay), val in self_node.stats.items() if lay == 0}
+            inferred_lvl = _infer_aura_level_from_state_stats(sk.skill_id, self_flat, is_caster_self=True)
+        if inferred_lvl <= 0 and player_node is not None:
+            pl_flat = {sid: val for (sid, lay), val in player_node.stats.items() if lay == 0}
+            inferred_lvl = _infer_aura_level_from_state_stats(sk.skill_id, pl_flat, is_caster_self=False)
+
+        if inferred_lvl > 0 and (lvl <= 1 or (lvl != inferred_lvl and inferred_lvl in sk.raw_dwords)):
+            lvl = inferred_lvl
+            lvl_src = "state_formula"
 
         if assoc_state > 0:
             seen_aura_states.add(assoc_state)
@@ -3368,8 +3521,8 @@ def _resolve_bound_demon_auras(
             )
         )
 
-    # Fallback: recover friendly aura directly from state nodes owned by `(UNIT_MONSTER, demon_uid)`
-    # in case `pSkills` was stripped or shifted
+    # Fallback: recover friendly or caster-self aura (including Holy Freeze `43`, Holy Fire `35`, Holy Shock `46`)
+    # directly from state nodes owned by `(UNIT_MONSTER, demon_uid)` in case `pSkills` was stripped or shifted!
     if not auras:
         for is_self, node_list in ((True, demon_states), (False, player_states)):
             for node in node_list:
@@ -3384,6 +3537,14 @@ def _resolve_bound_demon_auras(
                     continue
                 flat = {sid: val for (sid, lay), val in node.stats.items() if lay == 0 and val != 0}
                 inferred = _infer_aura_level_from_state_stats(sk_id, flat, is_caster_self=is_self)
+                # Also check if `D2StatListStrc` header carries `(dwSkillNo, dwSLvl)` directly!
+                if inferred <= 0 and len(node.header_dwords) >= 5:
+                    for idx_sk, dw_val in enumerate(node.header_dwords[:-1]):
+                        if dw_val in (sk_id, 365, 368, 369, 428):
+                            nxt_lvl = node.header_dwords[idx_sk + 1]
+                            if 1 <= nxt_lvl <= 60:
+                                inferred = int(nxt_lvl)
+                                break
                 seen_aura_states.add(node.state_id)
                 auras.append(
                     BoundDemonAuraInfo(
@@ -3604,10 +3765,11 @@ def extract_bound_demon_snapshot_from_reader(reader: ProcessMemoryReader) -> Bou
     if ppgame_ptr:
         pgame, p_off, g_score, _ = analyzer.validate_server_pgame(ppgame_ptr)
 
-    if (not ppgame_ptr or not pgame or g_score <= 0) and cache_key not in _VERIFIED_LIVE_PGAME_KEYS:
+    if not ppgame_ptr or not pgame or g_score <= 0:
         logger.info(
-            "Bound Demon snapshot: cached ppGame (0x%X) not yet live-verified; forcing fresh AOB table rescan...",
+            "Bound Demon snapshot: cached ppGame (0x%X, score=%d) inactive; forcing fresh AOB table rescan...",
             ppgame_ptr,
+            g_score,
         )
         _, ppgame_ptr = resolve_or_cache_tables(reader, force_rescan=True)
         if ppgame_ptr:
@@ -3637,7 +3799,12 @@ def extract_companion_gossip_from_reader(reader: ProcessMemoryReader) -> Compani
     if ppgame_ptr:
         pgame, p_off, g_score, _ = analyzer.validate_server_pgame(ppgame_ptr)
 
-    if (not ppgame_ptr or not pgame or g_score <= 0) and cache_key not in _VERIFIED_LIVE_PGAME_KEYS:
+    if not ppgame_ptr or not pgame or g_score <= 0:
+        logger.info(
+            "Companion gossip: cached ppGame (0x%X, score=%d) inactive; forcing fresh AOB table rescan...",
+            ppgame_ptr,
+            g_score,
+        )
         _, ppgame_ptr = resolve_or_cache_tables(reader, force_rescan=True)
         if ppgame_ptr:
             pgame, p_off, g_score, _ = analyzer.validate_server_pgame(ppgame_ptr)
