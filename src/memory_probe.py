@@ -35,13 +35,17 @@ from typing import Protocol
 from src.d2r_monster_dict import (
     AURA_SKILL_INFO,
     DEMON_SPECIES_TXT_IDS,
+    MONLVL_SCALE_TABLE,
     MONSTER_BLOCK_INFO,
+    MONSTER_COMBAT_INFO,
+    MONSTER_INNATE_RES_TABLE,
     MONSTER_SPECIES_I18N,
     MONUMOD_INFO,
     NON_BINDABLE_PET_TXT_IDS,
     STATE_BIND_DEMON_CASTER,
     STATE_BIND_DEMON_UNDERLING,
     STATE_RESIST_FIRE,
+    STATE_SHRINE_RES_FIRE,
     SUPERUNIQUE_NAMES_I18N,
     TXT_WARLOCK_TAINTED,
     WARLOCK_FIXED_DEMON_TXT_IDS,
@@ -628,6 +632,31 @@ class BoundDemonSnapshot:
     skills: list[DecodedSkill] = field(default_factory=list)
     auras: list[BoundDemonAuraInfo] = field(default_factory=list)
     active_states: list[int] = field(default_factory=list)
+    # Single-hit physical & elemental combat damage breakdown
+    base_a1_min: int = 0
+    base_a1_max: int = 0
+    base_a2_min: int = 0
+    base_a2_max: int = 0
+    flat_normal_damage: int = 0   # Stat#111 `item_normaldamage` (Bind Demon Grief-style flat +Dmg!)
+    phys_a1_min: int = 0
+    phys_a1_max: int = 0
+    phys_a2_min: int = 0
+    phys_a2_max: int = 0
+    damage_source: str = "none"   # "memory_stats" | "casc_table" | "none"
+    elem_fire_min: int = 0
+    elem_fire_max: int = 0
+    elem_light_min: int = 0
+    elem_light_max: int = 0
+    elem_cold_min: int = 0
+    elem_cold_max: int = 0
+    elem_magic_min: int = 0
+    elem_magic_max: int = 0
+    elem_poison_total: int = 0
+    elem_poison_sec: int = 0
+    spectral_hit_min: int = 0
+    spectral_hit_max: int = 0
+    crushing_blow_pct: int = 0
+    crit_pct: int = 0
     error_detail: str = ""
 
 
@@ -1560,10 +1589,11 @@ class D2RMemoryAnalyzer:
                 OFFSET_STATLIST_FULL_ARR + 16,
             }
 
-            # Seed traversal from `pMyStats (+0xD8)` and `pMyLastList (+0xD0)` first, then all extended child pointer slots
+            # Seed traversal from `pMyStats (+0xD8)` and `pMyLastList (+0xD0)` first, then all extended
+            # (`0x80..0x108`) and base (`0x48..0x78`) child state pointer slots on `StatListEx`!
             seed_offsets = [OFFSET_STATLIST_MYSTATS, OFFSET_STATLIST_MYLAST] + [
                 off
-                for off in range(0x80, len(root_raw) - 7, 8)
+                for off in list(range(0x80, len(root_raw) - 7, 8)) + list(range(0x48, min(len(root_raw) - 7, 0x79), 8))
                 if off not in (OFFSET_STATLIST_MYSTATS, OFFSET_STATLIST_MYLAST) and off not in excluded_root_offs
             ]
             queue: deque[tuple[int, bool]] = deque()
@@ -2847,7 +2877,12 @@ def run_memory_probe_with_reader(
                 )
                 lines.append(
                     f"    HP={bd_snap.hp}/{bd_snap.max_hp} | Def={bd_snap.defense} | Block={bd_snap.block_pct}%({bd_snap.block_source}) "
-                    f"| ED=+{bd_snap.damage_percent}%"
+                    f"| ED=+{bd_snap.damage_percent}% | FlatDmg(Stat#111)=+{bd_snap.flat_normal_damage} | AR={bd_snap.attack_rating}"
+                )
+                lines.append(
+                    f"    单锤物理伤害 ({bd_snap.damage_source}): A1={bd_snap.phys_a1_min}-{bd_snap.phys_a1_max} (base {bd_snap.base_a1_min}-{bd_snap.base_a1_max}) "
+                    f"| A2={bd_snap.phys_a2_min}-{bd_snap.phys_a2_max} (base {bd_snap.base_a2_min}-{bd_snap.base_a2_max}) "
+                    f"| CB={bd_snap.crushing_blow_pct}% | Crit={bd_snap.crit_pct}%"
                 )
                 lines.append(
                     f"    六维净抗性: 物={bd_snap.res_physical}% | 魔={bd_snap.res_magic}% | 火={bd_snap.res_fire}% "
@@ -2872,9 +2907,35 @@ def run_memory_probe_with_reader(
                                 peek_q = analyzer.read_u64(uq) or 0
                                 ptr_notes.append(f"+0x{uoff:03X}=0x{uq:X}(*0x{peek_q:X})")
                         lines.append(f"      UnitAny ptrs: {', '.join(ptr_notes)}")
-                _, _, _, dbg_states = analyzer.read_actor_stat_details(
+                dbg_merged, dbg_base, dbg_full, dbg_states = analyzer.read_actor_stat_details(
                     bd_snap.unit_addr, unit_type=UNIT_MONSTER, unit_id=bd_snap.unit_id
                 )
+                lines.append(
+                    f"    [RawStats] BaseStats({len(dbg_base)}): "
+                    + ", ".join(f"{sid}={val}" if lay == 0 else f"{sid}[{lay}]={val}" for (sid, lay), val in sorted(dbg_base.items()))
+                )
+                lines.append(
+                    f"    [RawStats] FullStats({len(dbg_full)}): "
+                    + ", ".join(f"{sid}={val}" if lay == 0 else f"{sid}[{lay}]={val}" for (sid, lay), val in sorted(dbg_full.items()))
+                )
+                if bd_snap.elem_fire_max > 0 or bd_snap.elem_light_max > 0 or bd_snap.elem_cold_max > 0 or bd_snap.spectral_hit_max > 0:
+                    lines.append(
+                        f"    附伤明细: 火=+{bd_snap.elem_fire_min}-{bd_snap.elem_fire_max} | 电=+{bd_snap.elem_light_min}-{bd_snap.elem_light_max} "
+                        f"| 冰=+{bd_snap.elem_cold_min}-{bd_snap.elem_cold_max} | 魔法打击=+{bd_snap.spectral_hit_min}-{bd_snap.spectral_hit_max}"
+                    )
+                p_sel = _select_active_player_unit(analyzer, players)
+                if p_sel is not None:
+                    p_dbg_m, _, _, _ = analyzer.read_actor_stat_details(p_sel[0], unit_type=UNIT_PLAYER, unit_id=p_sel[2])
+                    p_dbg_sk, _ = analyzer.read_unit_skills(p_sel[0])
+                    sk382_b = next((s.skill_level for s in p_dbg_sk if s.skill_id == 382), 0)
+                    sk376_b = next((s.skill_level for s in p_dbg_sk if s.skill_id == 376), 0)
+                    sk382_e = _effective_warlock_demon_tab_slvl(sk382_b, 382, p_dbg_m)
+                    sk376_e = _effective_warlock_demon_tab_slvl(sk376_b, 376, p_dbg_m)
+                    lines.append(
+                        f"    [PlayerSkillCheck] BindDemon(382): base={sk382_b}, eff={sk382_e} | "
+                        f"SummonTainted(376): base={sk376_b}, eff={sk376_e}"
+                    )
+                _ = dbg_merged
                 if dbg_states:
                     for sn in dbg_states:
                         lines.append(
@@ -3559,6 +3620,193 @@ def _resolve_bound_demon_auras(
     return auras
 
 
+def _dm_curve_int(slvl: int, val_min: int, val_max: int) -> int:
+    """Blizzard `dm` diminishing-returns skill curve: `((110*slvl)*(max-min))/(100*(slvl+6)) + min`."""
+    if slvl <= 0:
+        return 0
+    return int(((110 * slvl) * (val_max - val_min)) // (100 * (slvl + 6)) + val_min)
+
+
+def _effective_warlock_demon_tab_slvl(
+    base_slvl: int,
+    skill_id: int,
+    player_merged: dict[tuple[int, int], int],
+) -> int:
+    """Compute effective Warlock Demons-tab (`SkillPage=1`, tab `21` / `56`) skill level from hard points + `+Skills`."""
+    if base_slvl <= 0:
+        return 0
+    bonus = (
+        max(0, player_merged.get((127, 0), 0))  # item_allskills (+Battle Command)
+        + max(0, player_merged.get((83, CLASS_ID_WARLOCK), 0))  # item_addclassskills (Warlock=7)
+        + max(
+            0,
+            player_merged.get((188, 21), 0),
+            player_merged.get((188, (CLASS_ID_WARLOCK << 3) | 0), 0),
+        )  # item_addskill_tab (Warlock Demons tab: linear 21 or packed 56)
+        + max(0, player_merged.get((107, skill_id), 0))  # item_singleskill
+        + max(0, player_merged.get((97, skill_id), 0))   # item_nonclassskill
+    )
+    return base_slvl + bonus
+
+
+def _resolve_bound_demon_combat_damage(
+    *,
+    txt_file_no: int,
+    mlvl: int,
+    f_type_flags: int,
+    enchants: list[int],
+    merged_m: dict[tuple[int, int], int],
+    bind_demon_slvl: int,
+) -> dict[str, int | str]:
+    """Compute exact single-hit physical (A1/A2), elemental/enchant, AR, Crushing Blow, and Crit stats.
+
+    Combines live `FullStats` (`Stat#21..24`, `Stat#111 item_normaldamage` Grief-style flat +Dmg,
+    `Stat#25 damagepercent`, `Stat#48..59`, `Stat#136`, `Stat#19`) with CASC `monstats.txt` × `monlvl.txt`
+    and `monprop.txt` ground-truth fallbacks.
+    """
+    diff_idx = 2 if mlvl >= 66 else (1 if mlvl >= 36 else 0)
+    clamped_lvl = max(1, min(110, mlvl if mlvl > 0 else 85))
+    lvl_row = MONLVL_SCALE_TABLE.get(clamped_lvl, (100, 100, 100, 100, 100, 100))
+    dm_scale = lvl_row[diff_idx]
+    th_scale = lvl_row[3 + diff_idx]
+
+    casc_a1_min = casc_a1_max = casc_a2_min = casc_a2_max = 0
+    casc_ar = casc_crit = casc_cb = 0
+    c_row = MONSTER_COMBAT_INFO.get(txt_file_no)
+    if c_row is not None:
+        off = diff_idx * 4
+        raw_a1_mn, raw_a1_mx, raw_a2_mn, raw_a2_mx = c_row[off : off + 4]
+        raw_th = c_row[12 + diff_idx]
+        casc_crit = c_row[15]
+        casc_cb = c_row[17] if diff_idx == 2 else (c_row[16] if diff_idx == 1 else 0)
+        no_ratio = c_row[18]
+        if no_ratio:
+            casc_a1_min, casc_a1_max = raw_a1_mn, raw_a1_mx
+            casc_a2_min, casc_a2_max = raw_a2_mn, raw_a2_mx
+            casc_ar = raw_th
+        else:
+            casc_a1_min = (raw_a1_mn * dm_scale) // 100
+            casc_a1_max = (raw_a1_mx * dm_scale) // 100
+            casc_a2_min = (raw_a2_mn * dm_scale) // 100
+            casc_a2_max = (raw_a2_mx * dm_scale) // 100
+            casc_ar = (raw_th * th_scale) // 100
+
+    mem_a1_min = merged_m.get((21, 0), 0)
+    mem_a1_max = merged_m.get((22, 0), 0)
+    mem_a2_min = merged_m.get((23, 0), 0)
+    mem_a2_max = merged_m.get((24, 0), 0)
+
+    # `Stat ID 111` (`item_normaldamage`): Bind Demon's Grief-style flat `+Damage` (`50 + 25*(slvl-1)`, e.g. +900 at Lv.35)
+    flat_dmg = merged_m.get((111, 0), 0)
+    if flat_dmg <= 0:
+        mod_sk = merged_m.get((350, 0), 0)
+        mod_lvl = merged_m.get((351, 0), 0)
+        eff_bind_slvl = mod_lvl if (mod_lvl > 0 and mod_sk in (0, 382)) else bind_demon_slvl
+        if eff_bind_slvl > 0:
+            flat_dmg = 50 + 25 * (eff_bind_slvl - 1)
+
+    dmg_pct = merged_m.get((25, 0), 0)
+    ed_mult = max(10, 100 + dmg_pct)
+
+    damage_source = "none"
+    base_a1_min = base_a1_max = 0
+    eff_a1_min = eff_a1_max = 0
+    if mem_a1_max > 0:
+        damage_source = "memory_stats"
+        # Guard against double-adding `flat_dmg` if `D2Game` already folded `Stat#111` into `Stat#21..22`
+        if flat_dmg > 0 and casc_a1_min > 0 and mem_a1_min >= casc_a1_min + int(flat_dmg * 0.8):
+            base_a1_min = max(1, mem_a1_min - flat_dmg)
+            base_a1_max = max(base_a1_min, mem_a1_max - flat_dmg)
+            eff_a1_min, eff_a1_max = mem_a1_min, mem_a1_max
+        else:
+            base_a1_min, base_a1_max = mem_a1_min, mem_a1_max
+            eff_a1_min, eff_a1_max = mem_a1_min + flat_dmg, mem_a1_max + flat_dmg
+    elif casc_a1_max > 0:
+        damage_source = "casc_table"
+        base_a1_min, base_a1_max = casc_a1_min, casc_a1_max
+        eff_a1_min, eff_a1_max = casc_a1_min + flat_dmg, casc_a1_max + flat_dmg
+
+    base_a2_min = base_a2_max = 0
+    eff_a2_min = eff_a2_max = 0
+    if mem_a2_max > 0:
+        if flat_dmg > 0 and casc_a2_min > 0 and mem_a2_min >= casc_a2_min + int(flat_dmg * 0.8):
+            base_a2_min = max(1, mem_a2_min - flat_dmg)
+            base_a2_max = max(base_a2_min, mem_a2_max - flat_dmg)
+            eff_a2_min, eff_a2_max = mem_a2_min, mem_a2_max
+        else:
+            base_a2_min, base_a2_max = mem_a2_min, mem_a2_max
+            eff_a2_min, eff_a2_max = mem_a2_min + flat_dmg, mem_a2_max + flat_dmg
+    elif casc_a2_max > 0 and damage_source != "none":
+        base_a2_min, base_a2_max = casc_a2_min, casc_a2_max
+        eff_a2_min, eff_a2_max = casc_a2_min + flat_dmg, casc_a2_max + flat_dmg
+
+    phys_a1_min = (eff_a1_min * ed_mult) // 100 if eff_a1_max > 0 else 0
+    phys_a1_max = (eff_a1_max * ed_mult) // 100 if eff_a1_max > 0 else 0
+    phys_a2_min = (eff_a2_min * ed_mult) // 100 if eff_a2_max > 0 else 0
+    phys_a2_max = (eff_a2_max * ed_mult) // 100 if eff_a2_max > 0 else 0
+
+    # Elemental & Poison stats (direct `Stat#48..59` first, plus `monumod.txt` 66%..100% Unique enchant swing hooks)
+    f_min, f_max = merged_m.get((48, 0), 0), merged_m.get((49, 0), 0)
+    l_min, l_max = merged_m.get((50, 0), 0), merged_m.get((51, 0), 0)
+    m_min, m_max = merged_m.get((52, 0), 0), merged_m.get((53, 0), 0)
+    c_min, c_max = merged_m.get((54, 0), 0), merged_m.get((55, 0), 0)
+
+    p_total = p_sec = 0
+    p_rmin, p_rmax = merged_m.get((57, 0), 0), merged_m.get((58, 0), 0)
+    p_frames = merged_m.get((59, 0), 0)
+    if (p_rmin > 0 or p_rmax > 0) and p_frames > 0:
+        p_total = max(1, int(round(((p_rmin + p_rmax) / 2.0) * p_frames / 256.0)))
+        p_sec = max(1, int(round(p_frames / 25.0)))
+
+    spec_min = spec_max = 0
+    if base_a1_max > 0:
+        is_champ_only = (f_type_flags & 0x04) != 0 and (f_type_flags & 0x0A) == 0
+        e_lo, e_hi = (33, 50) if is_champ_only else (66, 100)
+        if 9 in enchants and f_max <= 0:
+            f_min, f_max = max(1, (base_a1_min * e_lo) // 100), max(1, (base_a1_max * e_hi) // 100)
+        if 17 in enchants and l_max <= 0:
+            l_min, l_max = max(1, (base_a1_min * e_lo) // 100), max(1, (base_a1_max * e_hi) // 100)
+        if 18 in enchants and c_max <= 0:
+            c_min, c_max = max(1, (base_a1_min * e_lo) // 100), max(1, (base_a1_max * e_hi) // 100)
+        if 27 in enchants:
+            spec_min, spec_max = max(1, (base_a1_min * e_lo) // 100), max(1, (base_a1_max * e_hi) // 100)
+
+    mem_ar = merged_m.get((19, 0), 0)
+    ar_pct = merged_m.get((119, 0), 0)
+    final_ar = mem_ar if mem_ar > 0 else ((casc_ar * (100 + ar_pct)) // 100 if casc_ar > 0 else 0)
+
+    cb_pct = max(merged_m.get((136, 0), 0), casc_cb)
+    crit_pct = min(100, casc_crit + merged_m.get((141, 0), 0))
+
+    return {
+        "base_a1_min": base_a1_min,
+        "base_a1_max": base_a1_max,
+        "base_a2_min": base_a2_min,
+        "base_a2_max": base_a2_max,
+        "flat_normal_damage": flat_dmg,
+        "phys_a1_min": phys_a1_min,
+        "phys_a1_max": phys_a1_max,
+        "phys_a2_min": phys_a2_min,
+        "phys_a2_max": phys_a2_max,
+        "damage_source": damage_source,
+        "elem_fire_min": f_min,
+        "elem_fire_max": f_max,
+        "elem_light_min": l_min,
+        "elem_light_max": l_max,
+        "elem_cold_min": c_min,
+        "elem_cold_max": c_max,
+        "elem_magic_min": m_min,
+        "elem_magic_max": m_max,
+        "elem_poison_total": p_total,
+        "elem_poison_sec": p_sec,
+        "spectral_hit_min": spec_min,
+        "spectral_hit_max": spec_max,
+        "crushing_blow_pct": cb_pct,
+        "crit_pct": crit_pct,
+        "attack_rating": final_ar,
+    }
+
+
 def _extract_bound_demon_from_tables(
     analyzer: D2RMemoryAnalyzer,
     players: list[tuple[int, int, int, int]],
@@ -3572,12 +3820,27 @@ def _extract_bound_demon_from_tables(
         return BoundDemonSnapshot(attached=True, in_game=False, found=False)
 
     p_addr, p_class, p_uid, p_name = chosen_player
-    _, _, _, player_states = analyzer.read_actor_stat_details(p_addr, unit_type=UNIT_PLAYER, unit_id=p_uid)
+    player_merged, _, _, player_states = analyzer.read_actor_stat_details(
+        p_addr, unit_type=UNIT_PLAYER, unit_id=p_uid
+    )
+    player_skills, _ = analyzer.read_unit_skills(p_addr)
+    raw_bind_slvl = next((sk.skill_level for sk in player_skills if sk.skill_id == 382), 0)
+    raw_tainted_slvl = next((sk.skill_level for sk in player_skills if sk.skill_id == 376), 0)
+    bind_demon_slvl = _effective_warlock_demon_tab_slvl(raw_bind_slvl, 382, player_merged)
+    summon_tainted_slvl = _effective_warlock_demon_tab_slvl(raw_tainted_slvl, 376, player_merged)
 
-    # Identify any alive Tainted (`txt == 743`) UnitIDs so we can double-confirm `Tainted Resist Fire` ownership
-    tainted_uids: set[int] = {
-        m_uid for (_ma, m_txt, m_uid, m_mode) in monsters if m_txt == TXT_WARLOCK_TAINTED and m_mode not in (0, 12)
-    }
+    # Identify any alive Tainted (`txt == 743`) units & read their `Skill 420 (Tainted Resist Fire)` level!
+    tainted_uids: set[int] = set()
+    expected_tainted_fres = 0
+    for t_addr, m_txt, m_uid, m_mode in monsters:
+        if m_txt == TXT_WARLOCK_TAINTED and m_mode not in (0, 12):
+            tainted_uids.add(m_uid)
+            t_skills, _ = analyzer.read_unit_skills(t_addr)
+            t_rf_lvl = next((sk.skill_level for sk in t_skills if sk.skill_id == 420), 0)
+            if t_rf_lvl <= 0:
+                t_rf_lvl = summon_tainted_slvl
+            if t_rf_lvl > 0:
+                expected_tainted_fres = max(expected_tainted_fres, _dm_curve_int(t_rf_lvl, 15, 70))
 
     scored_candidates: list[tuple[int, BoundDemonSnapshot]] = []
 
@@ -3675,6 +3938,55 @@ def _extract_bound_demon_from_tables(
             if is_resist_fire_node:
                 tainted_fire_bonus += f_add
 
+        # Double-insurance differential check when Tainted (`743`) is alive outside town:
+        # In D2R 3.4, `Blood Oath` (`Stat#349`) adds equally to F/L/C/P in `FullStats`, whereas Tainted's
+        # `Tainted Resist Fire (Skill 420)` adds `+15..+70%` ONLY to Fire (`FullStats[39]`) outside town
+        # (and `0%` inside town, as verified on live Urdar: 223% in town vs 288% in field = +65%!).
+        if (
+            tainted_fire_bonus == 0
+            and tainted_uids
+            and (39, 0) in full_m
+            and STATE_SHRINE_RES_FIRE not in state_ids
+        ):
+            diff_i = 2 if mlvl >= 66 else (1 if mlvl >= 36 else 0)
+            innate_row = MONSTER_INNATE_RES_TABLE.get(m_txt, (0,) * 12)
+            inn_f, inn_l, inn_c, inn_p = innate_row[diff_i * 4 : diff_i * 4 + 4]
+
+            base_f = base_m[(39, 0)] if (39, 0) in base_m else inn_f
+            base_l = base_m[(41, 0)] if (41, 0) in base_m else inn_l
+            base_c = base_m[(43, 0)] if (43, 0) in base_m else inn_c
+            base_p = base_m[(45, 0)] if (45, 0) in base_m else inn_p
+
+            delta_f = full_m.get((39, 0), 0) - base_f
+            delta_l = full_m.get((41, 0), 0) - base_l
+            delta_c = full_m.get((43, 0), 0) - base_c
+            delta_p = full_m.get((45, 0), 0) - base_p
+            common_all_res = full_m.get((349, 0), delta_p)
+
+            adj_df = delta_f
+            adj_dl = delta_l
+            adj_dc = delta_c
+            # Subtract single-element Unique enchants (+75%) ONLY if not already baked into `BaseStats`
+            if 9 in enchants and adj_df >= common_all_res + 75:
+                adj_df -= 75
+            if 17 in enchants and adj_dl >= common_all_res + 75:
+                adj_dl -= 75
+            if 18 in enchants and adj_dc >= common_all_res + 75:
+                adj_dc -= 75
+
+            peer_baselines: list[int] = []
+            if (41, 0) in full_m:
+                peer_baselines.append(adj_dl)
+            if (43, 0) in full_m:
+                peer_baselines.append(adj_dc)
+            baseline_res_gain = min(peer_baselines) if peer_baselines else common_all_res
+
+            fire_only_excess = adj_df - baseline_res_gain
+            if expected_tainted_fres > 0 and abs(fire_only_excess - expected_tainted_fres) <= 3:
+                tainted_fire_bonus = fire_only_excess
+            elif 15 <= fire_only_excess <= 70 and abs(baseline_res_gain - common_all_res) <= 2:
+                tainted_fire_bonus = fire_only_excess
+
         # Subtract `tainted_fire_bonus` when `FullStats (+0xE8)` aggregated it into `res_fire_raw`
         res_fire_net = (
             (res_fire_raw - tainted_fire_bonus)
@@ -3688,6 +4000,16 @@ def _extract_bound_demon_from_tables(
             demon_states=m_states,
             player_states=player_states,
         )
+
+        combat_dmg = _resolve_bound_demon_combat_damage(
+            txt_file_no=m_txt,
+            mlvl=mlvl,
+            f_type_flags=f_flags,
+            enchants=enchants,
+            merged_m=merged_m,
+            bind_demon_slvl=bind_demon_slvl,
+        )
+        final_ar_val = int(combat_dmg["attack_rating"]) or ar_val
 
         rank = 0
         if has_bind_state:
@@ -3719,7 +4041,7 @@ def _extract_bound_demon_from_tables(
             max_hp=max_hp_val,
             defense=defense,
             damage_percent=dmg_pct,
-            attack_rating=ar_val,
+            attack_rating=final_ar_val,
             velocity_percent=vel_pct,
             attack_rate=atk_rate,
             block_pct=eff_block,
@@ -3737,6 +4059,30 @@ def _extract_bound_demon_from_tables(
             skills=m_skills,
             auras=auras,
             active_states=sorted(set(state_ids)),
+            base_a1_min=int(combat_dmg["base_a1_min"]),
+            base_a1_max=int(combat_dmg["base_a1_max"]),
+            base_a2_min=int(combat_dmg["base_a2_min"]),
+            base_a2_max=int(combat_dmg["base_a2_max"]),
+            flat_normal_damage=int(combat_dmg["flat_normal_damage"]),
+            phys_a1_min=int(combat_dmg["phys_a1_min"]),
+            phys_a1_max=int(combat_dmg["phys_a1_max"]),
+            phys_a2_min=int(combat_dmg["phys_a2_min"]),
+            phys_a2_max=int(combat_dmg["phys_a2_max"]),
+            damage_source=str(combat_dmg["damage_source"]),
+            elem_fire_min=int(combat_dmg["elem_fire_min"]),
+            elem_fire_max=int(combat_dmg["elem_fire_max"]),
+            elem_light_min=int(combat_dmg["elem_light_min"]),
+            elem_light_max=int(combat_dmg["elem_light_max"]),
+            elem_cold_min=int(combat_dmg["elem_cold_min"]),
+            elem_cold_max=int(combat_dmg["elem_cold_max"]),
+            elem_magic_min=int(combat_dmg["elem_magic_min"]),
+            elem_magic_max=int(combat_dmg["elem_magic_max"]),
+            elem_poison_total=int(combat_dmg["elem_poison_total"]),
+            elem_poison_sec=int(combat_dmg["elem_poison_sec"]),
+            spectral_hit_min=int(combat_dmg["spectral_hit_min"]),
+            spectral_hit_max=int(combat_dmg["spectral_hit_max"]),
+            crushing_blow_pct=int(combat_dmg["crushing_blow_pct"]),
+            crit_pct=int(combat_dmg["crit_pct"]),
         )
         scored_candidates.append((rank, snap))
 

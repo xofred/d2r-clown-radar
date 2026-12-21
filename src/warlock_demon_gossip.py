@@ -245,13 +245,118 @@ def format_bound_demon_gossip_card(
     lbl_ed = ("额外ED", "額外ED", "Bonus ED")[li]
 
     ed_sign = "+" if snap.damage_percent >= 0 else ""
-    ed_html = (
-        f'&nbsp;&nbsp;<span style="color:#6E6559;">|</span>&nbsp;&nbsp;'
-        f'<span style="color:#A89B87; font-weight:600;">⚔️ {lbl_ed}:</span> '
-        f'<span style="color:#F5D962; font-weight:700;">{ed_sign}{snap.damage_percent}%</span>'
-        if snap.damage_percent != 0
-        else ""
-    )
+
+    # Format single-swing physical + heavy A2 + flat Grief-style bonus + Crushing Blow / Elemental Enchants!
+    dmg_block_html = ""
+    if snap.phys_a1_max > 0:
+        lbl_atk = ("单次普攻", "單次普攻", "Melee Hit")[li]
+        phys_word = ("物理", "物理", "Phys")[li]
+        a1_str = f"{snap.phys_a1_min:,} - {snap.phys_a1_max:,} {phys_word}"
+        a2_html = ""
+        if snap.phys_a2_max > 0 and (snap.phys_a2_min, snap.phys_a2_max) != (snap.phys_a1_min, snap.phys_a1_max):
+            a2_lbl = ("重击", "重擊", "Heavy")[li]
+            a2_html = (
+                f' <span style="color:#E5C278; font-size:12px;">'
+                f"({html.escape(a2_lbl)} {snap.phys_a2_min:,} - {snap.phys_a2_max:,})</span>"
+            )
+
+        # Sub-line 1: Formula breakdown (`基础 90-140 + 束缚点伤 +900 × (+694% ED) · 命中 3,874 · 💥25%粉碎 · 5%暴击`)
+        formula_bits: list[str] = []
+        base_lbl = ("基础", "基礎", "Base")[li]
+        if snap.flat_normal_damage > 0:
+            flat_lbl = ("束缚点伤", "束縛點傷", "Bind Flat")[li]
+            formula_bits.append(
+                f"{base_lbl} {snap.base_a1_min}-{snap.base_a1_max} + {flat_lbl} +{snap.flat_normal_damage}"
+            )
+        else:
+            formula_bits.append(f"{base_lbl} {snap.base_a1_min}-{snap.base_a1_max}")
+
+        if snap.damage_percent != 0:
+            formula_bits.append(f"× ({ed_sign}{snap.damage_percent}% ED)")
+
+        if snap.attack_rating > 0:
+            ar_lbl = ("命中", "命中", "AR")[li]
+            formula_bits.append(f"{ar_lbl} {snap.attack_rating:,}")
+
+        extra_combat_spans: list[str] = []
+        if snap.crushing_blow_pct > 0:
+            cb_txt = (
+                f"💥{snap.crushing_blow_pct}%粉碎打击",
+                f"💥{snap.crushing_blow_pct}%粉碎打擊",
+                f"💥{snap.crushing_blow_pct}% CB",
+            )[li]
+            extra_combat_spans.append(f'<span style="color:#FFB866; font-weight:700;">{html.escape(cb_txt)}</span>')
+        if snap.crit_pct > 0:
+            crit_txt = (f"{snap.crit_pct}%暴击", f"{snap.crit_pct}%暴擊", f"{snap.crit_pct}% Crit")[li]
+            extra_combat_spans.append(f'<span style="color:#CFC6B8;">{html.escape(crit_txt)}</span>')
+
+        formula_str = html.escape(" ".join(formula_bits[:2]))
+        if len(formula_bits) > 2:
+            formula_str += ' <span style="color:#6E6559;">·</span> ' + html.escape(" · ".join(formula_bits[2:]))
+        if extra_combat_spans:
+            formula_str += ' <span style="color:#6E6559;">·</span> ' + ' <span style="color:#6E6559;">·</span> '.join(
+                extra_combat_spans
+            )
+
+        # Sub-line 2: Attached Elemental / Spectral Hit bonus damage per swing
+        elem_spans: list[str] = []
+        if snap.elem_fire_max > 0:
+            f_lbl = ("火", "火", "Fire")[li]
+            elem_spans.append(
+                f'<span style="color:#FF8566;">🔥+{snap.elem_fire_min}-{snap.elem_fire_max}{f_lbl}</span>'
+            )
+        if snap.elem_light_max > 0:
+            l_lbl = ("电", "電", "Light")[li]
+            elem_spans.append(
+                f'<span style="color:#FFE066;">⚡+{snap.elem_light_min}-{snap.elem_light_max}{l_lbl}</span>'
+            )
+        if snap.elem_cold_max > 0:
+            c_lbl = ("冰", "冰", "Cold")[li]
+            elem_spans.append(
+                f'<span style="color:#72C8FF;">❄️+{snap.elem_cold_min}-{snap.elem_cold_max}{c_lbl}</span>'
+            )
+        if snap.elem_magic_max > 0:
+            m_lbl = ("魔", "魔", "Mag")[li]
+            elem_spans.append(
+                f'<span style="color:#B695FF;">✨+{snap.elem_magic_min}-{snap.elem_magic_max}{m_lbl}</span>'
+            )
+        if snap.elem_poison_total > 0:
+            p_txt = (
+                f"+{snap.elem_poison_total}毒/{snap.elem_poison_sec}s",
+                f"+{snap.elem_poison_total}毒/{snap.elem_poison_sec}s",
+                f"+{snap.elem_poison_total} Psn/{snap.elem_poison_sec}s",
+            )[li]
+            elem_spans.append(f'<span style="color:#5CE878;">🧪{html.escape(p_txt)}</span>')
+        if snap.spectral_hit_max > 0:
+            sp_txt = (
+                f"🌈魔法打击 +{snap.spectral_hit_min}-{snap.spectral_hit_max}随机元素",
+                f"🌈灌能打擊 +{snap.spectral_hit_min}-{snap.spectral_hit_max}隨機元素",
+                f"🌈Spectral +{snap.spectral_hit_min}-{snap.spectral_hit_max} Rand Elem",
+            )[li]
+            elem_spans.append(f'<span style="color:#9FD8E5;">{html.escape(sp_txt)}</span>')
+
+        elem_line_html = ""
+        if elem_spans:
+            elem_hdr = ("附伤: ", "附傷: ", "Add: ")[li]
+            elem_line_html = (
+                f'<br/><span style="color:#ABA192; font-size:11.5px; padding-left:14px;">'
+                f"└ {html.escape(elem_hdr)}"
+                + ' <span style="color:#5E564B;">·</span> '.join(elem_spans)
+                + "</span>"
+            )
+
+        dmg_block_html = (
+            f'<br/><span style="color:#A89B87; font-weight:600;">⚔️ {lbl_atk}:</span> '
+            f'<span style="color:#FFE066; font-weight:800;">{html.escape(a1_str)}</span>{a2_html}'
+            f'<br/><span style="color:#ABA192; font-size:11.5px; padding-left:14px;">└ {formula_str}</span>'
+            f"{elem_line_html}"
+        )
+    elif snap.damage_percent != 0:
+        dmg_block_html = (
+            f'&nbsp;&nbsp;<span style="color:#6E6559;">|</span>&nbsp;&nbsp;'
+            f'<span style="color:#A89B87; font-weight:600;">⚔️ {lbl_ed}:</span> '
+            f'<span style="color:#F5D962; font-weight:700;">{ed_sign}{snap.damage_percent}%</span>'
+        )
 
     vitals_html = (
         f'<div style="margin-bottom:6px; line-height:1.45;">'
@@ -259,10 +364,10 @@ def format_bound_demon_gossip_card(
         f'<span style="color:#FF857D; font-weight:700;">{html.escape(hp_str)}</span>{cap_tag}'
         f'&nbsp;&nbsp;<span style="color:#6E6559;">|</span>&nbsp;&nbsp;'
         f'<span style="color:#A89B87; font-weight:600;">🛡️ {lbl_def}:</span> '
-        f'<span style="color:#E8E2D5; font-weight:700;">{snap.defense:,}</span><br/>'
-        f'<span style="color:#A89B87; font-weight:600;">🔰 {lbl_blk}:</span> '
+        f'<span style="color:#E8E2D5; font-weight:700;">{snap.defense:,}</span>'
+        f'<br/><span style="color:#A89B87; font-weight:600;">🔰 {lbl_blk}:</span> '
         f'<span style="color:#D8D0C2; font-weight:600;">{html.escape(blk_str)}</span>'
-        f"{ed_html}"
+        f"{dmg_block_html}"
         f"</div>"
     )
 

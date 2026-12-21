@@ -930,3 +930,247 @@ def test_mid_unpack_pgame_poisoning_urdar_block_gate_mempool_statlists_and_skill
     assert bd.auras[0].skill_id == 365
     assert bd.auras[0].skill_level == 15
 
+
+def test_urdar_single_hit_club_damage_anti_double_count_and_differential_tainted_fire_strip(
+    tmp_path: Path,
+) -> None:
+    """Verify exact real-machine Lv.88 Hell Urdar (`IMG_8394..8396`) single-hit math & town/field Tainted Fire Res differential.
+
+    Covers:
+    1. Warlock `Bind Demon` `Lv.35` (`20` hard points + `+15` gear `+Skills`: `item_allskills=8`, `Warlock=3`,
+       `DemonsTab=4`) -> `flat_normal_damage = +900`, `ED = +694%` (`595%` skill + `99%` Extra Strong already in
+       `FullStats[25]`, never double-multiplied!):
+       - `A1` club hit = `(90 + 900)..(140 + 900) * 794 // 100` = `7,860 - 8,257` physical
+       - `A2` heavy smash = `(120 + 900)..(155 + 900) * 794 // 100` = `8,098 - 8,376` physical
+       - `25%` Crushing Blow (`monprop=blunderbore`), `5%` Crit, `+59-140` Fire, `+59-140` Light, `+59-140` Spectral.
+    2. Anti-double-count when `FullStats[21..24]` already folds `+900` (`990..1040` / `1020..1055`) vs raw `90..140`.
+    3. Differential Tainted Fire Res stripping when `pMyStats` lacks a `State 3` node:
+       - Outside town (`IMG_8395`: `FullStats[39]=288`, `Lv.32` Tainted -> `+65%`): strips `65%` -> `223%` net!
+       - Inside town (`IMG_8394`: `FullStats[39]=223` with Tainted still alive): strips `0%` -> stays `223%` net!
+    4. Tri-language (`zh-CN`, `zh-TW`, `en`) HTML damage lines & `memory_probe.log` `[RawStats]` / `[PlayerSkillCheck]`.
+    """
+    reader, pgame_addr = _setup_pgame_reader(pid=11888)
+    skills_txt_base = 0x290000000
+
+    # 1. Warlock Player (`class_id=7`, `uid=1`) with 20 hard points in `Bind Demon (382)` & 17 hard points in
+    #    `Summon Tainted (376)`, plus `+15` Demons-tab `+Skills` (`127=+8`, `83[7]=+3`, `188[21]=+4`) -> Lv.35 / Lv.32!
+    player_addr = 0x260001000
+    pdata_addr = 0x260001300
+    psl_addr = 0x260001600
+    psk_addr = 0x260001900
+    reader.write_heap(pdata_addr, b"WinnieOff\x00" + b"\x00" * 22)
+
+    p_full_ent = 0x260001C00
+    reader.write_heap(
+        p_full_ent,
+        b"".join(
+            struct.pack("<HHi", lay, sid, val)
+            for lay, sid, val in (
+                (0, 6, 2100 << 8),
+                (0, 12, 93),
+                (0, 127, 8),               # +8 All Skills
+                (CLASS_ID_WARLOCK, 83, 3), # +3 Warlock Skills
+                (21, 188, 4),              # +4 Demons Skill Tab (Warlock Only)
+            )
+        ),
+    )
+    psl_b = bytearray(0x110)
+    struct.pack_into("<II", psl_b, 0x08, UNIT_PLAYER, 1)
+    struct.pack_into("<I", psl_b, 0x1C, 0x80000000)
+    struct.pack_into("<QQQ", psl_b, OFFSET_STATLIST_FULL_ARR, p_full_ent, 5, 8)
+    reader.write_heap(psl_addr, bytes(psl_b))
+
+    _write_skill_chain(reader, psk_addr, skills_txt_base, [(376, 17), (382, 20)])
+    _write_actor_unit(
+        reader,
+        player_addr,
+        unit_type=UNIT_PLAYER,
+        txt_no=CLASS_ID_WARLOCK,
+        unit_id=1,
+        mode=2,
+        unit_data_addr=pdata_addr,
+        statlist_addr=psl_addr,
+        skills_addr=psk_addr,
+    )
+
+    # 2. Alive Tainted (`txt=743`, `uid=50`) — no `State 3` node linked onto Urdar's `pMyStats`!
+    tainted_addr = 0x260012000
+    t_sl = tainted_addr + 0x300
+    t_ent = tainted_addr + 0x500
+    reader.write_heap(t_ent, struct.pack("<HHi", 0, 6, 7235 << 8) + struct.pack("<HHi", 0, 7, 7235 << 8))
+    tsl_b = bytearray(0x110)
+    struct.pack_into("<II", tsl_b, 0x08, UNIT_MONSTER, 50)
+    struct.pack_into("<I", tsl_b, 0x1C, 0x80000000)
+    struct.pack_into("<QQQ", tsl_b, OFFSET_STATLIST_BASE_ARR, t_ent, 2, 2)
+    reader.write_heap(t_sl, bytes(tsl_b))
+    _write_actor_unit(
+        reader,
+        tainted_addr,
+        unit_type=UNIT_MONSTER,
+        txt_no=TXT_WARLOCK_TAINTED,
+        unit_id=50,
+        mode=2,
+        statlist_addr=t_sl,
+    )
+
+    # 3. Bound Lv.88 Hell Urdar (`txt=189`, `uid=2`) matching `IMG_8394` / `IMG_8395`:
+    #    Enchants = [7=Cursed, 9=Fire, 17=Light, 5=Strong, 6=Fast, 27=Spectral, 30=Aura], Holy Freeze (365) Lv.12
+    urdar_addr = 0x260020000
+    urdar_md = 0x260020300
+    urdar_sl = 0x260020600
+    urdar_sk = 0x260022000
+
+    umd_b = bytearray(0x40)
+    umd_b[0x1A] = 0x08
+    umd_b[0x20:0x27] = bytes([7, 9, 17, 5, 6, 27, 30])
+    reader.write_heap(urdar_md, bytes(umd_b))
+
+    # Only `STATE_BIND_DEMON_UNDERLING` in `pMyStats` (NO `State 3` node -> forces differential Tainted stripping!)
+    node_bind = 0x260021000
+    _write_state_node(
+        reader,
+        node_bind,
+        0x260021400,
+        target_unit_addr=urdar_addr,
+        parent_sl_addr=urdar_sl,
+        owner_type=UNIT_PLAYER,
+        owner_id=1,
+        state_id=STATE_BIND_DEMON_UNDERLING,
+        stats=[(0, 25, 694), (0, 349, 73)],
+    )
+    _write_skill_chain(reader, urdar_sk, skills_txt_base, [(0, 1), (365, 12)])
+
+    full_ent = 0x260020C00
+
+    def _write_urdar_full_stats(extra_stats: list[tuple[int, int]]) -> None:
+        raw_bytes = b"".join(struct.pack("<HHi", 0, sid, val) for sid, val in extra_stats)
+        reader.write_heap(full_ent, raw_bytes)
+        usl_b = bytearray(0x110)
+        struct.pack_into("<Q", usl_b, 0x00, urdar_addr)
+        struct.pack_into("<II", usl_b, 0x08, UNIT_MONSTER, 2)
+        struct.pack_into("<I", usl_b, 0x1C, 0x80000000)
+        struct.pack_into("<QQQ", usl_b, OFFSET_STATLIST_FULL_ARR, full_ent, len(extra_stats), len(extra_stats) + 2)
+        struct.pack_into("<Q", usl_b, OFFSET_STATLIST_MYSTATS, node_bind)
+        reader.write_heap(urdar_sl, bytes(usl_b))
+
+    _write_actor_unit(
+        reader,
+        urdar_addr,
+        unit_type=UNIT_MONSTER,
+        txt_no=189,
+        unit_id=2,
+        mode=2,
+        unit_data_addr=urdar_md,
+        statlist_addr=urdar_sl,
+        skills_addr=urdar_sk,
+    )
+
+    pgame_buf = bytearray(0x3800)
+    struct.pack_into("<Q", pgame_buf, OFFSET_PGAME_PLAYERS + (1 & 0x7F) * 8, player_addr)
+    struct.pack_into("<Q", pgame_buf, OFFSET_PGAME_MONSTERS + (2 & 0x7F) * 8, urdar_addr)
+    struct.pack_into("<Q", pgame_buf, OFFSET_PGAME_MONSTERS + (50 & 0x7F) * 8, tainted_addr)
+    reader.write_heap(pgame_addr, bytes(pgame_buf))
+
+    # Case A: Outside Town (`IMG_8395`: Fire Res = 288% raw, no Stat#21..24/111 in FullStats -> CASC + effective Skill 382 Lv.35!)
+    _write_urdar_full_stats(
+        [
+            (6, 17680 << 8),
+            (7, 17680 << 8),
+            (12, 88),
+            (25, 694),
+            (31, 1590),
+            (36, 66),
+            (37, 0),
+            (39, 288),  # 223 own + 65 Lv.32 Tainted Resist Fire!
+            (41, 223),
+            (43, 148),
+            (45, 73),
+            (349, 73),
+        ]
+    )
+    snap_field = extract_bound_demon_snapshot_from_reader(reader)
+    assert snap_field.found is True
+    assert snap_field.damage_source == "casc_table"
+    assert (snap_field.base_a1_min, snap_field.base_a1_max) == (90, 140)
+    assert (snap_field.base_a2_min, snap_field.base_a2_max) == (120, 155)
+    assert snap_field.flat_normal_damage == 900
+    assert (snap_field.phys_a1_min, snap_field.phys_a1_max) == (7860, 8257)
+    assert (snap_field.phys_a2_min, snap_field.phys_a2_max) == (8098, 8376)
+    assert snap_field.crushing_blow_pct == 25
+    assert snap_field.crit_pct == 5
+    assert (snap_field.elem_fire_min, snap_field.elem_fire_max) == (59, 140)
+    assert (snap_field.elem_light_min, snap_field.elem_light_max) == (59, 140)
+    assert (snap_field.spectral_hit_min, snap_field.spectral_hit_max) == (59, 140)
+    # Differential Tainted Fire Res stripping outside town: 288 -> 223 (+65 stripped!)
+    assert snap_field.res_fire_raw == 288
+    assert snap_field.tainted_fire_res_stripped == 65
+    assert snap_field.res_fire == 223
+
+    # Verify tri-language card rendering (`zh-CN`, `zh-TW`, `en`)
+    card_cn = format_bound_demon_gossip_card(snap_field, "zh-CN")
+    assert "单次普攻" in card_cn.html_body
+    assert "7,860 - 8,257 物理" in card_cn.html_body
+    assert "重击 8,098 - 8,376" in card_cn.html_body
+    assert "基础 90-140 + 束缚点伤 +900" in card_cn.html_body
+    assert "25%粉碎打击" in card_cn.html_body
+    assert "+59-140火" in card_cn.html_body
+    assert "+59-140电" in card_cn.html_body
+    assert "魔法打击 +59-140随机元素" in card_cn.html_body
+    assert "+65%，叠光环后 288%" in card_cn.html_body
+
+    card_tw = format_bound_demon_gossip_card(snap_field, "zh-TW")
+    assert "單次普攻" in card_tw.html_body
+    assert "重擊 8,098 - 8,376" in card_tw.html_body
+    assert "束縛點傷 +900" in card_tw.html_body
+    assert "25%粉碎打擊" in card_tw.html_body
+    assert "灌能打擊 +59-140隨機元素" in card_tw.html_body
+
+    card_en = format_bound_demon_gossip_card(snap_field, "en")
+    assert "Melee Hit" in card_en.html_body
+    assert "7,860 - 8,257 Phys" in card_en.html_body
+    assert "Heavy 8,098 - 8,376" in card_en.html_body
+    assert "Bind Flat +900" in card_en.html_body
+    assert "25% CB" in card_en.html_body
+    assert "Spectral +59-140 Rand Elem" in card_en.html_body
+
+    # Verify `memory_probe.log` Target C outputs `[RawStats]`, `单锤物理伤害`, and `[PlayerSkillCheck]`
+    probe_log = tmp_path / "memory_probe_urdar.log"
+    summary = run_memory_probe_with_reader(reader, probe_log)
+    assert summary.bound_demon_found is True
+    log_txt = probe_log.read_text(encoding="utf-8")
+    assert "单锤物理伤害 (casc_table): A1=7860-8257 (base 90-140) | A2=8098-8376 (base 120-155)" in log_txt
+    assert "[RawStats] FullStats(" in log_txt
+    assert "[PlayerSkillCheck] BindDemon(382): base=20, eff=35 | SummonTainted(376): base=17, eff=32" in log_txt
+
+    # Case B: Inside Town (`IMG_8394`: Fire Res = 223%, AND `FullStats[21..24]` ALREADY folded `+900` = `990..1040`!)
+    # Must strip `0%` Fire Res in town AND must NOT double-add `+900` onto `990..1040`!
+    _write_urdar_full_stats(
+        [
+            (6, 17680 << 8),
+            (7, 17680 << 8),
+            (12, 88),
+            (21, 990),
+            (22, 1040),
+            (23, 1020),
+            (24, 1055),
+            (25, 694),
+            (31, 1590),
+            (36, 66),
+            (37, 0),
+            (39, 223),  # Town: Tainted aura inactive!
+            (41, 223),
+            (43, 148),
+            (45, 73),
+            (111, 900),
+            (349, 73),
+        ]
+    )
+    snap_town = extract_bound_demon_snapshot_from_reader(reader)
+    assert snap_town.damage_source == "memory_stats"
+    assert (snap_town.base_a1_min, snap_town.base_a1_max) == (90, 140)
+    assert (snap_town.phys_a1_min, snap_town.phys_a1_max) == (7860, 8257)
+    assert (snap_town.phys_a2_min, snap_town.phys_a2_max) == (8098, 8376)
+    assert snap_town.tainted_fire_res_stripped == 0
+    assert snap_town.res_fire == 223
+
+
