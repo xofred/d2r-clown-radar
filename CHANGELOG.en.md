@@ -6,6 +6,22 @@ This project adheres to Semantic Versioning.
 
 ---
 
+## [v1.4.0] - 2026-12-22 — Warlock `F10` Bound Demon Live Inspector, Exact Single-Hit Damage & Net Fire Resist Stripping
+
+### ✨ Added & Improved
+- **Class-Aware `F10` Companion Routing & Warlock Bound Demon Live Inspector (`src/warlock_demon_gossip.py`, `src/d2r_monster_dict.py`, `src/memory_probe.py`)**:
+  - Pressing `F10` (or clicking **`Inspect Valkyrie / Bound Demon`** in the System Tray) now automatically dispatches by active character class: **Amazon (`0`)** inspects Valkyrie's 7 rolled items, while **Warlock (`7`)** inspects your active wild **Bound Demon (`Bind Demon`, Skill 382)** (non-Amazon/Warlock builds summoning a Valkyrie via *Peace* / *Harmony* automatically fall back to Valkyrie inspection).
+  - Embedded official D2R `3.4.29496.0` CASC tri-language tables covering all **751** monster species, **66** SuperUniques, **44** `MonUMod` boss modifiers, Paladin & monster Aura skills, **479** combat-scaled monster damage/AR/Crushing Blow profiles, and **56** block-capable monster species.
+  - **Exact Single-Hit Physical / Smite / Crushing Blow / Elemental Damage Breakdown**: Decodes `Bind Demon`'s hidden Grief-style flat `+Damage` stat (`Stat#111 item_normaldamage`, e.g., `+900` flat physical base damage at `Lv.35` scaled by total `%ED`!) alongside live `Stat#21..25` & CASC `monstats × monlvl` tables—displaying exact `A1` melee and `A2` heavy swing damage (automatically labeling `Skill 97` monsters like Urdars with **`Smite · 2.0s Stun`**), splitting self vs. external party aura `%ED` (e.g., **`+944% ED: 694% Self + 250% Aura`** with an Act 2 Might Mercenary), **`💥25% Crushing Blow`**, `5%` Crit, Holy Freeze melee cold damage, and `monlvl.txt L-DM`-accurate `Spectral Hit` bonus damage with transient last-swing roll deduplication.
+  - **6-Way NET Resistances with Automatic `Tainted Resist Fire` Aura Stripping**: Displays Physical, Magic, Fire, Lightning, Cold, and Poison resistances (`>=100%` highlighted with **`IMM`** immunity badges) while stripping temporary `+15%..+70%` Fire Resistance inflation from your summoned **Tainted (`魔污怪`)**'s *Tainted Resist Fire* aura outside town (via both child state-node inspection and innate-resist / peer-element differential verification) so net Fire Immunity thresholds match town truth.
+  - **Boss Affix & Exact Aura Level Inspector**: Distinguishes wild boss `MonUMod` rolls from baseline skill-granted mods, highlighting jackpot rolls (**`★ Cursed (5% Amp)`**, **`★ Fanaticism / Concentration / Holy Freeze / Conviction / Vigor`**) with exact skill levels and live buff/slow values.
+
+### 🐛 Bug Fixes & Memory Engine Hardening
+- **Eliminated Mid-Unpack Fallback AOB `ppGame` Cache Poisoning (`src/memory_probe.py`)**: Restricted `score == 0` lobby caching strictly to `server-pgame-v1-strict` with `*ppGame == 0`, required verified Player `pInventory` magic or ASCII character names on non-`0x2230` sweeps, and ensured `F10` always forces a fresh `.text` rescan whenever `g_score <= 0`.
+- **D2R `3.4` `D2SkillsTxt` Flag Compatibility, MemPool Child `StatList` Links, True Monster Block Gating & `Lv.80+` Player Experience Threshold**: Validated `D2SkillsTxt` pointers via uniform table stride (preserving monster aura skills with flag bits at `+0x02`); traversed child `D2StatListStrc` nodes holding `pMemPool` at `+0x00` via `+0x58/+0x68` `pParent` links; gated `Stat#20` block strictly on `ShieldBlockOverride || (mBL && SH && shield_component)` (eliminating Urdar's phantom `42%` block); and exempted `Stat#13/30` experience fields from the `500M` sanity cap so `Lv.80–99` player `FullStats` decode cleanly.
+
+---
+
 ## [v1.3.4] - 2026-12-14 — Fix Launch-Order Valkyrie Lookup Self-Healing & Total-Ammo Alert Thresholds
 
 ### 🐛 Bug Fixes & UX Improvements
