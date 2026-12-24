@@ -246,6 +246,7 @@ class ClownRadarController(QObject):
                     snap.equipped_qty,
                     snap.reserve_qty,
                     snap.character_name,
+                    snap.game_session_id,
                 )
                 total_qty = max(0, snap.equipped_qty) + max(0, snap.reserve_qty)
                 needs_critical_pulse = cfg.ammo_hud_enabled and snap.should_show and total_qty <= cfg.ammo_critical_warning
@@ -268,6 +269,7 @@ class ClownRadarController(QObject):
             self._stats_tracker.observe_game_state(
                 in_game=bool(result.attached and result.in_game),
                 character_name=result.character_name,
+                session_token=result.game_session_id,
             )
         if cfg.memory_probe_enabled and cfg.ammo_hud_enabled:
             self._ammo_hud.apply_snapshot(result)

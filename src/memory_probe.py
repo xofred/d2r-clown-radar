@@ -520,6 +520,7 @@ class BowAmmoSnapshot:
     equipped_qty: int = 0
     reserve_qty: int = 0
     character_name: str = ""
+    game_session_id: int = 0
 
 
 @dataclass(slots=True)
@@ -3231,15 +3232,22 @@ def extract_bow_ammo_snapshot_from_reader(reader: ProcessMemoryReader) -> BowAmm
     players_table = 0
     next_off = OFFSET_SERVER_NEXT
     items_table = 0
+    active_pgame = 0
 
     if ppgame_ptr:
+        cand_pgame = analyzer.read_u64(ppgame_ptr) or 0
+        if cand_pgame == 0:
+            # `ppgame_ptr` is resolved and `*ppGame == 0` -> player is on Character Selection Lobby (NOT in an offline map)!
+            # Never fall back to `ClientTable` here, because D2R renders the 3D lobby preview avatar in `ClientTable`!
+            return BowAmmoSnapshot(attached=True, in_game=False, should_show=False)
         pgame, p_off, g_score, _ = analyzer.validate_server_pgame(ppgame_ptr)
         if pgame and g_score > 0:
+            active_pgame = pgame
             players_table = pgame + p_off
             items_table = pgame + (p_off + 0xC00)
             next_off = OFFSET_SERVER_NEXT
 
-    if not players_table and client_table:
+    if not players_table and not ppgame_ptr and client_table:
         c_score, _ = analyzer.validate_client_unit_table(client_table)
         if c_score > 0:
             players_table = client_table + UNIT_PLAYER * 0x400
@@ -3262,6 +3270,7 @@ def extract_bow_ammo_snapshot_from_reader(reader: ProcessMemoryReader) -> BowAmm
             in_game=True,
             should_show=False,
             character_name=p_name,
+            game_session_id=active_pgame,
         )
 
     # CRITICAL FIX: In D2R 3.4, `Inventory.pFirstItem/pLastItem` only seeds 1-2 backpack grid nodes
@@ -3310,6 +3319,7 @@ def extract_bow_ammo_snapshot_from_reader(reader: ProcessMemoryReader) -> BowAmm
             in_game=True,
             should_show=False,
             character_name=p_name,
+            game_session_id=active_pgame,
         )
 
     reserve_qty = reserve_arrows if active_kind == "arrows" else reserve_bolts
@@ -3321,6 +3331,7 @@ def extract_bow_ammo_snapshot_from_reader(reader: ProcessMemoryReader) -> BowAmm
         equipped_qty=equipped_qty,
         reserve_qty=reserve_qty,
         character_name=p_name,
+        game_session_id=active_pgame,
     )
 
 
@@ -5007,12 +5018,8 @@ class CachedAmmoPoller:
                 return None, "ttl_lobby_fallback"
             return BowAmmoSnapshot(attached=True, in_game=False, should_show=False), "negative_hit"
 
-        if now >= st.expires_at:
-            return None, ("ttl_negative_fallback" if st.is_negative else "ttl_positive_refresh")
-
-        analyzer = D2RMemoryAnalyzer(reader)
-
-        # 1. Session / pGame check
+        # 1. Session / pGame check MUST run BEFORE soft TTL expiry so `Save & Exit` (*ppGame == 0)
+        #    or fast room recreation (*ppGame != st.pgame_addr) is ALWAYS classified immediately!
         if st.source_kind == "server_pgame":
             cur_pgame = analyzer.read_u64(st.ppgame_ptr_addr)
             if cur_pgame is None or cur_pgame == 0:
@@ -5020,6 +5027,9 @@ class CachedAmmoPoller:
             if cur_pgame != st.pgame_addr or not analyzer.is_heap_ptr(cur_pgame):
                 self._verified_pgame = None
                 return None, "pgame_changed"
+
+        if now >= st.expires_at:
+            return None, ("ttl_negative_fallback" if st.is_negative else "ttl_positive_refresh")
 
         # 2. Player UnitAny + death/revive mode + pInventory pointer check
         p_read_len = max(0xA0, st.player_inv_offset + 8)
@@ -5069,6 +5079,7 @@ class CachedAmmoPoller:
                     in_game=True,
                     should_show=False,
                     character_name=st.player_name,
+                    game_session_id=st.pgame_addr,
                 ),
                 "negative_hit",
             )
@@ -5123,6 +5134,7 @@ class CachedAmmoPoller:
                 equipped_qty=equipped_qty,
                 reserve_qty=reserve_qty,
                 character_name=st.player_name,
+                game_session_id=st.pgame_addr,
             ),
             "positive_hit",
         )
@@ -5243,7 +5255,12 @@ class CachedAmmoPoller:
                     self._verified_pgame = (reader.pid, pgame, p_off)
                     _VERIFIED_LIVE_PGAME_KEYS.add(cache_key)
 
-            if not players_table and c_score > 0:
+            # CRITICAL REAL-MACHINE FIX (`memory_probe 2.log` / `统计.png`):
+            # In D2R 3.4, the Character Selection Lobby renders the 3D character preview avatar inside
+            # `Client UnitHashTable` (`c_score > 0`, equipped bow & arrows present!) while `*ppGame == 0`!
+            # Therefore, whenever `ppgame_ptr != 0` and `cand_pgame == 0` (`*ppGame == 0`), the player is
+            # in the Character Selection Lobby (NOT in an offline map) and we MUST NOT fall back to `ClientTable`!
+            if not players_table and c_score > 0 and not (ppgame_ptr and cand_pgame == 0):
                 source_kind = "client_table"
                 players_table = client_table + UNIT_PLAYER * 0x400
                 items_table = client_table + UNIT_ITEM * 0x400
@@ -5289,6 +5306,7 @@ class CachedAmmoPoller:
                     in_game=True,
                     should_show=False,
                     character_name=p_name,
+                    game_session_id=pgame_addr,
                 ),
                 None,
                 aob_rpm,
@@ -5365,6 +5383,7 @@ class CachedAmmoPoller:
                     in_game=True,
                     should_show=False,
                     character_name=p_name,
+                    game_session_id=pgame_addr,
                 ),
                 cache_state,
                 aob_rpm,
@@ -5418,6 +5437,7 @@ class CachedAmmoPoller:
                 equipped_qty=equipped_qty,
                 reserve_qty=reserve_qty,
                 character_name=p_name,
+                game_session_id=pgame_addr,
             ),
             cache_state,
             aob_rpm,

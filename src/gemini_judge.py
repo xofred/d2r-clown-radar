@@ -192,10 +192,10 @@ class GeminiJudge:
     def _get_client(self, api_key: str) -> genai.Client:
         self._sync_system_proxy_env()
         if self._client is None or self._cached_key != api_key:
-            # 90s ceiling supports medium/high deep reasoning without premature 504 cuts
+            # 55s ceiling gives >2.5x headroom above typical 8-21s grounded calls while failing fast on dead proxy sockets
             self._client = genai.Client(
                 api_key=api_key,
-                http_options=types.HttpOptions(timeout=90_000),
+                http_options=types.HttpOptions(timeout=55_000),
             )
             self._cached_key = api_key
         return self._client

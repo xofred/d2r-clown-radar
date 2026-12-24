@@ -346,3 +346,164 @@ def test_controller_f11_and_select_r3_toggle_and_battle_net_zero_memory_safety(
         ctrl._ammo_hud.hide()
         ctrl._stats_tracker.close()
         ctrl._tray.hide()
+
+
+def test_bowazon_lobby_client_table_and_fast_pgame_reload_split_runs_cleanly(
+    tmp_path: Path,
+) -> None:
+    """Live regression test reproducing tonight's `统计.png` / `app.log` / `memory_probe 2.log` bug:
+
+    1. When D2R sits in the Character Selection Lobby (`*ppGame == 0`), `Client UnitHashTable` STILL holds
+       the 3D preview doll (`WillemDafoeBow`, equipped bow + 482 arrows, `c_score > 0`)!
+       - Both cold start in lobby AND `Save & Exit` after `3.0s` positive TTL (and after `3.5s` `lobby_idle` TTL!)
+         MUST report `in_game=False, should_show=False` (no Bow Ammo pill on lobby screen, and active Run ends!).
+    2. Even if an ultra-fast NVMe reload transitions directly from `pgame_1` to `pgame_2` between two 500ms
+       ticks without ever seeing `*ppGame == 0`, `game_session_id` (`pgame_addr`) splits the two runs cleanly!
+    3. Multi-character evening (`WinnieOff` Run #1 drops `庇护结界 60分`, then switches to `WillemDafoeBow` for
+       Runs #2 and #3) displays `(本晚2角色)` and `[备胎锁箱 · 60分 · 第1把 · WinnieOff]`.
+    """
+    import struct
+    from src.memory_probe import (
+        CachedAmmoPoller,
+        LOBBY_IDLE_FALLBACK_TTL_SEC,
+        POSITIVE_CACHE_TTL_SEC,
+        UNIT_ITEM,
+        UNIT_PLAYER,
+        _PATTERN_CACHE,
+        _VERIFIED_LIVE_PGAME_KEYS,
+    )
+    from tests.test_ammo_fast_cache import _build_populated_act_world
+
+    ctx = _build_populated_act_world(pid=14468, clutter_items=20)
+    reader = ctx["reader"]
+    ppgame_rva = int(ctx["ppgame_rva"])
+    pgame_1 = int(ctx["pgame_addr"])
+    player_addr = int(ctx["player_addr"])
+    bow_addr = int(ctx["bow_addr"])
+    eq_quiver_addr = int(ctx["eq_quiver_addr"])
+
+    # ALSO wire a live `Client UnitHashTable` inside `reader.image` holding the 3D lobby preview doll & bow/arrows!
+    client_table_rva = 0xC000
+    c_instr = 0x1800
+    rel_c = client_table_rva - (c_instr + 7)
+    # Match `client-unit-hash-v3-r14`: `4C 8D 35 <disp32> 49 8B ...`
+    reader.image[c_instr : c_instr + 3] = bytes.fromhex("4C 8D 35")
+    struct.pack_into("<i", reader.image, c_instr + 3, rel_c)
+    reader.image[c_instr + 7 : c_instr + 15] = bytes.fromhex("49 8B 86 00 04 00 00 48")
+
+    # Populate ClientTable player bucket & item buckets so `validate_client_unit_table` scores > 0 even in lobby!
+    struct.pack_into("<Q", reader.image, client_table_rva + UNIT_PLAYER * 0x400 + (1 & 0x7F) * 8, player_addr)
+    struct.pack_into("<Q", reader.image, client_table_rva + UNIT_ITEM * 0x400 + (101 & 0x7F) * 8, bow_addr)
+    struct.pack_into("<Q", reader.image, client_table_rva + UNIT_ITEM * 0x400 + (102 & 0x7F) * 8, eq_quiver_addr)
+
+    _PATTERN_CACHE.clear()
+    _VERIFIED_LIVE_PGAME_KEYS.clear()
+
+    poller = CachedAmmoPoller()
+    tracker = SessionStatsTracker(db_path=tmp_path / "tonight.db", now_mono=10.0, now_epoch=1_798_114_232.0)
+
+    # Phase A: Start in Character Selection Lobby (`*ppGame == 0`, 3D preview `ClientTable` populated!)
+    struct.pack_into("<Q", reader.image, ppgame_rva, 0)
+    s_lobby0 = poller.poll(reader, now_monotonic=10.0)
+    assert s_lobby0.in_game is False
+    assert s_lobby0.should_show is False
+    tracker.observe_game_state(
+        in_game=s_lobby0.in_game,
+        character_name=s_lobby0.character_name,
+        session_token=s_lobby0.game_session_id,
+        now_mono=10.0,
+        now_epoch=1_798_114_232.0,
+    )
+    assert tracker.snapshot(now_mono=15.0).run_number == 0
+
+    # Phase B: Warlock `WinnieOff` runs 1 game (`t=20 -> t=120`) and finds `庇护结界 (60分)`
+    tracker.observe_game_state(
+        in_game=True,
+        character_name="WinnieOff",
+        session_token=0x220001000,
+        now_mono=20.0,
+        now_epoch=1_798_114_242.0,
+    )
+    tracker.record_appraisal(
+        verdict="STASH",
+        item_name="庇护结界（哥德盾·3.3新版自带1孔）",
+        one_liner="3.3新版自带1孔且全抗45接近满变",
+        loot_score=60,
+        tooltip_fingerprint="the_ward|112|45|1",
+        now_mono=60.0,
+        now_epoch=1_798_114_282.0,
+    )
+    tracker.observe_game_state(in_game=False, now_mono=120.0, now_epoch=1_798_114_342.0)
+    assert tracker.snapshot(now_mono=121.0).completed_runs == 1
+
+    # Phase C: Switch to Bowazon (`CarbonBowazon`) in `pgame_1` at `t=130.0`
+    struct.pack_into("<Q", reader.image, ppgame_rva, pgame_1)
+    s_in1 = poller.poll(reader, now_monotonic=130.0)
+    assert s_in1.in_game is True and s_in1.should_show is True
+    assert s_in1.game_session_id == pgame_1
+    tracker.observe_game_state(
+        in_game=s_in1.in_game,
+        character_name=s_in1.character_name,
+        session_token=s_in1.game_session_id,
+        now_mono=130.0,
+        now_epoch=1_798_114_352.0,
+    )
+
+    # Save & Exit AFTER `POSITIVE_CACHE_TTL_SEC` (3.0s) expires (`t=235.0`) -> MUST NOT fall back to ClientTable!
+    struct.pack_into("<Q", reader.image, ppgame_rva, 0)
+    s_exit_ttl = poller.poll(reader, now_monotonic=235.0)
+    assert s_exit_ttl.in_game is False and s_exit_ttl.should_show is False
+    # Stay in lobby past `LOBBY_IDLE_FALLBACK_TTL_SEC` (`+4.0s`) -> STILL `in_game=False`!
+    s_still_lobby = poller.poll(reader, now_monotonic=235.0 + LOBBY_IDLE_FALLBACK_TTL_SEC + 0.5)
+    assert s_still_lobby.in_game is False and s_still_lobby.should_show is False
+
+    tracker.observe_game_state(
+        in_game=s_still_lobby.in_game,
+        character_name=s_still_lobby.character_name,
+        session_token=s_still_lobby.game_session_id,
+        now_mono=239.0,
+        now_epoch=1_798_114_461.0,
+    )
+    assert tracker.snapshot(now_mono=240.0).completed_runs == 2
+
+    # Phase D: Enter `pgame_2` at `t=250.0`, then simulate <500ms instant NVMe reload directly into `pgame_3` at `t=340.0`!
+    pgame_2 = pgame_1 + 0x400000
+    pgame_3 = pgame_1 + 0x800000
+    reader.write_heap(pgame_2, reader.heap[pgame_1])
+    reader.write_heap(pgame_3, reader.heap[pgame_1])
+
+    struct.pack_into("<Q", reader.image, ppgame_rva, pgame_2)
+    s_in2 = poller.poll(reader, now_monotonic=250.0)
+    assert s_in2.in_game is True and s_in2.game_session_id == pgame_2
+    tracker.observe_game_state(
+        in_game=s_in2.in_game,
+        character_name=s_in2.character_name,
+        session_token=s_in2.game_session_id,
+        now_mono=250.0,
+        now_epoch=1_798_114_472.0,
+    )
+
+    # Instant switch to `pgame_3` without intermediate `*ppGame == 0` poll!
+    struct.pack_into("<Q", reader.image, ppgame_rva, pgame_3)
+    s_in3 = poller.poll(reader, now_monotonic=250.0 + POSITIVE_CACHE_TTL_SEC + 90.0)
+    assert s_in3.in_game is True and s_in3.game_session_id == pgame_3
+    tracker.observe_game_state(
+        in_game=s_in3.in_game,
+        character_name=s_in3.character_name,
+        session_token=s_in3.game_session_id,
+        now_mono=345.0,
+        now_epoch=1_798_114_567.0,
+    )
+
+    final_snap = tracker.snapshot(now_mono=360.0)
+    assert final_snap.completed_runs == 3  # WinnieOff Run 1 + Bowazon Run 2 + Bowazon Run 3!
+    assert final_snap.in_current_run is True
+    assert final_snap.run_number == 4
+    assert final_snap.current_run_sec == 15.0
+    assert final_snap.characters_seen == ("WinnieOff", "CarbonBowazon")
+
+    card_cn = format_session_report_card(final_snap, "zh-CN")
+    assert "CarbonBowazon (本晚2角色)" in card_cn.title
+    assert "第1把 · WinnieOff" in card_cn.html_body
+
+    tracker.close(now_mono=365.0, now_epoch=1_798_114_587.0)

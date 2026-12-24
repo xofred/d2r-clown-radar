@@ -175,6 +175,7 @@ class SessionStatsSnapshot:
     items_per_keepable: float     # unique_items / (UPGRADE + KEEP + STASH), 0.0 if none
 
     best_drop: BestDropRecord | None = None
+    characters_seen: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -195,6 +196,7 @@ class _ActiveRunState:
     started_epoch: float
     character_name: str
     area_name: str
+    session_token: int = 0
 
 
 class StatsSqliteStore:
@@ -391,6 +393,7 @@ class SessionStatsTracker:
 
         self._memory_tracking_active: bool = False
         self._character_name: str = ""
+        self._characters_seen: list[str] = []
         self._last_combat_area: str = ""
 
         self._active_run: _ActiveRunState | None = None
@@ -430,6 +433,7 @@ class SessionStatsTracker:
 
         with self._lock:
             was_in_game = self._active_run is not None
+            prev_token = self._active_run.session_token if self._active_run is not None else 0
             prev_char = self._character_name
             prev_area = self._last_combat_area
             prev_mem_active = self._memory_tracking_active
@@ -444,6 +448,7 @@ class SessionStatsTracker:
 
             self._memory_tracking_active = prev_mem_active
             self._character_name = prev_char
+            self._characters_seen = [prev_char] if prev_char else []
             self._last_combat_area = prev_area
 
             self._completed_runs = 0
@@ -457,6 +462,7 @@ class SessionStatsTracker:
                     started_epoch=epoch,
                     character_name=prev_char,
                     area_name=prev_area,
+                    session_token=prev_token,
                 )
                 if was_in_game
                 else None
@@ -504,6 +510,7 @@ class SessionStatsTracker:
         in_game: bool,
         character_name: str = "",
         area_name: str = "",
+        session_token: int = 0,
         now_mono: float | None = None,
         now_epoch: float | None = None,
     ) -> None:
@@ -517,10 +524,29 @@ class SessionStatsTracker:
             self._memory_tracking_active = True
             if clean_char:
                 self._character_name = clean_char
+                if clean_char not in self._characters_seen:
+                    self._characters_seen.append(clean_char)
             if clean_area and clean_area.lower() not in TOWN_AREA_NAMES:
                 self._last_combat_area = clean_area
 
             if in_game:
+                # Double-insurance run split: if `pGame` address (`session_token`) or `character_name`
+                # changed between two polls (even if reload completed in <500ms without observing `in_game=False`),
+                # finalize the old run immediately and open a brand-new run!
+                if self._active_run is not None:
+                    token_changed = (
+                        session_token != 0
+                        and self._active_run.session_token != 0
+                        and session_token != self._active_run.session_token
+                    )
+                    char_changed = (
+                        bool(clean_char)
+                        and bool(self._active_run.character_name)
+                        and clean_char != self._active_run.character_name
+                    )
+                    if token_changed or char_changed:
+                        self._finalize_active_run_locked(mono, epoch)
+
                 if self._active_run is None:
                     self._run_sequence_id += 1
                     self._active_run = _ActiveRunState(
@@ -530,12 +556,15 @@ class SessionStatsTracker:
                         started_epoch=epoch,
                         character_name=self._character_name,
                         area_name=self._last_combat_area or clean_area,
+                        session_token=session_token,
                     )
                 else:
                     if clean_char:
                         self._active_run.character_name = clean_char
                     if self._last_combat_area:
                         self._active_run.area_name = self._last_combat_area
+                    if session_token != 0 and self._active_run.session_token == 0:
+                        self._active_run.session_token = session_token
             else:
                 if self._active_run is not None:
                     self._finalize_active_run_locked(mono, epoch)
@@ -702,6 +731,7 @@ class SessionStatsTracker:
                 keepable_rate_pct=_pct(keepable_hits),
                 items_per_keepable=items_per_keep,
                 best_drop=self._best_drop,
+                characters_seen=tuple(self._characters_seen),
             )
 
     def close(
@@ -758,7 +788,15 @@ def format_session_report_card(
         "Sanctuary · Session Loot Report",
     )[li]
     if snap.character_name:
-        title = f"{base_title}  ·  {snap.character_name}"
+        if len(snap.characters_seen) >= 2:
+            multi_note = (
+                f" (本晚{len(snap.characters_seen)}角色)",
+                f" (本晚{len(snap.characters_seen)}角色)",
+                f" ({len(snap.characters_seen)} chars)",
+            )[li]
+            title = f"{base_title}  ·  {snap.character_name}{multi_note}"
+        else:
+            title = f"{base_title}  ·  {snap.character_name}"
     else:
         title = base_title
 
@@ -950,6 +988,8 @@ def format_session_report_card(
                 f" · 第{bd.run_number}把",
                 f" · Run #{bd.run_number}",
             )[li]
+        if bd.character_name and (len(snap.characters_seen) >= 2 or bd.character_name != snap.character_name):
+            run_note += f" · {bd.character_name}"
 
         sec3_html = (
             f'<div style="padding:5px 8px; background-color:rgba(214,170,76,20); '
