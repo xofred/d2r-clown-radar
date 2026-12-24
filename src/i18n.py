@@ -99,11 +99,17 @@ UI_STRINGS: dict[str, dict[str, str]] = {
         "verdict_CLOWN": "【小丑卖店】",
         "verdict_VALKYRIE": "【🛡️ 女武神八卦】",
         "verdict_BOUND_DEMON": "【🔥 术士绑定恶魔】",
+        "verdict_STATS_REPORT": "【📊 庇护之地战报】",
         "esc_close": "Esc 关闭",
         "quote_open": "“",
         "quote_close": "”",
         # Tray menu
         "menu_capture": "立即截屏鉴宝 ({hotkey})",
+        "menu_stats_report": "查看本次出货战报",
+        "menu_stats_reset": "重置本次战报计数",
+        "stats_reset_title": "本次战报计数已重置",
+        "stats_reset_oneliner": "新一轮刷图记账已从零开始（历史落盘记录已保留在 stats.db）！",
+        "stats_reset_b1": "按 {hotkey} 或手柄 Select+R3 可随时呼出/关闭 12 秒战报面板",
         "menu_language": "语言 / Language",
         "menu_lang_auto": "自动检测 (Auto)",
         "menu_open_config": "打开配置文件 (config.json)",
@@ -202,11 +208,17 @@ UI_STRINGS: dict[str, dict[str, str]] = {
         "verdict_CLOWN": "【小丑賣店】",
         "verdict_VALKYRIE": "【🛡️ 女武神八卦】",
         "verdict_BOUND_DEMON": "【🔥 術士束縛惡魔】",
+        "verdict_STATS_REPORT": "【📊 聖休亞瑞戰報】",
         "esc_close": "Esc 關閉",
         "quote_open": "「",
         "quote_close": "」",
         # Tray menu
         "menu_capture": "立即截圖鑑寶 ({hotkey})",
+        "menu_stats_report": "檢視本次出貨戰報",
+        "menu_stats_reset": "重置本次戰報計數",
+        "stats_reset_title": "本次戰報計數已重置",
+        "stats_reset_oneliner": "新一輪刷圖記帳已重新開始（歷史紀錄已安全保留於 stats.db）！",
+        "stats_reset_b1": "按 {hotkey} 或手把 Select+R3 可隨時呼出/關閉 12 秒戰報面板",
         "menu_language": "語言 / Language",
         "menu_lang_auto": "自動偵測 (Auto)",
         "menu_open_config": "開啟設定檔 (config.json)",
@@ -305,11 +317,17 @@ UI_STRINGS: dict[str, dict[str, str]] = {
         "verdict_CLOWN": "[CHARSI FOOD]",
         "verdict_VALKYRIE": "[🛡️ VALKYRIE GEAR]",
         "verdict_BOUND_DEMON": "[🔥 BOUND DEMON]",
+        "verdict_STATS_REPORT": "[📊 LOOT REPORT]",
         "esc_close": "Esc Close",
         "quote_open": '"',
         "quote_close": '"',
         # Tray menu
         "menu_capture": "Appraise Screen Now ({hotkey})",
+        "menu_stats_report": "View Session Loot Report",
+        "menu_stats_reset": "Reset Session Stats",
+        "stats_reset_title": "Session Loot Stats Reset",
+        "stats_reset_oneliner": "Started a fresh session counter (past history remains saved in stats.db)!",
+        "stats_reset_b1": "Press {hotkey} or controller Select+R3 anytime to toggle the 12s report card",
         "menu_language": "Language / 语言",
         "menu_lang_auto": "Auto Detect",
         "menu_open_config": "Open Config (config.json)",
@@ -429,6 +447,7 @@ USER_TASK_PROMPTS: dict[str, str] = {
         "   - 眼见为实铁律：暴雪在 2.4 加强了 12 套老绿装，更在 3.3/3.4 重做了 27 件经典老暗金 + 天使套/依森哈德套 + 5 孔远程「永恒 Eternity」（如玛纳德+10%FCR、依森哈德胸甲+25%魔抗及套装高跑快恢、胜利者之丝绸+30%IAS+50-100%ED+20%高跑、钢铁面纱+2全技能+15-25%物免+20-40%魔抗、熔岩羊角改无法冰冻等），且旧版存量与新版掉落并存！你**必须 100% 以截图悬浮框实际显示的词条为准**，绝不可一看老名字就条件反射骂小丑！\n"
         "   - 按需联网查表：普通白板底材与蓝黄橙装直接秒判（0 搜索）；但只要遇到①《术士君临》DLC 新增暗金/绿装/魔导书/巨型珠宝/新符文之语（重点识别 +%魔法技能伤害如无序坠盒、-%敌人魔抗如地狱刑长的意志/基德的赌注、双20速等新乘区），或②截图显示的暗金/绿装/符文之语词条与你记忆中的 1.10 老版有任何不同（3.3/3.4 翻新件！），或③不确定 3.4 最新官方变量满变区间——若启用了 Google Search 工具，**必须先联网搜索（如 `D2R 3.3 3.4 <装备名>`）交叉核实最新变量区间与真实配装/编年史图鉴价值**！\n"
         "4. 语言强制要求：无论游戏截图界面是简中、繁中还是英文，你输出的 item_name、one_liner 和 bullets（3～4 条高密度干货）必须全部使用地道的【简体中文】暗黑2老玩家黑话！"
+        "同时附带整数 loot_score（0-100 价值评分：UPGRADE 88-100 / KEEP 72-89 / STASH 45-71 / CLOWN 0-40）与 tooltip_fingerprint（仅用装备英文底材/暗金名+悬浮框内原始数字拼接的去重指纹，如 'griffons_eye|218|-20|15'）。"
     ),
     "zh-TW": (
         "請結合這張《暗黑破壞神II：獄火重生》完整全螢幕截圖進行毒舌鑑寶（必須只輸出合法 JSON 物件）：\n"
@@ -439,6 +458,7 @@ USER_TASK_PROMPTS: dict[str, str] = {
         "   - 眼見為憑鐵律：暴雪在 2.4 強化了 12 套老套裝，更在 3.3/3.4 重做了 27 件經典老暗金 + 天使套/依森哈德套 + 5 孔遠程「永恆 Eternity」（如瑪那得的治療+10%高施、依森哈德胸甲+25%魔抗及套裝高跑快恢、勝利者之絲綢+30%攻速+50-100%增傷+20%高跑、鋼鐵面紗+2全技能+15-25%物免+20-40%魔抗、熔岩角羊改無法冰凍等），且舊版存量與新版掉落並存！你**必須 100% 以截圖屬性框實際顯示的詞條為準**，絕不可一看老名字就反射性罵小丑！\n"
         "   - 按需聯網查表：普通白板鑲材與藍黃橘裝直接秒判（0 搜尋）；但只要遇到①《術士君臨》DLC 新增暗金/套裝/魔導書/巨型珠寶/新符文之語（重點辨識 +%魔法技能傷害如無序墜盒、-%敵人魔抗如地獄刑長的意志/基德的賭注、雙20速等新乘區），或②截圖顯示的暗金/套裝/符文之語詞條與你記憶中的 1.10 老版有任何出入（3.3/3.4 翻新件！），或③不確定 3.4 最新官方變數頂值區間——若啟用了 Google Search 工具，**必須先聯網搜尋（如 `D2R 3.3 3.4 <裝備名>`）交叉確認最新變數區間與真實配裝/編年史圖鑑價值**！\n"
         "4. 語言強制要求：無論遊戲截圖介面是繁中、簡中還是英文，你輸出的 item_name、one_liner 與 bullets（3～4 條高密度乾貨）必須全部使用道地的【繁體中文】暗黑2老玩家術語（如高施、高跑、打擊恢復、粉碎打擊、鑲孔、無形、拿去賣恰西）！"
+        "同時附帶整數 loot_score（0-100 價值評分：UPGRADE 88-100 / KEEP 72-89 / STASH 45-71 / CLOWN 0-40）與 tooltip_fingerprint（僅用裝備英文底材/暗金名+屬性框內原始數字拼接的去重指紋，如 'griffons_eye|218|-20|15'）。"
     ),
     "en": (
         "Appraise the hovered item in this full-screen Diablo II: Resurrected screenshot as a witty, brutally honest veteran Cyber Deckard Cain (output ONLY a valid JSON object):\n"
@@ -448,7 +468,8 @@ USER_TASK_PROMPTS: dict[str, str] = {
         "3. Warlock DLC & Patch 3.3/3.4 Reworked Classic Uniques/Sets — Tooltip Ground-Truth & Mandatory Web Cross-Check (NO 20-Year-Old Autopilot!):\n"
         "   - Tooltip Ground-Truth Supremacy: Beyond Patch 2.4's 12 buffed Sets, Blizzard reworked **27 classic 20-year-old Uniques + Angelic/Isenhart's Sets + 5-socket Bow `Eternity`** across Patches 3.3 & 3.4 (e.g., Manald Heal +10% FCR, Isenhart's Case +25% Magic Res & set FRW/FHR, Silks of the Victor 30% IAS + 50-100% off-weapon ED + 20% FRW, Veil of Steel +2 All Skills + 15-25% DR + 20-40% Magic Res, Lava Gout Cannot Be Frozen), while pre-patch legacy items keep old stats! **Trust 100% of the stats visibly shown on the screenshot tooltip**—NEVER reflexively call a classic item Charsi food by its name alone!\n"
         "   - On-Demand Web Search: Appraise white/gray bases, blue Magic, and yellow/crafted items directly at full speed (0 searches); BUT whenever a Unique, Set, Grimoire, Colossal Jewel, or Runeword is ① from *Reign of the Warlock* DLC (watch for `+% Magic Skill Damage` like Entropy Locket, `-% Enemy Magic/Fire Res` like Hellwarden's Will / Gheed's Wager, dual 20 IAS+20 FCR), ② displaying stats on the tooltip that differ from classic 1.10 LoD memory (a 3.3/3.4 rework!), or ③ uncertain in its Patch 3.4 roll ranges, **you MUST use Google Search first (e.g., `D2R 3.3 3.4 <item name>`) to verify official roll ranges, meta/SSF build value, and Chronicle Grail utility**!\n"
-        "4. Strict Output Language: Regardless of whether the game UI screenshot is in Chinese or English, you MUST write `item_name`, `one_liner`, and all `bullets` (3–4 high-density points) strictly in idiomatic Diablo II 【English】 (e.g., Charsi food, GG, SSF, IAS/FCR/FHR breakpoints, tri-res, 3/20s, WSM)!"
+        "4. Strict Output Language: Regardless of whether the game UI screenshot is in Chinese or English, you MUST write `item_name`, `one_liner`, and all `bullets` (3–4 high-density points) strictly in idiomatic Diablo II 【English】 (e.g., Charsi food, GG, SSF, IAS/FCR/FHR breakpoints, tri-res, 3/20s, WSM)! "
+        "Also include integer `loot_score` (0-100 value score: UPGRADE 88-100 / KEEP 72-89 / STASH 45-71 / CLOWN 0-40) and `tooltip_fingerprint` (compact English base/unique key + raw numbers printed on the tooltip, e.g. 'griffons_eye|218|-20|15')."
     ),
 }
 

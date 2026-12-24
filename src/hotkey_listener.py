@@ -69,7 +69,7 @@ def parse_hotkey_spec(spec: str) -> tuple[frozenset[str], str]:
 
 
 class GlobalHotkeyListener:
-    """Non-suppressing global keyboard listener (`F9` appraisal + optional `F10` memory probe + `Esc` dismiss)."""
+    """Non-suppressing global keyboard listener (`F9` appraisal + `F10` companion probe + `F11` stats + `Esc`)."""
 
     def __init__(
         self,
@@ -79,10 +79,14 @@ class GlobalHotkeyListener:
         probe_hotkey_spec: str = "f10",
         probe_enabled: bool = False,
         on_probe_trigger: Callable[[str], None] | None = None,
+        stats_hotkey_spec: str = "f11",
+        stats_enabled: bool = True,
+        on_stats_trigger: Callable[[str], None] | None = None,
     ) -> None:
         self._on_trigger = on_trigger
         self._on_escape = on_escape
         self._on_probe_trigger = on_probe_trigger
+        self._on_stats_trigger = on_stats_trigger
         self._lock = threading.Lock()
 
         self._required_mods, self._target_key = parse_hotkey_spec(hotkey_spec)
@@ -93,6 +97,14 @@ class GlobalHotkeyListener:
         self._probe_spec = probe_hotkey_spec
         self._probe_enabled = probe_enabled
         self._probe_held: bool = False
+
+        self._stats_spec = (stats_hotkey_spec or "").strip()
+        if self._stats_spec:
+            self._stats_mods, self._stats_key = parse_hotkey_spec(self._stats_spec)
+        else:
+            self._stats_mods, self._stats_key = frozenset(), ""
+        self._stats_enabled = bool(stats_enabled and self._stats_key)
+        self._stats_held: bool = False
 
         self._pressed_mods: set[str] = set()
         self._listener: keyboard.Listener | None = None
@@ -112,6 +124,17 @@ class GlobalHotkeyListener:
             self._probe_held = False
         logger.info("Memory probe hotkey updated to '%s' (enabled=%s)", probe_spec, enabled)
 
+    def update_stats_hotkey(self, stats_spec: str, enabled: bool = True) -> None:
+        with self._lock:
+            self._stats_spec = (stats_spec or "").strip()
+            if self._stats_spec:
+                self._stats_mods, self._stats_key = parse_hotkey_spec(self._stats_spec)
+            else:
+                self._stats_mods, self._stats_key = frozenset(), ""
+            self._stats_enabled = bool(enabled and self._stats_key)
+            self._stats_held = False
+        logger.info("Stats report hotkey updated to '%s' (enabled=%s)", self._stats_spec, self._stats_enabled)
+
     def start(self) -> None:
         if self._listener is not None:
             return
@@ -124,10 +147,12 @@ class GlobalHotkeyListener:
             self._listener.daemon = True
             self._listener.start()
             logger.info(
-                "Global keyboard hotkey listener started (appraise='%s', probe='%s'[enabled=%s], Esc=dismiss)",
+                "Global keyboard hotkey listener started (appraise='%s', probe='%s'[enabled=%s], stats='%s'[enabled=%s], Esc=dismiss)",
                 self._hotkey_spec,
                 self._probe_spec,
                 self._probe_enabled,
+                self._stats_spec or "disabled",
+                self._stats_enabled,
             )
         except Exception as exc:
             logger.warning("Failed to start global keyboard listener: %s", exc)
@@ -152,18 +177,18 @@ class GlobalHotkeyListener:
             self._on_escape()
             return
 
-        fire_appraise: str | None = None
-        fire_probe: str | None = None
+        chosen_kind: str | None = None
+        chosen_label: str | None = None
 
         with self._lock:
             if token in {"ctrl", "alt", "shift", "cmd"}:
                 self._pressed_mods.add(token)
                 return
 
+            matches: list[tuple[int, str, str]] = []
             if token == self._target_key and not self._target_held:
                 if self._required_mods.issubset(self._pressed_mods):
-                    self._target_held = True
-                    fire_appraise = f"keyboard:{self._hotkey_spec.upper()}"
+                    matches.append((len(self._required_mods), "appraise", f"keyboard:{self._hotkey_spec.upper()}"))
 
             if (
                 self._probe_enabled
@@ -172,15 +197,37 @@ class GlobalHotkeyListener:
                 and not self._probe_held
             ):
                 if self._probe_mods.issubset(self._pressed_mods):
-                    self._probe_held = True
-                    fire_probe = f"keyboard:{self._probe_spec.upper()}"
+                    matches.append((len(self._probe_mods), "probe", f"keyboard:{self._probe_spec.upper()}"))
 
-        if fire_appraise:
-            logger.info("Keyboard appraisal hotkey triggered via %s", fire_appraise)
-            self._on_trigger(fire_appraise)
-        elif fire_probe and self._on_probe_trigger is not None:
-            logger.info("Memory probe hotkey triggered via %s", fire_probe)
-            self._on_probe_trigger(fire_probe)
+            if (
+                self._stats_enabled
+                and self._on_stats_trigger is not None
+                and token == self._stats_key
+                and not self._stats_held
+            ):
+                if self._stats_mods.issubset(self._pressed_mods):
+                    matches.append((len(self._stats_mods), "stats", f"keyboard:{self._stats_spec.upper()}"))
+
+            if matches:
+                # Prefer the most specific modifier chord (e.g. `Shift+F9` over plain `F9`)
+                matches.sort(key=lambda item: item[0], reverse=True)
+                _, chosen_kind, chosen_label = matches[0]
+                if chosen_kind == "appraise":
+                    self._target_held = True
+                elif chosen_kind == "probe":
+                    self._probe_held = True
+                elif chosen_kind == "stats":
+                    self._stats_held = True
+
+        if chosen_kind == "appraise" and chosen_label:
+            logger.info("Keyboard appraisal hotkey triggered via %s", chosen_label)
+            self._on_trigger(chosen_label)
+        elif chosen_kind == "probe" and chosen_label and self._on_probe_trigger is not None:
+            logger.info("Memory probe hotkey triggered via %s", chosen_label)
+            self._on_probe_trigger(chosen_label)
+        elif chosen_kind == "stats" and chosen_label and self._on_stats_trigger is not None:
+            logger.info("Stats report hotkey triggered via %s", chosen_label)
+            self._on_stats_trigger(chosen_label)
 
     def _handle_release(self, key: keyboard.Key | keyboard.KeyCode | None) -> None:
         token = normalize_key_token(key)
@@ -193,3 +240,5 @@ class GlobalHotkeyListener:
                 self._target_held = False
             if token == self._probe_key:
                 self._probe_held = False
+            if token == self._stats_key:
+                self._stats_held = False

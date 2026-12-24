@@ -33,8 +33,9 @@ from src.memory_probe import (
     get_memory_probe_log_path,
 )
 from src.overlay_window import ClownRadarOverlay
-from src.paths import get_log_path
+from src.paths import get_log_path, get_stats_db_path
 from src.screen_capture import RawScreenShot, encode_raw_screenshot, grab_raw_screen
+from src.session_stats import SessionStatsTracker, format_session_report_card
 from src.valkyrie_gossip import format_valkyrie_gossip_card
 from src.warlock_demon_gossip import format_bound_demon_gossip_card
 from src.win32_helper import find_d2r_client_rect
@@ -65,6 +66,7 @@ class ClownRadarController(QObject):
     trigger_signal = Signal(str)
     valkyrie_trigger_signal = Signal(str)
     probe_trigger_signal = Signal(str)
+    stats_trigger_signal = Signal(str)
     escape_signal = Signal()
     appraisal_ready_signal = Signal(int, object)
     valkyrie_ready_signal = Signal(object)
@@ -76,6 +78,9 @@ class ClownRadarController(QObject):
         self._app = app
         self._config_mgr = config_mgr
         self._judge = GeminiJudge()
+        self._stats_tracker = SessionStatsTracker(
+            db_path=get_stats_db_path(self._config_mgr.base_dir)
+        )
         self._session_id: int = 0
         self._probe_running: bool = False
         self._valk_running: bool = False
@@ -109,10 +114,11 @@ class ClownRadarController(QObject):
         self.trigger_signal.connect(self._on_trigger_main_thread)
         self.valkyrie_trigger_signal.connect(self._on_valkyrie_trigger_main_thread)
         self.probe_trigger_signal.connect(self._on_probe_trigger_main_thread)
+        self.stats_trigger_signal.connect(self._on_stats_trigger_main_thread)
         self.escape_signal.connect(self._on_escape_main_thread)
         self.appraisal_ready_signal.connect(self._on_appraisal_ready)
         self.valkyrie_ready_signal.connect(self._on_valkyrie_ready)
-        self.ammo_snapshot_signal.connect(self._ammo_hud.apply_snapshot)
+        self.ammo_snapshot_signal.connect(self._on_ammo_snapshot_main_thread)
         self.probe_ready_signal.connect(self._on_probe_ready)
 
         self._tray = QSystemTrayIcon(create_tray_qicon(), self)
@@ -129,12 +135,17 @@ class ClownRadarController(QObject):
             probe_hotkey_spec=cfg.memory_probe_hotkey,
             probe_enabled=cfg.memory_probe_enabled,
             on_probe_trigger=lambda src: self.valkyrie_trigger_signal.emit(src),
+            stats_hotkey_spec=cfg.stats_hotkey,
+            stats_enabled=bool(cfg.stats_hotkey),
+            on_stats_trigger=lambda src: self.stats_trigger_signal.emit(src),
         )
 
         self._gamepad_listener = GamepadListener(
             on_trigger=lambda src: self.trigger_signal.emit(src),
             combo_enabled=cfg.gamepad_combo_enabled,
             touchpad_long_press_sec=cfg.gamepad_touchpad_long_press_sec,
+            stats_combo_enabled=cfg.stats_gamepad_enabled,
+            on_stats_trigger=lambda src: self.stats_trigger_signal.emit(src),
         )
         self._gamepad_timer = QTimer(self)
         self._gamepad_timer.setInterval(16)
@@ -200,6 +211,7 @@ class ClownRadarController(QObject):
         self._ammo_hud.apply_snapshot(BowAmmoSnapshot())
         self._overlay.dismiss_immediately()
         self._live_mem.close(flush_perf_stats=self._config_mgr.config.ammo_perf_stats_enabled)
+        self._stats_tracker.close()
         self._tray.hide()
         self._app.quit()
 
@@ -215,7 +227,7 @@ class ClownRadarController(QObject):
                 if self._shutting_down:
                     break
                 cfg = self._config_mgr.config
-                if not (cfg.memory_probe_enabled and cfg.ammo_hud_enabled):
+                if not cfg.memory_probe_enabled:
                     last_emitted_key = None
                     continue
                 epoch = self._ammo_emit_epoch
@@ -236,7 +248,7 @@ class ClownRadarController(QObject):
                     snap.character_name,
                 )
                 total_qty = max(0, snap.equipped_qty) + max(0, snap.reserve_qty)
-                needs_critical_pulse = snap.should_show and total_qty <= cfg.ammo_critical_warning
+                needs_critical_pulse = cfg.ammo_hud_enabled and snap.should_show and total_qty <= cfg.ammo_critical_warning
                 if emit_key != last_emitted_key or needs_critical_pulse:
                     last_emitted_key = emit_key
                     self.ammo_snapshot_signal.emit(snap)
@@ -247,6 +259,20 @@ class ClownRadarController(QObject):
             daemon=True,
         )
         self._ammo_worker_thread.start()
+
+    def _on_ammo_snapshot_main_thread(self, result: object) -> None:
+        if not isinstance(result, BowAmmoSnapshot):
+            return
+        cfg = self._config_mgr.config
+        if cfg.memory_probe_enabled:
+            self._stats_tracker.observe_game_state(
+                in_game=bool(result.attached and result.in_game),
+                character_name=result.character_name,
+            )
+        if cfg.memory_probe_enabled and cfg.ammo_hud_enabled:
+            self._ammo_hud.apply_snapshot(result)
+        else:
+            self._ammo_hud.apply_snapshot(BowAmmoSnapshot())
 
     def _sync_ammo_polling_state(self) -> None:
         cfg = self._config_mgr.config
@@ -259,7 +285,9 @@ class ClownRadarController(QObject):
             language=cfg.resolved_language,
         )
         self._ammo_poll_timer.setInterval(cfg.ammo_hud_poll_ms)
-        if cfg.memory_probe_enabled and cfg.ammo_hud_enabled:
+        if cfg.memory_probe_enabled:
+            if not cfg.ammo_hud_enabled:
+                self._ammo_hud.apply_snapshot(BowAmmoSnapshot())
             self._start_ammo_worker_if_needed()
             if not self._ammo_poll_timer.isActive():
                 self._ammo_poll_timer.start()
@@ -269,8 +297,7 @@ class ClownRadarController(QObject):
             if cfg.ammo_perf_stats_enabled:
                 self._live_mem.flush_ammo_perf_log("paused")
             self._ammo_hud.apply_snapshot(BowAmmoSnapshot())
-            if not cfg.memory_probe_enabled:
-                self._live_mem.close(flush_perf_stats=cfg.ammo_perf_stats_enabled)
+            self._live_mem.close(flush_perf_stats=cfg.ammo_perf_stats_enabled)
 
     def _rebuild_tray_menu(self) -> None:
         cfg = self._config_mgr.config
@@ -284,6 +311,19 @@ class ClownRadarController(QObject):
             lambda: QTimer.singleShot(180, lambda: self.trigger_signal.emit("tray_menu"))
         )
         self._menu.addAction(act_capture)
+
+        stats_label = tr(lang, "menu_stats_report")
+        if cfg.stats_hotkey:
+            stats_label = f"📊 {stats_label} [{cfg.stats_hotkey.upper()}]"
+        else:
+            stats_label = f"📊 {stats_label}"
+        act_stats = QAction(stats_label, self._menu)
+        act_stats.triggered.connect(lambda: self.stats_trigger_signal.emit("tray_menu"))
+        self._menu.addAction(act_stats)
+
+        act_stats_reset = QAction(f"🔄 {tr(lang, 'menu_stats_reset')}", self._menu)
+        act_stats_reset.triggered.connect(self._reset_session_stats)
+        self._menu.addAction(act_stats_reset)
 
         self._menu.addSeparator()
 
@@ -430,9 +470,11 @@ class ClownRadarController(QObject):
         self._rebuild_tray_menu()
         self._hotkey_listener.update_hotkey(cfg.hotkey_keyboard)
         self._hotkey_listener.update_probe_hotkey(cfg.memory_probe_hotkey, cfg.memory_probe_enabled)
+        self._hotkey_listener.update_stats_hotkey(cfg.stats_hotkey, bool(cfg.stats_hotkey))
         self._gamepad_listener.update_config(
             combo_enabled=cfg.gamepad_combo_enabled,
             touchpad_long_press_sec=cfg.gamepad_touchpad_long_press_sec,
+            stats_combo_enabled=cfg.stats_gamepad_enabled,
         )
         self._overlay.update_preferences(
             overlay_position=cfg.overlay_position,
@@ -487,6 +529,72 @@ class ClownRadarController(QObject):
             logger.info("Esc pressed while overlay active -> dismissing card immediately.")
             self._session_id += 1
             self._overlay.dismiss_immediately()
+
+    def _on_stats_trigger_main_thread(self, source: str) -> None:
+        """Pop or toggle closed the 12-second Sanctuary Session & Run Loot Report card (`F11` / `Select+R3`)."""
+        if source != "tray_menu" and self._overlay.is_stats_report_active:
+            logger.info("Stats hotkey [%s] pressed while report active -> toggling closed.", source)
+            self._overlay.dismiss_immediately()
+            return
+
+        cfg = self._config_mgr.config
+        lang = cfg.resolved_language
+        d2r_rect = find_d2r_client_rect()
+        anchor_src = "d2r_window" if d2r_rect is not None else "primary_monitor"
+
+        snap = self._stats_tracker.snapshot()
+        view = format_session_report_card(snap, lang=lang)
+        logger.info(
+            "Showing session loot report via [%s]: runs=%d calls=%d unique=%d (UP=%d KEEP=%d STASH=%d CLOWN=%d)",
+            source,
+            snap.completed_runs,
+            snap.total_calls,
+            snap.unique_items,
+            snap.upgrade_count,
+            snap.keep_count,
+            snap.stash_count,
+            snap.clown_count,
+        )
+
+        self._overlay.update_preferences(
+            cfg.overlay_position,
+            cfg.overlay_width,
+            cfg.stats_display_seconds,
+            lang,
+        )
+        self._overlay.show_stats_report(
+            title=view.title,
+            one_liner=view.one_liner,
+            html_body=view.html_body,
+            has_jackpot=view.has_jackpot,
+            region=d2r_rect,
+            source=anchor_src,
+        )
+        self._overlay.update_preferences(
+            cfg.overlay_position,
+            cfg.overlay_width,
+            cfg.display_seconds,
+            lang,
+        )
+
+    def _reset_session_stats(self) -> None:
+        """Reset tonight's in-memory counters while preserving past runs/appraisals in `stats.db`."""
+        self._stats_tracker.reset_session()
+        cfg = self._config_mgr.config
+        lang = cfg.resolved_language
+        hk_label = (cfg.stats_hotkey or "F11").upper()
+        logger.info("Session loot statistics reset by user via tray menu.")
+        self._overlay.update_preferences(cfg.overlay_position, cfg.overlay_width, 4.5, lang)
+        self._overlay.show_appraisal(
+            AppraisalCardData(
+                verdict="KEEP",
+                item_name=tr(lang, "stats_reset_title"),
+                one_liner=tr(lang, "stats_reset_oneliner"),
+                bullets=[tr(lang, "stats_reset_b1", hotkey=hk_label)],
+                is_error=True,
+            )
+        )
+        self._overlay.update_preferences(cfg.overlay_position, cfg.overlay_width, cfg.display_seconds, lang)
 
     def _on_valkyrie_trigger_main_thread(self, source: str) -> None:
         """Handle `F10` / tray menu class-aware companion gossip (Amazon Valkyrie / Warlock Bound Demon)."""
@@ -751,6 +859,12 @@ class ClownRadarController(QObject):
             raw_shot = grab_raw_screen()
         except Exception as exc:
             logger.exception("Screen capture failed on session #%d: %s", req_id, exc)
+            self._stats_tracker.record_appraisal(
+                verdict="CLOWN",
+                item_name=tr(lang, "cap_err_title"),
+                one_liner=tr(lang, "cap_err_oneliner"),
+                is_error=True,
+            )
             self._overlay.show_appraisal(
                 AppraisalCardData(
                     verdict="CLOWN",
@@ -760,6 +874,7 @@ class ClownRadarController(QObject):
                         tr(lang, "cap_err_b1", err=exc),
                         tr(lang, "cap_err_b2"),
                     ],
+                    is_error=True,
                 )
             )
             return
@@ -804,6 +919,7 @@ class ClownRadarController(QObject):
                 item_name=tr(lang, "worker_err_title"),
                 one_liner=tr(lang, "worker_err_oneliner"),
                 bullets=[str(exc)[:120], tr(lang, "worker_err_b2")],
+                is_error=True,
             )
 
         self.appraisal_ready_signal.emit(req_id, result)
@@ -813,4 +929,14 @@ class ClownRadarController(QObject):
             logger.debug("Discarding superseded/cancelled appraisal session #%d (current=#%d)", req_id, self._session_id)
             return
         if isinstance(result, AppraisalCardData):
+            self._stats_tracker.record_appraisal(
+                verdict=result.verdict,
+                item_name=result.item_name,
+                one_liner=result.one_liner,
+                loot_score=result.loot_score,
+                tooltip_fingerprint=result.tooltip_fingerprint,
+                is_error=result.is_error,
+                is_no_item=result.is_no_item,
+                web_searched=result.web_searched,
+            )
             self._overlay.show_appraisal(result)

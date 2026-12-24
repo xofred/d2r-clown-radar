@@ -16,6 +16,7 @@ from pydantic import BaseModel, Field
 
 from src.config_manager import AppConfig
 from src.i18n import USER_TASK_PROMPTS, tr
+from src.session_stats import clamp_loot_score, is_no_item_placeholder
 
 logger = logging.getLogger(__name__)
 
@@ -44,6 +45,18 @@ class AppraisalSchema(BaseModel):
     bullets: list[str] = Field(
         description="3 to 4 high-density bullet reasons covering exact roll ranges, breakpoints, build fit, and stash/Charsi advice"
     )
+    loot_score: int = Field(
+        default=50,
+        description="0-100 SSF loot value score: UPGRADE 88-100, KEEP 72-89, STASH 45-71, CLOWN 0-40 (0 if no item tooltip visible)",
+    )
+    tooltip_fingerprint: str = Field(
+        default="",
+        description=(
+            "Compact language-agnostic dedup key built ONLY from the hovered item's English base/unique name "
+            "and raw numbers printed on its tooltip, e.g. 'griffons_eye|218|-20|15' or 'rare_ring|10|18|28|19' "
+            "(empty string if no item tooltip visible)"
+        ),
+    )
 
 
 @dataclass(slots=True)
@@ -56,6 +69,10 @@ class AppraisalCardData:
     bullets: list[str]
     latency_sec: float = 0.0
     web_searched: bool = False
+    loot_score: int = 0
+    tooltip_fingerprint: str = ""
+    is_error: bool = False
+    is_no_item: bool = False
 
 
 def _strip_json_fences(raw_text: str) -> str:
@@ -133,6 +150,10 @@ def parse_appraisal_json(
     if not bullets:
         bullets = [tr(lang, "judge_empty_bullets")]
 
+    no_item = is_no_item_placeholder(item_name, one_liner)
+    score = 0 if no_item else clamp_loot_score(data.get("loot_score"), raw_verdict)
+    fp = "" if no_item else str(data.get("tooltip_fingerprint") or "").strip()
+
     return AppraisalCardData(
         verdict=raw_verdict,
         item_name=item_name,
@@ -140,6 +161,10 @@ def parse_appraisal_json(
         bullets=bullets[:5],
         latency_sec=latency_sec,
         web_searched=web_searched,
+        loot_score=score,
+        tooltip_fingerprint=fp,
+        is_error=False,
+        is_no_item=no_item,
     )
 
 
@@ -196,6 +221,7 @@ class GeminiJudge:
                     tr(lang, "judge_nokey_b3"),
                 ],
                 latency_sec=0.0,
+                is_error=True,
             )
 
         t0 = time.perf_counter()
@@ -283,14 +309,21 @@ class GeminiJudge:
 
             parsed_obj = getattr(response, "parsed", None)
             if isinstance(parsed_obj, AppraisalSchema):
+                clean_name = parsed_obj.item_name.strip() or tr(lang, "judge_unknown_item")
+                clean_one = parsed_obj.one_liner.strip()
+                no_item = is_no_item_placeholder(clean_name, clean_one)
                 result = AppraisalCardData(
                     verdict=parsed_obj.verdict.value,
-                    item_name=parsed_obj.item_name.strip() or tr(lang, "judge_unknown_item"),
-                    one_liner=parsed_obj.one_liner.strip(),
+                    item_name=clean_name,
+                    one_liner=clean_one,
                     bullets=[b.strip() for b in parsed_obj.bullets if b.strip()][:5]
                     or [tr(lang, "judge_empty_bullets")],
                     latency_sec=latency,
                     web_searched=web_used,
+                    loot_score=0 if no_item else clamp_loot_score(parsed_obj.loot_score, parsed_obj.verdict.value),
+                    tooltip_fingerprint="" if no_item else parsed_obj.tooltip_fingerprint.strip(),
+                    is_error=False,
+                    is_no_item=no_item,
                 )
             else:
                 raw_text = getattr(response, "text", "") or ""
@@ -332,4 +365,5 @@ class GeminiJudge:
                     tr(lang, "judge_api_err_b3"),
                 ],
                 latency_sec=latency,
+                is_error=True,
             )

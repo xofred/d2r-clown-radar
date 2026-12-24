@@ -24,18 +24,24 @@ from pygame._sdl2 import controller as sdl_controller
 logger = logging.getLogger(__name__)
 
 # Standardized SDL2 GameController button IDs
+BTN_BACK: int = getattr(pygame, "CONTROLLER_BUTTON_BACK", 4)  # Select / View / Share / Create
 BTN_LEFTSTICK: int = getattr(pygame, "CONTROLLER_BUTTON_LEFTSTICK", 7)
 BTN_RIGHTSTICK: int = getattr(pygame, "CONTROLLER_BUTTON_RIGHTSTICK", 8)
 # SDL 2.0.14+ defines SDL_CONTROLLER_BUTTON_TOUCHPAD = 20 (pygame 2.6 exposes MAX=21)
 BTN_TOUCHPAD: int = getattr(pygame, "CONTROLLER_BUTTON_TOUCHPAD", 20)
 
-# Fallback DirectInput button IDs for unmapped PS4/PS5 controllers on Windows
+# Fallback DirectInput button IDs for unmapped PS4/PS5 & Xbox controllers on Windows
+PS_DIRECTINPUT_SHARE = 8
+XBOX_DIRECTINPUT_BACK = 6
 PS_DIRECTINPUT_L3 = 10
 PS_DIRECTINPUT_R3 = 11
 PS_DIRECTINPUT_TOUCHPAD = 13
 
 COMBO_TOLERANCE_SEC = 0.200
+SELECT_R3_CHORD_MAX_HOLD_SEC = 3.000
+SELECT_R3_REVERSE_TOLERANCE_SEC = 0.250
 TRIGGER_COOLDOWN_SEC = 1.500
+STATS_TOGGLE_COOLDOWN_SEC = 0.550
 
 
 @dataclass(slots=True)
@@ -44,18 +50,21 @@ class LogicalStickState:
 
     l3_pressed: bool = False
     r3_pressed: bool = False
+    select_pressed: bool = False
     touchpad_pressed: bool = False
 
     l3_down_at: float = -999.0
     r3_down_at: float = -999.0
+    select_down_at: float = -999.0
     touchpad_down_at: float = -999.0
 
     combo_consumed: bool = False
+    stats_combo_consumed: bool = False
     touchpad_consumed: bool = False
 
 
 class GamepadTriggerStateMachine:
-    """Deterministic state machine for L3+R3 combo and Touchpad long-press."""
+    """Deterministic state machine for L3+R3 appraisal, Touchpad long-press, and Select+R3 stats report."""
 
     def __init__(
         self,
@@ -63,18 +72,29 @@ class GamepadTriggerStateMachine:
         touchpad_long_press_sec: float = 0.6,
         combo_tolerance_sec: float = COMBO_TOLERANCE_SEC,
         cooldown_sec: float = TRIGGER_COOLDOWN_SEC,
+        stats_combo_enabled: bool = True,
+        stats_cooldown_sec: float = STATS_TOGGLE_COOLDOWN_SEC,
     ) -> None:
         self.combo_enabled = combo_enabled
         self.touchpad_long_press_sec = touchpad_long_press_sec
         self.combo_tolerance_sec = combo_tolerance_sec
         self.cooldown_sec = cooldown_sec
+        self.stats_combo_enabled = stats_combo_enabled
+        self.stats_cooldown_sec = stats_cooldown_sec
 
         self._states: dict[int, LogicalStickState] = {}
         self._last_trigger_at: float = -999.0
+        self._last_stats_trigger_at: float = -999.0
 
-    def update_settings(self, combo_enabled: bool, touchpad_long_press_sec: float) -> None:
+    def update_settings(
+        self,
+        combo_enabled: bool,
+        touchpad_long_press_sec: float,
+        stats_combo_enabled: bool = True,
+    ) -> None:
         self.combo_enabled = combo_enabled
         self.touchpad_long_press_sec = touchpad_long_press_sec
+        self.stats_combo_enabled = stats_combo_enabled
 
     def remove_device(self, instance_id: int) -> None:
         self._states.pop(instance_id, None)
@@ -88,6 +108,9 @@ class GamepadTriggerStateMachine:
 
     def _can_trigger(self, now: float) -> bool:
         return (now - self._last_trigger_at) >= self.cooldown_sec
+
+    def _can_trigger_stats(self, now: float) -> bool:
+        return (now - self._last_stats_trigger_at) >= self.stats_cooldown_sec
 
     def set_l3(self, instance_id: int, pressed: bool, now: float) -> str | None:
         st = self._state_for(instance_id)
@@ -107,8 +130,23 @@ class GamepadTriggerStateMachine:
         st.r3_pressed = pressed
         if pressed:
             st.r3_down_at = now
+            stats_res = self._check_stats_combo(st, now)
+            if stats_res is not None:
+                return stats_res
             return self._check_combo(st, now)
         st.combo_consumed = False
+        st.stats_combo_consumed = False
+        return None
+
+    def set_select(self, instance_id: int, pressed: bool, now: float) -> str | None:
+        st = self._state_for(instance_id)
+        if pressed == st.select_pressed:
+            return None
+        st.select_pressed = pressed
+        if pressed:
+            st.select_down_at = now
+            return self._check_stats_combo(st, now)
+        st.stats_combo_consumed = False
         return None
 
     def set_touchpad(self, instance_id: int, pressed: bool, now: float) -> None:
@@ -123,7 +161,7 @@ class GamepadTriggerStateMachine:
             st.touchpad_consumed = False
 
     def _check_combo(self, st: LogicalStickState, now: float) -> str | None:
-        if not self.combo_enabled:
+        if not self.combo_enabled or st.select_pressed:
             return None
         if st.l3_pressed and st.r3_pressed and not st.combo_consumed:
             delta = abs(st.l3_down_at - st.r3_down_at)
@@ -133,6 +171,21 @@ class GamepadTriggerStateMachine:
                     self._last_trigger_at = now
                     return "gamepad:L3+R3"
                 logger.debug("Gamepad L3+R3 ignored due to %.1fs cooldown", self.cooldown_sec)
+        return None
+
+    def _check_stats_combo(self, st: LogicalStickState, now: float) -> str | None:
+        """Match `Select + R3` (either hold Select then press R3 within 3.0s, or simultaneous within 250ms)."""
+        if not self.stats_combo_enabled or st.l3_pressed:
+            return None
+        if st.select_pressed and st.r3_pressed and not st.stats_combo_consumed:
+            r3_after_select = st.r3_down_at - st.select_down_at
+            valid_chord = (-SELECT_R3_REVERSE_TOLERANCE_SEC) <= r3_after_select <= SELECT_R3_CHORD_MAX_HOLD_SEC
+            if valid_chord:
+                st.stats_combo_consumed = True
+                if self._can_trigger_stats(now):
+                    self._last_stats_trigger_at = now
+                    return "gamepad:Select+R3"
+                logger.debug("Gamepad Select+R3 ignored due to %.2fs cooldown", self.stats_cooldown_sec)
         return None
 
     def tick(self, now: float) -> str | None:
@@ -168,11 +221,15 @@ class GamepadListener:
         on_trigger: Callable[[str], None],
         combo_enabled: bool = True,
         touchpad_long_press_sec: float = 0.6,
+        stats_combo_enabled: bool = True,
+        on_stats_trigger: Callable[[str], None] | None = None,
     ) -> None:
         self._on_trigger = on_trigger
+        self._on_stats_trigger = on_stats_trigger
         self.fsm = GamepadTriggerStateMachine(
             combo_enabled=combo_enabled,
             touchpad_long_press_sec=touchpad_long_press_sec,
+            stats_combo_enabled=stats_combo_enabled,
         )
         self._initialized = False
         # instance_id -> sdl_controller.Controller
@@ -223,8 +280,17 @@ class GamepadListener:
         self._initialized = False
         logger.info("SDL2 Gamepad subsystem stopped.")
 
-    def update_config(self, combo_enabled: bool, touchpad_long_press_sec: float) -> None:
-        self.fsm.update_settings(combo_enabled, touchpad_long_press_sec)
+    def update_config(
+        self,
+        combo_enabled: bool,
+        touchpad_long_press_sec: float,
+        stats_combo_enabled: bool = True,
+    ) -> None:
+        self.fsm.update_settings(
+            combo_enabled=combo_enabled,
+            touchpad_long_press_sec=touchpad_long_press_sec,
+            stats_combo_enabled=stats_combo_enabled,
+        )
 
     def _open_device_index(self, device_index: int) -> None:
         try:
@@ -328,6 +394,9 @@ class GamepadListener:
                 elif btn == BTN_RIGHTSTICK:
                     res = self.fsm.set_r3(inst_id, pressed, now)
                     triggered_source = triggered_source or res
+                elif btn == BTN_BACK:
+                    res = self.fsm.set_select(inst_id, pressed, now)
+                    triggered_source = triggered_source or res
                 elif btn == BTN_TOUCHPAD:
                     self.fsm.set_touchpad(inst_id, pressed, now)
 
@@ -340,25 +409,30 @@ class GamepadListener:
                     is_ps = self._raw_is_ps.get(inst_id, False)
                     l3_idx = PS_DIRECTINPUT_L3 if is_ps else 8
                     r3_idx = PS_DIRECTINPUT_R3 if is_ps else 9
+                    sel_idx = PS_DIRECTINPUT_SHARE if is_ps else XBOX_DIRECTINPUT_BACK
                     if btn == l3_idx:
                         res = self.fsm.set_l3(inst_id, pressed, now)
                         triggered_source = triggered_source or res
                     elif btn == r3_idx:
                         res = self.fsm.set_r3(inst_id, pressed, now)
                         triggered_source = triggered_source or res
+                    elif btn == sel_idx:
+                        res = self.fsm.set_select(inst_id, pressed, now)
+                        triggered_source = triggered_source or res
                     elif is_ps and btn == PS_DIRECTINPUT_TOUCHPAD:
                         self.fsm.set_touchpad(inst_id, pressed, now)
 
-        # Also poll active SDL2 controllers directly for L3, R3, and Touchpad(20)
+        # Also poll active SDL2 controllers directly for Select(4), L3(7), R3(8), and Touchpad(20)
         # as belt-and-suspenders in case SDL background mode updates state without event edge.
         for inst_id, ctrl in list(self._controllers.items()):
             try:
                 if not ctrl.attached():
                     self._remove_instance(inst_id)
                     continue
+                res_s = self.fsm.set_select(inst_id, bool(ctrl.get_button(BTN_BACK)), now)
                 res_l = self.fsm.set_l3(inst_id, bool(ctrl.get_button(BTN_LEFTSTICK)), now)
                 res_r = self.fsm.set_r3(inst_id, bool(ctrl.get_button(BTN_RIGHTSTICK)), now)
-                triggered_source = triggered_source or res_l or res_r
+                triggered_source = triggered_source or res_s or res_l or res_r
                 try:
                     tp_down = bool(ctrl.get_button(BTN_TOUCHPAD))
                     self.fsm.set_touchpad(inst_id, tp_down, now)
@@ -378,4 +452,7 @@ class GamepadListener:
 
         if triggered_source:
             logger.info("Gamepad trigger activated via %s", triggered_source)
-            self._on_trigger(triggered_source)
+            if triggered_source == "gamepad:Select+R3" and self._on_stats_trigger is not None:
+                self._on_stats_trigger(triggered_source)
+            else:
+                self._on_trigger(triggered_source)

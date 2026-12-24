@@ -105,6 +105,14 @@ VERDICT_PALETTES: dict[str, VerdictPalette] = {
         card_border_color=QColor(224, 112, 88, 232),
         top_glow_color=QColor(196, 68, 140, 56),
     ),
+    "STATS_REPORT": VerdictPalette(
+        verdict_key="verdict_STATS_REPORT",
+        text_hex="#8CE8FF",
+        badge_bg_rgba="rgba(18, 56, 78, 232)",
+        badge_border_hex="#4FC3E8",
+        card_border_color=QColor(112, 192, 232, 228),
+        top_glow_color=QColor(72, 178, 235, 50),
+    ),
 }
 
 SCANNING_BORDER_COLOR = QColor(199, 166, 98, 215)
@@ -175,6 +183,7 @@ class ClownRadarOverlay(QWidget):
         self._anchor_region: tuple[int, int, int, int] | None = None
         self._anchor_source: str = "primary_monitor"
         self._is_active_session: bool = False
+        self._active_card_kind: str = ""
         self._active_width_override: int | None = None
         self._on_visibility_changed: Callable[[bool], None] | None = None
 
@@ -198,6 +207,10 @@ class ClownRadarOverlay(QWidget):
     @property
     def is_card_active(self) -> bool:
         return self._is_active_session and self.isVisible()
+
+    @property
+    def is_stats_report_active(self) -> bool:
+        return self.is_card_active and self._active_card_kind == "STATS_REPORT"
 
     def set_visibility_callback(self, callback: Callable[[bool], None] | None) -> None:
         self._on_visibility_changed = callback
@@ -435,6 +448,7 @@ class ClownRadarOverlay(QWidget):
         """Stage 1 (<50ms): Immediately pop the localized mini scanning badge."""
         self._stop_all_animations()
         self._is_active_session = True
+        self._active_card_kind = "SCANNING"
         if region is not None:
             self._anchor_region = region
             self._anchor_source = source
@@ -466,6 +480,7 @@ class ClownRadarOverlay(QWidget):
         """Stage 2: Smoothly expand mini strip into the full Diablo appraisal card."""
         self._stop_all_animations()
         self._is_active_session = True
+        self._active_card_kind = "APPRAISAL"
         self._active_width_override = None
 
         palette = VERDICT_PALETTES.get(data.verdict.upper(), VERDICT_PALETTES["CLOWN"])
@@ -541,11 +556,13 @@ class ClownRadarOverlay(QWidget):
         region: tuple[int, int, int, int] | None = None,
         source: str = "primary_monitor",
         badge_kind: str = "VALKYRIE",
+        min_width_px: int = 500,
     ) -> None:
-        """Pop the pure-local companion gossip card (Amazon Valkyrie 7-slot gear or Warlock Bound Demon)."""
+        """Pop the pure-local companion gossip or session stats report card."""
         self._stop_all_animations()
         self._is_active_session = True
-        self._active_width_override = max(self._overlay_width, 500)
+        self._active_card_kind = badge_kind
+        self._active_width_override = max(self._overlay_width, min_width_px)
         if region is not None:
             self._anchor_region = region
             self._anchor_source = source
@@ -605,6 +622,27 @@ class ClownRadarOverlay(QWidget):
             badge_kind="BOUND_DEMON",
         )
 
+    def show_stats_report(
+        self,
+        title: str,
+        one_liner: str,
+        html_body: str,
+        has_jackpot: bool = False,
+        region: tuple[int, int, int, int] | None = None,
+        source: str = "primary_monitor",
+    ) -> None:
+        """Pop the pure-local 12s Sanctuary Session & Run Loot Report card."""
+        self.show_valkyrie_gossip(
+            title=title,
+            one_liner=one_liner,
+            html_body=html_body,
+            has_jackpot=has_jackpot,
+            region=region,
+            source=source,
+            badge_kind="STATS_REPORT",
+            min_width_px=480,
+        )
+
     def _apply_full_card_geometry(self, apply_immediately: bool = True) -> QRect:
         w = self._active_width_override or self._overlay_width
         inner_text_w = max(240, w - 36)
@@ -642,6 +680,7 @@ class ClownRadarOverlay(QWidget):
     def dismiss_immediately(self) -> None:
         self._stop_all_animations()
         self._is_active_session = False
+        self._active_card_kind = ""
         self._active_width_override = None
         self.hide()
         self._notify_visibility(False)
@@ -650,6 +689,7 @@ class ClownRadarOverlay(QWidget):
         if self._fading_out:
             self._fading_out = False
             self._is_active_session = False
+            self._active_card_kind = ""
             self._active_width_override = None
             self.hide()
             self.setWindowOpacity(1.0)

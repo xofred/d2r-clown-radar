@@ -39,3 +39,7 @@ def get_rules_path(base_dir: Path | None = None) -> Path:
 
 def get_log_path(base_dir: Path | None = None) -> Path:
     return (base_dir or get_app_dir()) / "app.log"
+
+
+def get_stats_db_path(base_dir: Path | None = None) -> Path:
+    return (base_dir or get_app_dir()) / "stats.db"

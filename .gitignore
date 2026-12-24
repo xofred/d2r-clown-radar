@@ -21,6 +21,7 @@ config.json
 app.log
 app.log.*
 memory_probe.log
+stats.db*
 
 # OS metadata
 .DS_Store
