@@ -276,6 +276,7 @@ class ClownRadarController(QObject):
                                 c_delta.character_level,
                                 c_delta.experience_u32,
                                 c_delta.magic_find_pct,
+                                c_delta.level_id,
                             )
                             if (
                                 c_delta.new_total_kills > 0
@@ -322,6 +323,7 @@ class ClownRadarController(QObject):
             character_level=result.character_level,
             experience_u32=result.experience_u32,
             magic_find_pct=result.magic_find_pct,
+            level_id=result.level_id,
             new_total_kills=result.new_total_kills,
             new_elite_kills=result.new_elite_kills,
             new_boss_kills=result.new_boss_kills,
@@ -599,10 +601,14 @@ class ClownRadarController(QObject):
         snap = self._stats_tracker.snapshot()
         view = format_session_report_card(snap, lang=lang)
         logger.info(
-            "Showing session loot report via [%s]: runs=%d kills=%d (E=%d B=%d) xp=%+d merc_rips=%d "
-            "calls=%d unique=%d (UP=%d KEEP=%d STASH=%d CLOWN=%d)",
+            "Showing session loot report via [%s]: runs=%d field_s=%.1f town_s=%.1f lvl_id=%d(town=%s) "
+            "kills=%d (E=%d B=%d) xp=%+d merc_rips=%d calls=%d unique=%d (UP=%d KEEP=%d STASH=%d CLOWN=%d)",
             source,
             snap.completed_runs,
+            snap.combat_field_total_sec,
+            snap.town_total_sec,
+            snap.current_level_id,
+            snap.currently_in_town,
             snap.total_kills,
             snap.elite_kills,
             snap.boss_kills,

@@ -37,6 +37,8 @@ from src.d2r_monster_dict import (
     AURA_SKILL_INFO,
     DEMON_SPECIES_TXT_IDS,
     HOSTILE_EXP_MONSTER_IDS,
+    LEVEL_ACT_MAP,
+    LEVEL_NAMES_I18N,
     MERCENARY_TXT_IDS,
     MONLVL_SCALE_TABLE,
     MONSTER_BLOCK_INFO,
@@ -50,8 +52,11 @@ from src.d2r_monster_dict import (
     STATE_RESIST_FIRE,
     STATE_SHRINE_RES_FIRE,
     SUPERUNIQUE_NAMES_I18N,
+    TOWN_LEVEL_IDS,
     TXT_WARLOCK_TAINTED,
     WARLOCK_FIXED_DEMON_TXT_IDS,
+    get_level_name_i18n,
+    is_town_level_id,
 )
 from src.paths import get_app_dir
 
@@ -65,6 +70,8 @@ _VERIFIED_LIVE_PGAME_KEYS: set[tuple[int, int]] = set()
 _LAST_UNVERIFIED_SCAN_AT: dict[tuple[int, int], float] = {}
 _UNVERIFIED_SCAN_ATTEMPTS: dict[tuple[int, int], int] = {}
 _INGAME_RESCAN_COUNTS: dict[tuple[int, int], int] = {}
+# Cached verified `(off_path, off_room1, off_room2, off_level, off_level_no)` per `(pid, base_address)`
+_VERIFIED_LEVEL_OFFSETS: dict[tuple[int, int], tuple[int, int, int, int, int]] = {}
 IS_WINDOWS = sys.platform == "win32"
 
 # User-mode valid canonical x64 pointer bounds on Windows
@@ -2752,6 +2759,17 @@ def run_memory_probe_with_reader(
             lines.append(
                 f"  主角: {p_name} | 职业={cls_label} | UnitID={p_uid} | Addr=0x{p_addr:016X} | Mode={p_mode}"
             )
+            if p_mode != 0:
+                p_lvl_id, p_lvl_chain = resolve_actor_level_id(analyzer, p_addr)
+                if p_lvl_id > 0 and p_lvl_chain is not None:
+                    op, or1, or2, ol, oln = p_lvl_chain
+                    lines.append(
+                        f"  当前场景: LevelId={p_lvl_id} 【{get_level_name_i18n(p_lvl_id, 'zh-CN')} / "
+                        f"{get_level_name_i18n(p_lvl_id, 'en')}】 (is_town={is_town_level_id(p_lvl_id)}) "
+                        f"| 链路=Unit+0x{op:02X}->Path+0x{or1:02X}->Room1+0x{or2:02X}->Room2+0x{ol:02X}->Level+0x{oln:03X}"
+                    )
+                else:
+                    lines.append("  当前场景: (未锁定 LevelId，可能处于切图帧或伪单位)")
             if inv_addr == 0:
                 lines.append("  [!] 未在标准偏移找到合法 pInventory(0x01020304)，启动 +0x70..+0xD0 偏移自检扫描：")
                 lines.extend(analyzer.dump_unit_pointer_neighborhood(p_addr))
@@ -5263,9 +5281,16 @@ class CachedAmmoPoller:
                             self._verified_pgame = (reader.pid, pgame, p_off)
                             _VERIFIED_LIVE_PGAME_KEYS.add(cache_key)
 
-            # Only if ClientTable confirms we ARE actively in a map while 0x2230 scored 0 (future patch shift!),
-            # run a one-time offset sweep on `ppgame_ptr` to self-heal `players_off`.
-            if not players_table and c_score > 0 and ppgame_ptr and cand_pgame and analyzer.is_heap_ptr(cand_pgame):
+            # Only if ClientTable confirms we ARE actively in a map while 0x2230 scored 0 on a brand-new
+            # process not yet verified at 0x2230 (future patch shift!), run a one-time offset sweep on `ppgame_ptr`.
+            if (
+                not players_table
+                and c_score > 0
+                and cache_key not in _VERIFIED_LIVE_PGAME_KEYS
+                and ppgame_ptr
+                and cand_pgame
+                and analyzer.is_heap_ptr(cand_pgame)
+            ):
                 pgame, p_off, g_score, _ = analyzer.validate_server_pgame(
                     ppgame_ptr, allow_offset_sweep=True
                 )
@@ -5752,16 +5777,19 @@ def _prune_pattern_cache_except(active_pid: int) -> None:
     for key in list(_INGAME_RESCAN_COUNTS.keys()):
         if key[0] != active_pid:
             _INGAME_RESCAN_COUNTS.pop(key, None)
+    for key in list(_VERIFIED_LEVEL_OFFSETS.keys()):
+        if key[0] != active_pid:
+            _VERIFIED_LEVEL_OFFSETS.pop(key, None)
 
 
 # ---------------------------------------------------------------------------
-# Phase 1B Offline Read-Only Combat Efficiency & Player Telemetry Poller (1.0s)
+# Phase 1B / 2A Offline Read-Only Combat Efficiency, Area & Player Telemetry Poller (1.0s)
 # ---------------------------------------------------------------------------
 
 
 @dataclass(frozen=True, slots=True)
 class CombatTelemetryDelta:
-    """Incremental 1.0s offline single-player combat efficiency & player telemetry delta."""
+    """Incremental 1.0s offline single-player combat efficiency, active LevelId & player telemetry delta."""
 
     attached: bool = False
     in_game: bool = False
@@ -5770,10 +5798,237 @@ class CombatTelemetryDelta:
     character_level: int = 0
     experience_u32: int | None = None
     magic_find_pct: int = 0
+    level_id: int = 0
     new_total_kills: int = 0
     new_elite_kills: int = 0
     new_boss_kills: int = 0
     new_merc_deaths: int = 0
+
+
+def resolve_actor_level_id(
+    analyzer: D2RMemoryAnalyzer,
+    unit_addr: int,
+    unit_raw: bytes | None = None,
+) -> tuple[int, tuple[int, int, int, int, int] | None]:
+    """Resolve `(level_id 1..137, (off_path, off_room1, off_room2, off_level, off_level_no))` for an Actor `UnitAny`.
+
+    Uses a 4-RPM cached fast path once verified for `(pid, base_address)`, backed by double 64-bit
+    reciprocal pointer verification (`Room1 <-> Room2` and `Room2 <-> Level` / `pAct->pActMisc == pLevel->pMisc`),
+    `LEVEL_ACT_MAP[dwLevelNo] == UnitAny.dwAct`, and `pNextLevel` sibling distinct-ID cross-checks.
+    """
+    u_raw = unit_raw if (unit_raw is not None and len(unit_raw) >= 0x58) else analyzer.r.read_bytes(unit_addr, 0x98)
+    if not u_raw or len(u_raw) < 0x58:
+        return 0, None
+
+    (dw_act,) = struct.unpack_from("<I", u_raw, 0x18)
+    act_valid = 0 <= dw_act <= 4
+    cache_key = (analyzer.r.pid, analyzer.r.base_address)
+
+    # 1. Fast 4-RPM cached offset path
+    cached_offs = _VERIFIED_LEVEL_OFFSETS.get(cache_key)
+    if cached_offs is not None:
+        op, or1, or2, ol, oln = cached_offs
+        if op + 8 <= len(u_raw):
+            (path_ptr,) = struct.unpack_from("<Q", u_raw, op)
+            if not path_ptr:
+                return 0, cached_offs
+            if analyzer.is_heap_ptr(path_ptr):
+                r1_ptr = analyzer.read_u64(path_ptr + or1)
+                if r1_ptr == 0:
+                    # 1-frame mid-portal / waypoint teleport transition (`pRoom1 == NULL`)
+                    return 0, cached_offs
+                if r1_ptr and analyzer.is_heap_ptr(r1_ptr):
+                    r2_ptr = analyzer.read_u64(r1_ptr + or2)
+                    if r2_ptr and analyzer.is_heap_ptr(r2_ptr):
+                        lvl_ptr = analyzer.read_u64(r2_ptr + ol)
+                        if lvl_ptr and analyzer.is_heap_ptr(lvl_ptr):
+                            lvl_no = analyzer.read_u32(lvl_ptr + oln)
+                            if (
+                                lvl_no is not None
+                                and lvl_no in LEVEL_ACT_MAP
+                                and (not act_valid or LEVEL_ACT_MAP[lvl_no] == dw_act)
+                            ):
+                                return int(lvl_no), cached_offs
+        _VERIFIED_LEVEL_OFFSETS.pop(cache_key, None)
+
+    # 2. Structural self-discovery path (runs once per D2R.exe process)
+    pact_ptr = struct.unpack_from("<Q", u_raw, 0x20)[0] if len(u_raw) >= 0x28 else 0
+    pact_child_ptrs: set[int] = set()
+    if pact_ptr and analyzer.is_heap_ptr(pact_ptr):
+        act_raw = analyzer._read_struct_prefix(pact_ptr, max_size=0xA8, min_size=0x30)
+        if act_raw:
+            for a_off in range(0x00, len(act_raw) - 7, 8):
+                (ap,) = struct.unpack_from("<Q", act_raw, a_off)
+                if analyzer.is_heap_ptr(ap) and ap != pact_ptr:
+                    pact_child_ptrs.add(ap)
+
+    excluded_unit_ptrs = {0, unit_addr}
+    for ex_off in (0x10, 0x20, 0x88, 0x90):
+        if ex_off + 8 <= len(u_raw):
+            excluded_unit_ptrs.add(struct.unpack_from("<Q", u_raw, ex_off)[0])
+
+    path_offs = (0x38, 0x30, 0x40, 0x48, 0x28)
+    r1_offs = (0x20, 0x18, 0x28, 0x30, 0x10, 0x38, 0x40)
+    r2_offs = (0x18, 0x10, 0x20, 0x08, 0x28, 0x30, 0x38, 0x40)
+    lvl_offs = [0x90, 0x88, 0x98, 0xA0, 0x80, 0xA8, 0xB0, 0xB8, 0xC0, 0x78, 0x70, 0x68, 0x60, 0x58] + [
+        off for off in range(0x40, 0x158, 8) if off not in {0x90, 0x88, 0x98, 0xA0, 0x80, 0xA8, 0xB0, 0xB8, 0xC0, 0x78, 0x70, 0x68, 0x60, 0x58}
+    ]
+    lvlno_offs = [0x1F8, 0x1FC, 0x1F4, 0x200, 0x1F0, 0x204, 0x208, 0x1EC, 0x1E8, 0x210, 0x218, 0x220] + [
+        off
+        for off in range(0x1B0, 0x2C4, 4)
+        if off not in {0x1F8, 0x1FC, 0x1F4, 0x200, 0x1F0, 0x204, 0x208, 0x1EC, 0x1E8, 0x210, 0x218, 0x220}
+    ]
+
+    for op in path_offs:
+        if op + 8 > len(u_raw):
+            continue
+        (path_ptr,) = struct.unpack_from("<Q", u_raw, op)
+        if path_ptr in excluded_unit_ptrs or not analyzer.is_heap_ptr(path_ptr):
+            continue
+        path_raw = analyzer._read_struct_prefix(path_ptr, max_size=0x90, min_size=0x28)
+        if not path_raw:
+            continue
+
+        for or1 in r1_offs:
+            if or1 + 8 > len(path_raw):
+                continue
+            (r1_ptr,) = struct.unpack_from("<Q", path_raw, or1)
+            if not r1_ptr or r1_ptr in (path_ptr, unit_addr) or not analyzer.is_heap_ptr(r1_ptr):
+                continue
+            r1_raw = analyzer._read_struct_prefix(r1_ptr, max_size=0x90, min_size=0x20)
+            if not r1_raw:
+                continue
+
+            for or2 in r2_offs:
+                if or2 + 8 > len(r1_raw):
+                    continue
+                (r2_ptr,) = struct.unpack_from("<Q", r1_raw, or2)
+                if not r2_ptr or r2_ptr in (r1_ptr, path_ptr) or not analyzer.is_heap_ptr(r2_ptr):
+                    continue
+                r2_raw = analyzer._read_struct_prefix(r2_ptr, max_size=0x160, min_size=0x30)
+                if not r2_raw:
+                    continue
+
+                # Reciprocal Loop #1: `D2Room2Strc` MUST hold a 64-bit back-pointer `== r1_ptr`!
+                has_r1_backptr = any(
+                    struct.unpack_from("<Q", r2_raw, b_off)[0] == r1_ptr
+                    for b_off in range(0x00, min(len(r2_raw) - 7, 0x88), 8)
+                )
+                if not has_r1_backptr:
+                    continue
+
+                for ol in lvl_offs:
+                    if ol + 8 > len(r2_raw):
+                        continue
+                    (lvl_ptr,) = struct.unpack_from("<Q", r2_raw, ol)
+                    if not lvl_ptr or lvl_ptr in (r1_ptr, r2_ptr, path_ptr) or not analyzer.is_heap_ptr(lvl_ptr):
+                        continue
+                    lvl_raw = analyzer._read_struct_prefix(lvl_ptr, max_size=0x2D0, min_size=0x1D0)
+                    if not lvl_raw:
+                        continue
+
+                    # Reciprocal Loop #2: `D2LevelStrc` MUST point to `pRoom2First` (whose `+ol == lvl_ptr`)
+                    # OR share `D2ActMiscStrc*` with `UnitAny.pAct`!
+                    level_verified = False
+                    lvl_header_ptrs: set[int] = set()
+                    r2first_probe = [0x10] + [off for off in range(0x00, min(len(lvl_raw) - 7, 0x60), 8) if off != 0x10]
+                    for rf_off in r2first_probe:
+                        (rf_ptr,) = struct.unpack_from("<Q", lvl_raw, rf_off)
+                        if not rf_ptr or not analyzer.is_heap_ptr(rf_ptr):
+                            continue
+                        lvl_header_ptrs.add(rf_ptr)
+                        if rf_ptr == r2_ptr:
+                            level_verified = True
+                            break
+                        if rf_ptr in pact_child_ptrs:
+                            level_verified = True
+                            break
+                        if analyzer.read_u64(rf_ptr + ol) == lvl_ptr:
+                            level_verified = True
+                            break
+                    if not level_verified:
+                        continue
+
+                    # Optional sibling `D2LevelStrc` discovery via `pNextLevel` (`+0x1D0` or `+0x180..+0x260`)
+                    sibling_raws: list[bytes] = []
+                    next_probe = [0x1D0] + [
+                        off for off in range(0x180, min(len(lvl_raw) - 7, 0x268), 8) if off != 0x1D0
+                    ]
+                    for nx_off in next_probe:
+                        if nx_off + 8 > len(lvl_raw):
+                            continue
+                        (sib_ptr,) = struct.unpack_from("<Q", lvl_raw, nx_off)
+                        if not sib_ptr or sib_ptr in (lvl_ptr, r2_ptr, r1_ptr) or not analyzer.is_heap_ptr(sib_ptr):
+                            continue
+                        sib_raw = analyzer._read_struct_prefix(sib_ptr, max_size=0x2D0, min_size=0x1D0)
+                        if not sib_raw:
+                            continue
+                        # Sibling D2LevelStrc shares `pMisc` in header (`0x08..0x58`)
+                        sib_hdr_ptrs = {
+                            struct.unpack_from("<Q", sib_raw, h_off)[0]
+                            for h_off in range(0x08, min(len(sib_raw) - 7, 0x60), 8)
+                        }
+                        if (sib_hdr_ptrs & pact_child_ptrs) or (
+                            len(sib_hdr_ptrs & (lvl_header_ptrs - {r2_ptr})) > 0
+                        ):
+                            sibling_raws.append(sib_raw)
+                            # Follow one more hop if available for an even stronger distinctness check
+                            if nx_off + 8 <= len(sib_raw):
+                                (sib2_ptr,) = struct.unpack_from("<Q", sib_raw, nx_off)
+                                if sib2_ptr and sib2_ptr not in (lvl_ptr, sib_ptr) and analyzer.is_heap_ptr(sib2_ptr):
+                                    sib2_raw = analyzer._read_struct_prefix(sib2_ptr, max_size=0x2D0, min_size=0x1D0)
+                                    if sib2_raw:
+                                        sibling_raws.append(sib2_raw)
+                            break
+
+                    fallback_candidate: tuple[int, tuple[int, int, int, int, int]] | None = None
+                    for oln in lvlno_offs:
+                        if oln + 4 > len(lvl_raw):
+                            continue
+                        # Never mistake the low 32 bits of a 64-bit heap pointer for `dwLevelNo`!
+                        aligned_q_off = oln & ~0x7
+                        if aligned_q_off + 8 <= len(lvl_raw):
+                            (qw,) = struct.unpack_from("<Q", lvl_raw, aligned_q_off)
+                            if is_valid_user_ptr(qw) and (qw >> 32) >= 0x100:
+                                continue
+
+                        (val,) = struct.unpack_from("<I", lvl_raw, oln)
+                        if val not in LEVEL_ACT_MAP:
+                            continue
+                        if act_valid and LEVEL_ACT_MAP[val] != dw_act:
+                            continue
+
+                        chain = (op, or1, or2, ol, oln)
+                        if sibling_raws:
+                            seen_ids = {val}
+                            sib_ok = True
+                            for s_raw in sibling_raws:
+                                if oln + 4 > len(s_raw):
+                                    sib_ok = False
+                                    break
+                                (s_val,) = struct.unpack_from("<I", s_raw, oln)
+                                if (
+                                    s_val not in LEVEL_ACT_MAP
+                                    or (act_valid and LEVEL_ACT_MAP[s_val] != dw_act)
+                                    or s_val in seen_ids
+                                ):
+                                    sib_ok = False
+                                    break
+                                seen_ids.add(s_val)
+                            if sib_ok:
+                                _VERIFIED_LEVEL_OFFSETS[cache_key] = chain
+                                return int(val), chain
+                            if fallback_candidate is None:
+                                fallback_candidate = (int(val), chain)
+                        else:
+                            _VERIFIED_LEVEL_OFFSETS[cache_key] = chain
+                            return int(val), chain
+
+                    if fallback_candidate is not None:
+                        _VERIFIED_LEVEL_OFFSETS[cache_key] = fallback_candidate[1]
+                        return fallback_candidate
+
+    return 0, None
 
 
 def _read_actor_flat_stats_from_sl_ptr(
@@ -5812,6 +6067,8 @@ class CombatTelemetryPoller:
         self._active_session_key: tuple[int, int] | None = None
         self._has_observed_prior_state: bool = False
         self._initial_seed_done: bool = False
+        self._last_valid_level_id: int = 0
+        self._logged_level_id: int = 0
         self._monster_meta_cache: dict[int, tuple[int, int]] = {}
         self._friendly_spawn_uids: set[int] = set()
         self._inspected_alive_uids: set[int] = set()
@@ -5821,6 +6078,8 @@ class CombatTelemetryPoller:
     def reset(self, *, mark_lobby_seen: bool = False) -> None:
         self._active_session_key = None
         self._initial_seed_done = False
+        self._last_valid_level_id = 0
+        self._logged_level_id = 0
         if mark_lobby_seen:
             self._has_observed_prior_state = True
         self._monster_meta_cache.clear()
@@ -5912,6 +6171,38 @@ class CombatTelemetryPoller:
             had_prior = self._has_observed_prior_state or (self._active_session_key is not None)
             self.reset(mark_lobby_seen=had_prior)
             self._active_session_key = session_key
+
+        lvl_id, lvl_chain = resolve_actor_level_id(analyzer, p_addr, p_unit_raw)
+        if lvl_id <= 0:
+            # Fallback to Client UnitHashTable player if Server pRoom1 is mid-transition
+            c_tbl, _ = resolve_or_cache_tables(reader)
+            if c_tbl:
+                c_players = analyzer.enumerate_units_in_table(
+                    c_tbl + UNIT_PLAYER * 0x400, UNIT_PLAYER, OFFSET_CLIENT_NEXT, max_total=16
+                )
+                c_chosen = _select_active_player_unit(analyzer, c_players)
+                if c_chosen is not None:
+                    lvl_id, lvl_chain = resolve_actor_level_id(analyzer, c_chosen[0])
+        if lvl_id > 0:
+            self._last_valid_level_id = lvl_id
+            if lvl_id != self._logged_level_id:
+                self._logged_level_id = lvl_id
+                chain_desc = (
+                    f"Unit+0x{lvl_chain[0]:02X}->Path+0x{lvl_chain[1]:02X}->Room1+0x{lvl_chain[2]:02X}"
+                    f"->Room2+0x{lvl_chain[3]:02X}->Level+0x{lvl_chain[4]:03X}"
+                    if lvl_chain is not None
+                    else "cached"
+                )
+                logger.info(
+                    "[AreaTracker] Map -> LevelId=%d (%s | town=%s) [char='%s' via %s]",
+                    lvl_id,
+                    get_level_name_i18n(lvl_id, "zh-CN"),
+                    is_town_level_id(lvl_id),
+                    p_name,
+                    chain_desc,
+                )
+        else:
+            lvl_id = self._last_valid_level_id
 
         is_first_sweep = not self._initial_seed_done
         cold_midrun_attach = is_first_sweep and (not self._has_observed_prior_state)
@@ -6013,6 +6304,7 @@ class CombatTelemetryPoller:
             character_level=clvl,
             experience_u32=exp_u32,
             magic_find_pct=mf_pct,
+            level_id=lvl_id,
             new_total_kills=new_total,
             new_elite_kills=new_elite,
             new_boss_kills=new_boss,

@@ -11,7 +11,7 @@ Designed for dual-mode operation:
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import html
 import logging
 from pathlib import Path
@@ -21,7 +21,13 @@ import threading
 import time
 import uuid
 
-from src.d2r_monster_dict import PLAYER_LEVEL_EXP_THRESHOLD
+from src.d2r_monster_dict import (
+    LEVEL_NAMES_I18N,
+    PLAYER_LEVEL_EXP_THRESHOLD,
+    TOWN_LEVEL_IDS,
+    get_level_name_i18n,
+    is_town_level_id,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -63,19 +69,40 @@ TOWN_AREA_NAMES: frozenset[str] = frozenset(
         "rogue encampment",
         "lut gholein",
         "kurast docks",
+        "kurast docktown",
         "the pandemonium fortress",
+        "pandemonium fortress",
         "harrogath",
+        "流亡者营地",
+        "俠盜營地",
         "罗格营地",
-        "鲁·高因",
-        "库拉斯特海港",
-        "群魔堡垒",
-        "哈洛加斯",
         "羅格營地",
+        "鲁·高因",
         "魯高因",
+        "库拉斯特海港",
+        "庫拉斯特港口",
         "庫拉斯特海港",
+        "混沌要塞",
+        "混沌界要塞",
+        "群魔堡垒",
         "群魔堡壘",
+        "哈洛加斯",
+    }
+    | {
+        nm.lower()
+        for tid in TOWN_LEVEL_IDS
+        for nm in LEVEL_NAMES_I18N.get(tid, ())
     }
 )
+
+
+def is_town_location(*, level_id: int = 0, area_name: str = "") -> bool:
+    """Return True if `(level_id, area_name)` denotes one of the 5 non-combat Act Towns."""
+    if level_id > 0:
+        return is_town_level_id(level_id)
+    if area_name:
+        return area_name.strip().lower() in TOWN_AREA_NAMES
+    return False
 
 
 def is_no_item_placeholder(item_name: str, one_liner: str = "") -> bool:
@@ -139,6 +166,7 @@ class BestDropRecord:
     run_number: int = 0
     character_name: str = ""
     area_name: str = ""
+    level_id: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -196,6 +224,19 @@ class SessionStatsSnapshot:
     merc_deaths: int = 0
     current_run_merc_deaths: int = 0
 
+    # Phase 2A Town-Excluded Pure Field Combat Timers & Live Area Attribution
+    area_tracking_active: bool = False
+    current_level_id: int = 0
+    current_area_name: str = ""
+    currently_in_town: bool = False
+    last_combat_level_id: int = 0
+    combat_field_total_sec: float = 0.0
+    town_total_sec: float = 0.0
+    current_run_combat_sec: float = 0.0
+    current_run_town_sec: float = 0.0
+    combat_runs_completed: int = 0
+    avg_combat_run_sec: float = 0.0
+
 
 @dataclass(frozen=True, slots=True)
 class SessionReportView:
@@ -215,6 +256,16 @@ class _ActiveRunState:
     started_epoch: float
     character_name: str
     area_name: str
+    last_tick_mono: float = 0.0
+    current_level_id: int = 0
+    current_area_name: str = ""
+    currently_in_town: bool = False
+    area_known: bool = False
+    combat_sec: float = 0.0
+    town_sec: float = 0.0
+    primary_combat_level_id: int = 0
+    level_combat_sec: dict[int, float] = field(default_factory=dict)
+    area_name_combat_sec: dict[str, float] = field(default_factory=dict)
     session_token: int = 0
     kills_total: int = 0
     kills_elite: int = 0
@@ -232,6 +283,7 @@ class _CharCombatState:
     baseline_exp_u32: int | None = None
     latest_exp_u32: int | None = None
     completed_in_game_sec: float = 0.0
+    completed_combat_sec: float = 0.0
 
 
 def compute_level_progress_and_remaining(level: int, exp_u32: int | None) -> tuple[float, int]:
@@ -278,9 +330,12 @@ class StatsSqliteStore:
                     run_index INTEGER NOT NULL,
                     character_name TEXT NOT NULL DEFAULT '',
                     area_name TEXT NOT NULL DEFAULT '',
+                    primary_level_id INTEGER NOT NULL DEFAULT 0,
                     started_at REAL NOT NULL,
                     ended_at REAL,
                     duration_sec REAL NOT NULL DEFAULT 0.0,
+                    combat_sec REAL NOT NULL DEFAULT 0.0,
+                    town_sec REAL NOT NULL DEFAULT 0.0,
                     kills_total INTEGER NOT NULL DEFAULT 0,
                     kills_elite INTEGER NOT NULL DEFAULT 0,
                     kills_boss INTEGER NOT NULL DEFAULT 0,
@@ -295,6 +350,7 @@ class StatsSqliteStore:
                     created_at REAL NOT NULL,
                     character_name TEXT NOT NULL DEFAULT '',
                     area_name TEXT NOT NULL DEFAULT '',
+                    level_id INTEGER NOT NULL DEFAULT 0,
                     item_name TEXT NOT NULL,
                     fingerprint TEXT NOT NULL DEFAULT '',
                     is_duplicate INTEGER NOT NULL DEFAULT 0,
@@ -308,13 +364,28 @@ class StatsSqliteStore:
                 CREATE INDEX IF NOT EXISTS idx_runs_session ON runs(session_uuid);
                 """
             )
-            # Seamless in-place migration for existing Phase 1A `stats.db` databases
+            # Seamless in-place migration for existing Phase 1A / 1B `stats.db` databases
             existing_run_cols = {
                 str(row[1]) for row in conn.execute("PRAGMA table_info(runs)").fetchall()
             }
-            for col_name in ("kills_total", "kills_elite", "kills_boss", "exp_gained", "merc_deaths"):
+            for col_name, col_ddl in (
+                ("kills_total", "INTEGER NOT NULL DEFAULT 0"),
+                ("kills_elite", "INTEGER NOT NULL DEFAULT 0"),
+                ("kills_boss", "INTEGER NOT NULL DEFAULT 0"),
+                ("exp_gained", "INTEGER NOT NULL DEFAULT 0"),
+                ("merc_deaths", "INTEGER NOT NULL DEFAULT 0"),
+                ("primary_level_id", "INTEGER NOT NULL DEFAULT 0"),
+                ("combat_sec", "REAL NOT NULL DEFAULT 0.0"),
+                ("town_sec", "REAL NOT NULL DEFAULT 0.0"),
+            ):
                 if col_name not in existing_run_cols:
-                    conn.execute(f"ALTER TABLE runs ADD COLUMN {col_name} INTEGER NOT NULL DEFAULT 0")
+                    conn.execute(f"ALTER TABLE runs ADD COLUMN {col_name} {col_ddl}")
+
+            existing_app_cols = {
+                str(row[1]) for row in conn.execute("PRAGMA table_info(appraisals)").fetchall()
+            }
+            if "level_id" not in existing_app_cols:
+                conn.execute("ALTER TABLE appraisals ADD COLUMN level_id INTEGER NOT NULL DEFAULT 0")
             conn.commit()
             self._conn = conn
         except Exception as exc:
@@ -354,9 +425,12 @@ class StatsSqliteStore:
         run_index: int,
         character_name: str,
         area_name: str,
+        primary_level_id: int = 0,
         started_at: float,
         ended_at: float,
         duration_sec: float,
+        combat_sec: float = 0.0,
+        town_sec: float = 0.0,
         kills_total: int = 0,
         kills_elite: int = 0,
         kills_boss: int = 0,
@@ -370,20 +444,23 @@ class StatsSqliteStore:
                 cur = self._conn.execute(
                     """
                     INSERT INTO runs(
-                        session_uuid, run_index, character_name, area_name,
-                        started_at, ended_at, duration_sec,
+                        session_uuid, run_index, character_name, area_name, primary_level_id,
+                        started_at, ended_at, duration_sec, combat_sec, town_sec,
                         kills_total, kills_elite, kills_boss, exp_gained, merc_deaths
                     )
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         session_uuid,
                         run_index,
                         character_name,
                         area_name,
+                        primary_level_id,
                         started_at,
                         ended_at,
                         duration_sec,
+                        combat_sec,
+                        town_sec,
                         kills_total,
                         kills_elite,
                         kills_boss,
@@ -409,6 +486,7 @@ class StatsSqliteStore:
         created_at: float,
         character_name: str,
         area_name: str,
+        level_id: int = 0,
         item_name: str,
         fingerprint: str,
         is_duplicate: bool,
@@ -424,10 +502,10 @@ class StatsSqliteStore:
                 self._conn.execute(
                     """
                     INSERT INTO appraisals(
-                        session_uuid, run_index, created_at, character_name, area_name,
+                        session_uuid, run_index, created_at, character_name, area_name, level_id,
                         item_name, fingerprint, is_duplicate, verdict, loot_score, one_liner, web_searched
                     )
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         session_uuid,
@@ -435,6 +513,7 @@ class StatsSqliteStore:
                         created_at,
                         character_name,
                         area_name,
+                        level_id,
                         item_name,
                         fingerprint,
                         1 if is_duplicate else 0,
@@ -475,13 +554,18 @@ class SessionStatsTracker:
         self._started_epoch: float = 0.0
 
         self._memory_tracking_active: bool = False
+        self._area_tracking_active: bool = False
         self._character_name: str = ""
         self._characters_seen: list[str] = []
         self._last_combat_area: str = ""
+        self._last_combat_level_id: int = 0
 
         self._active_run: _ActiveRunState | None = None
         self._completed_runs: int = 0
         self._completed_runs_sec: float = 0.0
+        self._completed_combat_sec: float = 0.0
+        self._completed_town_sec: float = 0.0
+        self._combat_runs_completed: int = 0
         self._run_sequence_id: int = 0
 
         self._total_calls: int = 0
@@ -524,9 +608,15 @@ class SessionStatsTracker:
         with self._lock:
             was_in_game = self._active_run is not None
             prev_token = self._active_run.session_token if self._active_run is not None else 0
+            prev_cur_lvl_id = self._active_run.current_level_id if self._active_run is not None else 0
+            prev_cur_area = self._active_run.current_area_name if self._active_run is not None else ""
+            prev_in_town = self._active_run.currently_in_town if self._active_run is not None else False
+            prev_area_known = self._active_run.area_known if self._active_run is not None else False
             prev_char = self._character_name
             prev_area = self._last_combat_area
+            prev_combat_lvl_id = self._last_combat_level_id
             prev_mem_active = self._memory_tracking_active
+            prev_area_tracking = self._area_tracking_active
             prev_combat_active = self._combat_telemetry_active
             prev_cs = self._char_combat_states.get(prev_char) if prev_char else None
             carry_level = prev_cs.level if prev_cs is not None else 0
@@ -542,12 +632,17 @@ class SessionStatsTracker:
             self._started_epoch = epoch
 
             self._memory_tracking_active = prev_mem_active
+            self._area_tracking_active = prev_area_tracking and was_in_game
             self._character_name = prev_char
             self._characters_seen = [prev_char] if prev_char else []
-            self._last_combat_area = prev_area
+            self._last_combat_area = prev_area if (was_in_game and not prev_in_town) else ""
+            self._last_combat_level_id = prev_combat_lvl_id if (was_in_game and not prev_in_town) else 0
 
             self._completed_runs = 0
             self._completed_runs_sec = 0.0
+            self._completed_combat_sec = 0.0
+            self._completed_town_sec = 0.0
+            self._combat_runs_completed = 0
             self._run_sequence_id = 1 if was_in_game else 0
             self._active_run = (
                 _ActiveRunState(
@@ -555,8 +650,14 @@ class SessionStatsTracker:
                     run_index=1,
                     started_mono=mono,
                     started_epoch=epoch,
+                    last_tick_mono=mono,
                     character_name=prev_char,
-                    area_name=prev_area,
+                    area_name="" if prev_in_town else prev_cur_area,
+                    current_level_id=prev_cur_lvl_id,
+                    current_area_name=prev_cur_area,
+                    currently_in_town=prev_in_town,
+                    area_known=prev_area_known,
+                    primary_combat_level_id=0 if prev_in_town else prev_cur_lvl_id,
                     session_token=prev_token,
                     start_exp_u32=carry_exp,
                     latest_exp_u32=carry_exp,
@@ -591,39 +692,142 @@ class SessionStatsTracker:
                     baseline_exp_u32=carry_exp,
                     latest_exp_u32=carry_exp,
                     completed_in_game_sec=0.0,
+                    completed_combat_sec=0.0,
                 )
 
             if self._store is not None:
                 self._store.record_session_start(self._session_uuid, epoch)
 
+    def _advance_run_clock_locked(self, run: _ActiveRunState, mono: float) -> None:
+        """Accrue elapsed seconds since `run.last_tick_mono` into `town_sec` or `combat_sec`."""
+        dt = max(0.0, mono - run.last_tick_mono)
+        run.last_tick_mono = mono
+        if dt <= 0.0:
+            return
+        if run.area_known and run.currently_in_town:
+            run.town_sec += dt
+        else:
+            run.combat_sec += dt
+            if run.current_level_id > 0 and not is_town_level_id(run.current_level_id):
+                run.level_combat_sec[run.current_level_id] = (
+                    run.level_combat_sec.get(run.current_level_id, 0.0) + dt
+                )
+            elif run.current_area_name and not is_town_location(area_name=run.current_area_name):
+                run.area_name_combat_sec[run.current_area_name] = (
+                    run.area_name_combat_sec.get(run.current_area_name, 0.0) + dt
+                )
+
+    def _update_run_location_locked(
+        self,
+        run: _ActiveRunState,
+        mono: float,
+        *,
+        level_id: int = 0,
+        area_name: str = "",
+    ) -> None:
+        """Advance run clock up to `mono`, then apply any new `(level_id, area_name)` transition."""
+        has_loc = level_id > 0 or bool(area_name)
+        if not has_loc:
+            self._advance_run_clock_locked(run, mono)
+            return
+
+        self._area_tracking_active = True
+        new_in_town = is_town_location(level_id=level_id, area_name=area_name)
+        resolved_name = (
+            get_level_name_i18n(level_id, "zh-CN")
+            if level_id > 0
+            else area_name.strip()
+        )
+
+        # First location fix right after opening a run (`<= 3.0s` startup gap between 500ms ammo & 1s telemetry):
+        # retro-classify that initial sub-second bootstrap window into the actual spawn location (`Town` vs `Field`)!
+        if not run.area_known and (mono - run.started_mono) <= 3.0 and run.town_sec == 0.0:
+            total_so_far = max(0.0, mono - run.started_mono)
+            run.last_tick_mono = mono
+            run.area_known = True
+            run.currently_in_town = new_in_town
+            run.current_level_id = level_id
+            run.current_area_name = resolved_name
+            if new_in_town:
+                run.combat_sec = 0.0
+                run.town_sec = total_so_far
+            else:
+                run.combat_sec = total_so_far
+                run.town_sec = 0.0
+                if level_id > 0:
+                    run.level_combat_sec[level_id] = total_so_far
+                elif resolved_name:
+                    run.area_name_combat_sec[resolved_name] = total_so_far
+        else:
+            self._advance_run_clock_locked(run, mono)
+            run.area_known = True
+            run.currently_in_town = new_in_town
+            if level_id > 0:
+                run.current_level_id = level_id
+            if resolved_name:
+                run.current_area_name = resolved_name
+
+        if not new_in_town:
+            if level_id > 0:
+                self._last_combat_level_id = level_id
+                run.primary_combat_level_id = level_id
+            if resolved_name:
+                self._last_combat_area = resolved_name
+                run.area_name = resolved_name
+
+    @staticmethod
+    def _resolve_primary_run_area(run: _ActiveRunState, fallback_area: str) -> tuple[int, str]:
+        """Pick the combat zone where the player spent the most field time during `run`."""
+        if run.level_combat_sec:
+            best_lid = max(run.level_combat_sec, key=lambda k: run.level_combat_sec[k])
+            return best_lid, get_level_name_i18n(best_lid, "zh-CN")
+        if run.primary_combat_level_id > 0:
+            return run.primary_combat_level_id, get_level_name_i18n(run.primary_combat_level_id, "zh-CN")
+        if run.area_name_combat_sec:
+            best_nm = max(run.area_name_combat_sec, key=lambda k: run.area_name_combat_sec[k])
+            return 0, best_nm
+        return 0, (run.area_name or fallback_area)
+
     def _finalize_active_run_locked(self, mono: float, epoch: float) -> None:
         run = self._active_run
         if run is None:
             return
+        self._advance_run_clock_locked(run, mono)
         self._active_run = None
         dur = max(0.0, mono - run.started_mono)
         if dur < MIN_VALID_RUN_SECONDS:
             return
+        combat_dur = max(0.0, run.combat_sec)
+        town_dur = max(0.0, run.town_sec)
         self._completed_runs += 1
         self._completed_runs_sec += dur
+        self._completed_combat_sec += combat_dur
+        self._completed_town_sec += town_dur
+        if combat_dur >= MIN_VALID_RUN_SECONDS:
+            self._combat_runs_completed += 1
         c_name = run.character_name or self._character_name
         if c_name:
             cs = self._char_combat_states.setdefault(c_name, _CharCombatState(character_name=c_name))
             cs.completed_in_game_sec += dur
+            cs.completed_combat_sec += combat_dur
         run_exp_gained = (
             (run.latest_exp_u32 - run.start_exp_u32)
             if (run.start_exp_u32 is not None and run.latest_exp_u32 is not None)
             else 0
         )
+        prim_lid, prim_area = self._resolve_primary_run_area(run, self._last_combat_area)
         if self._store is not None:
             self._store.insert_completed_run(
                 session_uuid=self._session_uuid,
                 run_index=self._completed_runs,
                 character_name=c_name,
-                area_name=run.area_name or self._last_combat_area,
+                area_name=prim_area,
+                primary_level_id=prim_lid,
                 started_at=run.started_epoch,
                 ended_at=epoch,
                 duration_sec=dur,
+                combat_sec=combat_dur,
+                town_sec=town_dur,
                 kills_total=run.kills_total,
                 kills_elite=run.kills_elite,
                 kills_boss=run.kills_boss,
@@ -637,6 +841,7 @@ class SessionStatsTracker:
         in_game: bool,
         character_name: str = "",
         area_name: str = "",
+        level_id: int = 0,
         session_token: int = 0,
         now_mono: float | None = None,
         now_epoch: float | None = None,
@@ -653,8 +858,6 @@ class SessionStatsTracker:
                 self._character_name = clean_char
                 if clean_char not in self._characters_seen:
                     self._characters_seen.append(clean_char)
-            if clean_area and clean_area.lower() not in TOWN_AREA_NAMES:
-                self._last_combat_area = clean_area
 
             if in_game:
                 # Double-insurance run split: if `pGame` address (`session_token`) or `character_name`
@@ -681,17 +884,23 @@ class SessionStatsTracker:
                         run_index=self._completed_runs + 1,
                         started_mono=mono,
                         started_epoch=epoch,
+                        last_tick_mono=mono,
                         character_name=self._character_name,
-                        area_name=self._last_combat_area or clean_area,
+                        area_name="",
                         session_token=session_token,
                     )
                 else:
                     if clean_char:
                         self._active_run.character_name = clean_char
-                    if self._last_combat_area:
-                        self._active_run.area_name = self._last_combat_area
                     if session_token != 0 and self._active_run.session_token == 0:
                         self._active_run.session_token = session_token
+
+                self._update_run_location_locked(
+                    self._active_run,
+                    mono,
+                    level_id=level_id,
+                    area_name=clean_area,
+                )
             else:
                 if self._active_run is not None:
                     self._finalize_active_run_locked(mono, epoch)
@@ -705,6 +914,8 @@ class SessionStatsTracker:
         character_level: int = 0,
         experience_u32: int | None = None,
         magic_find_pct: int = 0,
+        level_id: int = 0,
+        area_name: str = "",
         new_total_kills: int = 0,
         new_elite_kills: int = 0,
         new_boss_kills: int = 0,
@@ -712,10 +923,11 @@ class SessionStatsTracker:
         now_mono: float | None = None,
         now_epoch: float | None = None,
     ) -> None:
-        """Ingest incremental 1.0s offline single-player combat & player XP/MF telemetry."""
+        """Ingest incremental 1.0s offline single-player combat, LevelId (town vs field) & player XP/MF telemetry."""
         mono = time.monotonic() if now_mono is None else now_mono
         epoch = time.time() if now_epoch is None else now_epoch
         clean_char = (character_name or "").strip()
+        clean_area = (area_name or "").strip()
 
         with self._lock:
             self._memory_tracking_active = True
@@ -751,8 +963,9 @@ class SessionStatsTracker:
                     run_index=self._completed_runs + 1,
                     started_mono=mono,
                     started_epoch=epoch,
+                    last_tick_mono=mono,
                     character_name=self._character_name,
-                    area_name=self._last_combat_area,
+                    area_name="",
                     session_token=session_token,
                 )
             else:
@@ -760,6 +973,13 @@ class SessionStatsTracker:
                     self._active_run.character_name = clean_char
                 if session_token != 0 and self._active_run.session_token == 0:
                     self._active_run.session_token = session_token
+
+            self._update_run_location_locked(
+                self._active_run,
+                mono,
+                level_id=level_id,
+                area_name=clean_area,
+            )
 
             char_key = self._character_name or "__default__"
             cs = self._char_combat_states.setdefault(
@@ -851,11 +1071,30 @@ class SessionStatsTracker:
                 if (self._active_run is not None and self._active_run.character_name)
                 else self._character_name
             )
-            attr_area = (
-                self._active_run.area_name
-                if (self._active_run is not None and self._active_run.area_name)
-                else self._last_combat_area
-            )
+            if self._active_run is not None:
+                if self._active_run.primary_combat_level_id > 0:
+                    attr_lvl_id = self._active_run.primary_combat_level_id
+                elif self._active_run.area_known and self._active_run.currently_in_town and not self._active_run.area_name:
+                    # Pure-town session (e.g. entered a fresh game solely to gamble at Gheed without stepping into field)
+                    attr_lvl_id = self._active_run.current_level_id
+                else:
+                    attr_lvl_id = self._last_combat_level_id
+            else:
+                attr_lvl_id = self._last_combat_level_id
+
+            if attr_lvl_id > 0:
+                attr_area = get_level_name_i18n(attr_lvl_id, "zh-CN")
+            elif self._active_run is not None and self._active_run.area_name:
+                attr_area = self._active_run.area_name
+            elif (
+                self._active_run is not None
+                and self._active_run.area_known
+                and self._active_run.currently_in_town
+                and self._active_run.current_area_name
+            ):
+                attr_area = self._active_run.current_area_name
+            else:
+                attr_area = self._last_combat_area
 
             if self._store is not None:
                 self._store.insert_appraisal(
@@ -864,6 +1103,7 @@ class SessionStatsTracker:
                     created_at=epoch,
                     character_name=attr_char,
                     area_name=attr_area,
+                    level_id=attr_lvl_id,
                     item_name=clean_name,
                     fingerprint=canon_fp or canon_name,
                     is_duplicate=is_dup,
@@ -894,6 +1134,7 @@ class SessionStatsTracker:
                         run_number=cur_run_num,
                         character_name=attr_char,
                         area_name=attr_area,
+                        level_id=attr_lvl_id,
                     )
             return True
 
@@ -904,15 +1145,43 @@ class SessionStatsTracker:
             elapsed = max(0.0, mono - self._started_mono)
             in_run = self._active_run is not None
             cur_run_sec = max(0.0, mono - self._active_run.started_mono) if self._active_run is not None else 0.0
+            if self._active_run is not None:
+                pending_dt = max(0.0, mono - self._active_run.last_tick_mono)
+                if self._active_run.area_known and self._active_run.currently_in_town:
+                    cur_run_combat_sec = self._active_run.combat_sec
+                    cur_run_town_sec = self._active_run.town_sec + pending_dt
+                else:
+                    cur_run_combat_sec = self._active_run.combat_sec + pending_dt
+                    cur_run_town_sec = self._active_run.town_sec
+                cur_lvl_id = self._active_run.current_level_id
+                cur_area_nm = self._active_run.current_area_name
+                cur_in_town = self._active_run.currently_in_town if self._active_run.area_known else False
+            else:
+                cur_run_combat_sec = 0.0
+                cur_run_town_sec = 0.0
+                cur_lvl_id = 0
+                cur_area_nm = ""
+                cur_in_town = False
+
             comp_runs = self._completed_runs
             run_num = comp_runs + (1 if in_run else 0)
             in_game_total = self._completed_runs_sec + cur_run_sec
+            combat_field_total = self._completed_combat_sec + cur_run_combat_sec
+            town_total = self._completed_town_sec + cur_run_town_sec
+
             if comp_runs > 0:
                 avg_run = self._completed_runs_sec / comp_runs
             elif in_run:
                 avg_run = cur_run_sec
             else:
                 avg_run = 0.0
+
+            if self._combat_runs_completed > 0:
+                avg_combat_run = self._completed_combat_sec / self._combat_runs_completed
+            elif in_run and cur_run_combat_sec > 0.0:
+                avg_combat_run = cur_run_combat_sec
+            else:
+                avg_combat_run = avg_run
 
             uniq = self._unique_items
             up_c = self._verdict_counts["UPGRADE"]
@@ -953,12 +1222,22 @@ class SessionStatsTracker:
                 self._active_run is not None
                 and (self._active_run.character_name or "__default__") == active_char_key
             )
-            char_in_game_sec = (active_cs.completed_in_game_sec if active_cs is not None else 0.0) + (
-                cur_run_sec if active_run_for_char else 0.0
-            )
+            # Phase 2A: All combat efficiency denominators (`XP/h`, `ETA`, `kills/min`) use pure
+            # town-excluded field combat seconds whenever `area_tracking_active` is live!
+            if self._area_tracking_active:
+                char_eff_sec = (active_cs.completed_combat_sec if active_cs is not None else 0.0) + (
+                    cur_run_combat_sec if active_run_for_char else 0.0
+                )
+                total_eff_combat_sec = combat_field_total
+            else:
+                char_eff_sec = (active_cs.completed_in_game_sec if active_cs is not None else 0.0) + (
+                    cur_run_sec if active_run_for_char else 0.0
+                )
+                total_eff_combat_sec = in_game_total
+
             exp_per_hr = (
-                (char_net_exp * 3600.0 / char_in_game_sec)
-                if (char_net_exp > 0 and char_in_game_sec >= 5.0)
+                (char_net_exp * 3600.0 / char_eff_sec)
+                if (char_net_exp > 0 and char_eff_sec >= 5.0)
                 else 0.0
             )
             eta_sec = (
@@ -967,8 +1246,8 @@ class SessionStatsTracker:
                 else 0.0
             )
             kills_per_min = (
-                (self._total_kills * 60.0 / in_game_total)
-                if (self._total_kills > 0 and in_game_total >= 1.0)
+                (self._total_kills * 60.0 / total_eff_combat_sec)
+                if (self._total_kills > 0 and total_eff_combat_sec >= 1.0)
                 else 0.0
             )
             cur_run_kills = self._active_run.kills_total if self._active_run is not None else 0
@@ -1018,6 +1297,17 @@ class SessionStatsTracker:
                 eta_next_level_sec=eta_sec,
                 merc_deaths=self._merc_deaths,
                 current_run_merc_deaths=cur_run_merc_rips,
+                area_tracking_active=self._area_tracking_active,
+                current_level_id=cur_lvl_id,
+                current_area_name=cur_area_nm,
+                currently_in_town=cur_in_town,
+                last_combat_level_id=self._last_combat_level_id,
+                combat_field_total_sec=combat_field_total,
+                town_total_sec=town_total,
+                current_run_combat_sec=cur_run_combat_sec,
+                current_run_town_sec=cur_run_town_sec,
+                combat_runs_completed=self._combat_runs_completed,
+                avg_combat_run_sec=avg_combat_run,
             )
 
     def close(
@@ -1169,38 +1459,93 @@ def format_session_report_card(
     run_sub_html = ""
     has_runs = snap.memory_tracking_active and (snap.run_number > 0 or snap.in_game_total_sec > 0)
     if has_runs:
-        lbl_ingame = ("局内刷图", "局內刷圖", "In-Map Time")[li]
-        ingame_str = format_duration_hms(snap.in_game_total_sec)
         mf_inline_html = ""
         if snap.combat_telemetry_active and snap.character_level > 0:
+            mf_lbl = "MF" if snap.area_tracking_active else "MF:"
             mf_inline_html = (
-                f'&nbsp;&nbsp;<span style="color:#6E6559;">|</span>&nbsp;&nbsp;'
-                f'<span style="color:#A89B87; font-weight:600;">🍀 MF:</span> '
+                f'&nbsp;<span style="color:#6E6559;">|</span>&nbsp;'
+                f'<span style="color:#A89B87; font-weight:600;">🍀 {mf_lbl}</span> '
                 f'<span style="color:#FFE066; font-weight:700;">{snap.magic_find_pct}%</span>'
             )
-        time_line = (
-            f'<span style="color:#A89B87; font-weight:600;">⏱️ {lbl_total_time}:</span> '
-            f'<span style="color:#F5EBD6; font-weight:700;">{total_time_str}</span>'
-            f'&nbsp;&nbsp;<span style="color:#6E6559;">|</span>&nbsp;&nbsp;'
-            f'<span style="color:#A89B87; font-weight:600;">⚔️ {lbl_ingame}:</span> '
-            f'<span style="color:#72F29C; font-weight:700;">{ingame_str}</span>'
-            f"{mf_inline_html}"
-        )
 
-        cur_s = format_duration_ms_short(snap.current_run_sec)
-        avg_s = format_duration_ms_short(snap.avg_run_sec)
-        if snap.in_current_run:
-            run_txt = (
-                f"第 {snap.run_number} 把进行中 ({cur_s})  ·  已完成 {snap.completed_runs} 把 (均把 {avg_s})",
-                f"第 {snap.run_number} 把進行中 ({cur_s})  ·  已完成 {snap.completed_runs} 把 (均把 {avg_s})",
-                f"Run #{snap.run_number} live ({cur_s})  ·  {snap.completed_runs} done (avg {avg_s})",
-            )[li]
+        if snap.area_tracking_active:
+            lbl_tot_short = ("总计", "總計", "Total")[li]
+            lbl_field = ("野外", "野外", "Field")[li]
+            lbl_town = ("城镇", "城鎮", "Town")[li]
+            field_str = format_duration_hms(snap.combat_field_total_sec)
+            town_str = format_duration_ms_short(snap.town_total_sec)
+            time_line = (
+                f'<span style="color:#A89B87; font-weight:600;">⏱️ {lbl_tot_short}:</span> '
+                f'<span style="color:#F5EBD6; font-weight:700;">{total_time_str}</span>'
+                f'&nbsp;<span style="color:#6E6559;">|</span>&nbsp;'
+                f'<span style="color:#A89B87; font-weight:600;">⚔️ {lbl_field}:</span> '
+                f'<span style="color:#72F29C; font-weight:700;">{field_str}</span>'
+                f'&nbsp;<span style="color:#6E6559;">|</span>&nbsp;'
+                f'<span style="color:#A89B87; font-weight:600;">🏠 {lbl_town}:</span> '
+                f'<span style="color:#CFC6B8; font-weight:600;">{town_str}</span>'
+                f"{mf_inline_html}"
+            )
+            cur_field_s = format_duration_ms_short(snap.current_run_combat_sec)
+            avg_field_s = format_duration_ms_short(snap.avg_combat_run_sec)
+            cur_area_disp = (
+                get_level_name_i18n(snap.current_level_id, lang)
+                if snap.current_level_id > 0
+                else snap.current_area_name
+            )
+            if snap.in_current_run:
+                if snap.currently_in_town:
+                    area_badge = (
+                        (
+                            f"🏠{cur_area_disp}·停表 | 野外 {cur_field_s}",
+                            f"🏠{cur_area_disp}·停錶 | 野外 {cur_field_s}",
+                            f"🏠{cur_area_disp}·Paused | Field {cur_field_s}",
+                        )[li]
+                        if cur_area_disp
+                        else (
+                            f"🏠城镇停表 | 野外 {cur_field_s}",
+                            f"🏠城鎮停錶 | 野外 {cur_field_s}",
+                            f"🏠Town Paused | Field {cur_field_s}",
+                        )[li]
+                    )
+                else:
+                    area_badge = f"{cur_area_disp} {cur_field_s}".strip() if cur_area_disp else cur_field_s
+                run_txt = (
+                    f"第 {snap.run_number} 把进行中 ({area_badge}) · 已完 {snap.completed_runs} 把 (均刷 {avg_field_s})",
+                    f"第 {snap.run_number} 把進行中 ({area_badge}) · 已完 {snap.completed_runs} 把 (均刷 {avg_field_s})",
+                    f"Run #{snap.run_number} live ({area_badge}) · {snap.completed_runs} done (avg {avg_field_s})",
+                )[li]
+            else:
+                run_txt = (
+                    f"已完成 {snap.completed_runs} 把 (均净刷 {avg_field_s} · 当前在大厅休整)",
+                    f"已完成 {snap.completed_runs} 把 (均淨刷 {avg_field_s} · 目前在大廳休整)",
+                    f"{snap.completed_runs} run(s) completed (avg field {avg_field_s} · in lobby)",
+                )[li]
         else:
-            run_txt = (
-                f"已完成 {snap.completed_runs} 把 (均把 {avg_s} · 当前在大厅休整)",
-                f"已完成 {snap.completed_runs} 把 (均把 {avg_s} · 目前在大廳休整)",
-                f"{snap.completed_runs} run(s) completed (avg {avg_s} · currently in lobby)",
-            )[li]
+            lbl_ingame = ("局内刷图", "局內刷圖", "In-Map Time")[li]
+            ingame_str = format_duration_hms(snap.in_game_total_sec)
+            time_line = (
+                f'<span style="color:#A89B87; font-weight:600;">⏱️ {lbl_total_time}:</span> '
+                f'<span style="color:#F5EBD6; font-weight:700;">{total_time_str}</span>'
+                f'&nbsp;&nbsp;<span style="color:#6E6559;">|</span>&nbsp;&nbsp;'
+                f'<span style="color:#A89B87; font-weight:600;">⚔️ {lbl_ingame}:</span> '
+                f'<span style="color:#72F29C; font-weight:700;">{ingame_str}</span>'
+                f"{mf_inline_html}"
+            )
+            cur_s = format_duration_ms_short(snap.current_run_sec)
+            avg_s = format_duration_ms_short(snap.avg_run_sec)
+            if snap.in_current_run:
+                run_txt = (
+                    f"第 {snap.run_number} 把进行中 ({cur_s})  ·  已完成 {snap.completed_runs} 把 (均把 {avg_s})",
+                    f"第 {snap.run_number} 把進行中 ({cur_s})  ·  已完成 {snap.completed_runs} 把 (均把 {avg_s})",
+                    f"Run #{snap.run_number} live ({cur_s})  ·  {snap.completed_runs} done (avg {avg_s})",
+                )[li]
+            else:
+                run_txt = (
+                    f"已完成 {snap.completed_runs} 把 (均把 {avg_s} · 当前在大厅休整)",
+                    f"已完成 {snap.completed_runs} 把 (均把 {avg_s} · 目前在大廳休整)",
+                    f"{snap.completed_runs} run(s) completed (avg {avg_s} · currently in lobby)",
+                )[li]
+
         lbl_runs = ("速刷把数", "速刷把數", "Runs")[li]
         run_sub_html = (
             f'<br/><span style="color:#A89B87; font-weight:600;">🔄 {lbl_runs}:</span> '
@@ -1472,6 +1817,13 @@ def format_session_report_card(
             )[li]
         if bd.character_name and (len(snap.characters_seen) >= 2 or bd.character_name != snap.character_name):
             run_note += f" · {bd.character_name}"
+        bd_area_disp = (
+            get_level_name_i18n(bd.level_id, lang)
+            if bd.level_id > 0
+            else bd.area_name
+        )
+        if bd_area_disp:
+            run_note += f" · {bd_area_disp}"
 
         sec3_html = (
             f'<div style="padding:5px 8px; background-color:rgba(214,170,76,20); '

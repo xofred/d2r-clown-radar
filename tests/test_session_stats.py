@@ -878,3 +878,376 @@ def test_phase1a_sqlite_migration_per_char_xp_isolation_eta_and_trilingual_comba
         assert rows[2] == ("WinnieOff", 360, 24, 2, -10_000_000, 1)
     finally:
         verify_conn.close()
+
+
+def test_phase2a_actor_level_id_self_discovery_shifted_offsets_mid_portal_and_probe_log(
+    tmp_path: Path,
+) -> None:
+    """Verify `resolve_actor_level_id` & `CombatTelemetryPoller` across standard & shifted D2R 3.4 struct layouts:
+
+    1. Standard D2R x64 `(Unit+0x38 -> Path+0x20 -> Room1+0x18 <-> Room2+0x90 <-> Level+0x1F8)`.
+    2. Shifted patch layout `(Unit+0x40 -> Path+0x28 -> Room1+0x20 <-> Room2+0xA8 <-> Level+0x214)` WITH:
+       - A 64-bit heap pointer ending in `0x0000006C` (`108`) at `+0x1F8` (must NOT confuse low 32 bits of a pointer!),
+       - A constant `dwDrlgType / flag = 103` at `+0x1FC` shared across sibling `pNextLevel` nodes (must be rejected by
+         sibling distinct-ID verification!),
+       - True `dwLevelNo = 108` (`The Chaos Sanctuary`) at `+0x214` (`108 -> 107 -> 103` along `pNextLevel`).
+    3. 1-frame mid-portal `pRoom1 == 0` retains last valid `level_id` without flickering to `0`, and subsequent
+       portal transition to `LevelId = 103` (`Pandemonium Fortress`, town) resolves in 4-RPM cached fast path.
+    4. `run_memory_probe_with_reader` logs `当前场景: LevelId=103 【混沌要塞 / The Pandemonium Fortress】 (is_town=True)`.
+    """
+    import struct
+    from src.memory_probe import (
+        CLASS_ID_WARLOCK,
+        CombatTelemetryPoller,
+        D2RMemoryAnalyzer,
+        OFFSET_PGAME_PLAYERS,
+        OFFSET_UNIT_DATA,
+        UNIT_PLAYER,
+        _VERIFIED_LEVEL_OFFSETS,
+        resolve_actor_level_id,
+        run_memory_probe_with_reader,
+    )
+    from tests.test_phase2b_hud_and_valkyrie import _setup_pgame_reader
+
+    reader, pgame_addr = _setup_pgame_reader(pid=22501)
+    _VERIFIED_LEVEL_OFFSETS.clear()
+
+    player_addr = 0x260001000
+    pdata_addr = 0x260001300
+    pact_addr = 0x260001600
+    pmisc_addr = 0x260001900
+    path_addr = 0x260002000
+    r1_addr = 0x260003000
+    r2_addr = 0x260004000
+    r2_first_addr = 0x260004400
+    lvl_cs_addr = 0x260005000     # 108 = Chaos Sanctuary
+    lvl_rof_addr = 0x260005500    # 107 = River of Flame
+    lvl_town_addr = 0x260005A00   # 103 = Pandemonium Fortress (Act 4 Town)
+
+    reader.write_heap(pdata_addr, b"WinnieOff\x00" + b"\x00" * 22)
+    reader.write_heap(pmisc_addr, struct.pack("<QQ", pact_addr, lvl_town_addr) + b"\x00" * 0x40)
+    act_buf = bytearray(0x88)
+    struct.pack_into("<Q", act_buf, 0x78, pmisc_addr)
+    reader.write_heap(pact_addr, bytes(act_buf))
+
+    # Build shifted layout: Unit+0x40 -> Path+0x28 -> Room1+0x20 -> Room2+0xA8 -> Level+0x214
+    path_buf = bytearray(0x60)
+    struct.pack_into("<HHHH", path_buf, 0x00, 0, 7780, 0, 5310)
+    struct.pack_into("<Q", path_buf, 0x28, r1_addr)
+    reader.write_heap(path_addr, bytes(path_buf))
+
+    r1_buf = bytearray(0x50)
+    struct.pack_into("<Q", r1_buf, 0x20, r2_addr)
+    reader.write_heap(r1_addr, bytes(r1_buf))
+
+    # `r2_addr` has reciprocal back-pointer to `r1_addr` at `+0x18`, and `pLevel` at shifted `+0xA8`
+    # while `pLevel.pRoom2First` points to `r2_first_addr` (a DIFFERENT Room2 in the same level whose `+0xA8 == lvl_cs_addr`!)
+    r2_buf = bytearray(0xD0)
+    struct.pack_into("<Q", r2_buf, 0x18, r1_addr)
+    struct.pack_into("<Q", r2_buf, 0xA8, lvl_cs_addr)
+    reader.write_heap(r2_addr, bytes(r2_buf))
+
+    r2_first_buf = bytearray(0xD0)
+    struct.pack_into("<Q", r2_first_buf, 0xA8, lvl_cs_addr)
+    reader.write_heap(r2_first_addr, bytes(r2_first_buf))
+
+    # Trap pointer whose lower 32 bits equal `108 (0x6C)` at `+0x1F8`!
+    trap_heap_ptr = 0x000002580000006C
+    reader.write_heap(trap_heap_ptr, b"\x00" * 32)
+
+    def _write_shifted_level(addr: int, level_no: int, next_lvl: int) -> None:
+        l_buf = bytearray(0x250)
+        struct.pack_into("<Q", l_buf, 0x10, r2_first_addr if addr == lvl_cs_addr else 0)
+        struct.pack_into("<Q", l_buf, 0x20, pmisc_addr)
+        struct.pack_into("<Q", l_buf, 0x1D8, next_lvl)       # Shifted pNextLevel!
+        struct.pack_into("<Q", l_buf, 0x1F8, trap_heap_ptr)  # Trap 64-bit heap pointer ending in 108!
+        struct.pack_into("<I", l_buf, 0x200, 103)            # Constant Act-4-range value shared across all nodes!
+        struct.pack_into("<I", l_buf, 0x214, level_no)       # TRUE shifted dwLevelNo!
+        reader.write_heap(addr, bytes(l_buf))
+
+    _write_shifted_level(lvl_town_addr, 103, 0)
+    _write_shifted_level(lvl_rof_addr, 107, lvl_town_addr)
+    _write_shifted_level(lvl_cs_addr, 108, lvl_rof_addr)
+
+    u_buf = bytearray(0x170)
+    struct.pack_into("<IIII", u_buf, 0x00, UNIT_PLAYER, CLASS_ID_WARLOCK, 1, 1)
+    struct.pack_into("<Q", u_buf, OFFSET_UNIT_DATA, pdata_addr)
+    struct.pack_into("<I", u_buf, 0x18, 3)  # Act 4 (`dwAct == 3`)
+    struct.pack_into("<Q", u_buf, 0x20, pact_addr)
+    struct.pack_into("<Q", u_buf, 0x40, path_addr)  # Shifted pPath at +0x40!
+    reader.write_heap(player_addr, bytes(u_buf))
+
+    pgame_buf = bytearray(0x3800)
+    struct.pack_into("<Q", pgame_buf, OFFSET_PGAME_PLAYERS + (1 & 0x7F) * 8, player_addr)
+    reader.write_heap(pgame_addr, bytes(pgame_buf))
+
+    analyzer = D2RMemoryAnalyzer(reader)
+    lvl_id, chain = resolve_actor_level_id(analyzer, player_addr)
+    assert lvl_id == 108
+    assert chain == (0x40, 0x28, 0x20, 0xA8, 0x214)
+
+    poller = CombatTelemetryPoller()
+    d1 = poller.poll(reader)
+    assert d1.in_game is True and d1.level_id == 108
+
+    # Simulate 1-frame mid-Town-Portal transition (`pRoom1 == 0`) -> must retain `108` without losing cached offsets!
+    struct.pack_into("<Q", path_buf, 0x28, 0)
+    reader.write_heap(path_addr, bytes(path_buf))
+    d_mid = poller.poll(reader)
+    assert d_mid.level_id == 108
+    assert (reader.pid, reader.base_address) in _VERIFIED_LEVEL_OFFSETS
+
+    # Complete Town Portal arrival into `Pandemonium Fortress (LevelId=103)`!
+    struct.pack_into("<Q", r2_buf, 0xA8, lvl_town_addr)
+    reader.write_heap(r2_addr, bytes(r2_buf))
+    struct.pack_into("<Q", path_buf, 0x28, r1_addr)
+    reader.write_heap(path_addr, bytes(path_buf))
+    d_town = poller.poll(reader)
+    assert d_town.level_id == 103
+
+    # Verify diagnostic `memory_probe.log` outputs exact resolved scene & pointer chain!
+    log_path = tmp_path / "probe_area.log"
+    run_memory_probe_with_reader(reader, log_path)
+    log_txt = log_path.read_text(encoding="utf-8")
+    assert "当前场景: LevelId=103 【混沌要塞 / The Pandemonium Fortress】 (is_town=True)" in log_txt
+    assert "Unit+0x40->Path+0x28->Room1+0x20->Room2+0xA8->Level+0x214" in log_txt
+
+
+def test_phase2a_town_gambling_exclusion_preserves_combat_xp_eta_and_localizes_area_provenance(
+    tmp_path: Path,
+) -> None:
+    """Reproduce tonight's Gheed 15-minute town gambling session & afternoon's 22s pure-town stash runs:
+
+    1. Two 22-second pure-town Shared-Stash logins (`LevelId=1`, `0` field seconds) do NOT drag `avg_combat_run_sec`
+       down to `00:22`.
+    2. In Run #3 (`WinnieOff Lv.97`), fighting 25s in `River of Flame (107)` + 575s in `Chaos Sanctuary (108)`
+       (`600s = 10m 00s` total field time, `300` kills = `30.0/min`, `+2,000,000` XP = `1,200.0万/h`), then
+       returning to `Rogue Encampment (LevelId=1)` to ID a Unique with Cain & gamble at Gheed for **15 minutes (`900s`)**:
+       - `combat_field_total_sec` stays frozen at `600.0s` while `town_total_sec` climbs by `+900.0s`;
+       - `kills_per_min` (`30.0/min`), `exp_per_hour` (`12,000,000/h`), and `eta_next_level_sec` stay **100% unchanged**!
+       - The Unique ID'd in town with Cain is attributed to **`混沌避难所` / `混沌魔殿` / `The Chaos Sanctuary` (`LevelId=108`)**!
+       - SQLite `stats.db` seamlessly migrates from a Phase 1B schema and persists `primary_level_id=108, area_name='混沌避难所', combat_sec=600.0, town_sec=915.0`!
+    """
+    db_file = tmp_path / "phase1b_upgrade.db"
+
+    # Seed an existing v1.5.0 Phase 1B database (missing Phase 2A `primary_level_id`, `combat_sec`, `town_sec`, `appraisals.level_id`)
+    conn0 = sqlite3.connect(str(db_file))
+    try:
+        conn0.executescript(
+            """
+            CREATE TABLE sessions (
+                session_uuid TEXT PRIMARY KEY,
+                started_at REAL NOT NULL,
+                ended_at REAL,
+                completed_runs INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE TABLE runs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                session_uuid TEXT NOT NULL,
+                run_index INTEGER NOT NULL,
+                character_name TEXT NOT NULL DEFAULT '',
+                area_name TEXT NOT NULL DEFAULT '',
+                started_at REAL NOT NULL,
+                ended_at REAL,
+                duration_sec REAL NOT NULL DEFAULT 0.0,
+                kills_total INTEGER NOT NULL DEFAULT 0,
+                kills_elite INTEGER NOT NULL DEFAULT 0,
+                kills_boss INTEGER NOT NULL DEFAULT 0,
+                exp_gained INTEGER NOT NULL DEFAULT 0,
+                merc_deaths INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE TABLE appraisals (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                session_uuid TEXT NOT NULL,
+                run_index INTEGER NOT NULL DEFAULT 0,
+                created_at REAL NOT NULL,
+                character_name TEXT NOT NULL DEFAULT '',
+                area_name TEXT NOT NULL DEFAULT '',
+                item_name TEXT NOT NULL,
+                fingerprint TEXT NOT NULL DEFAULT '',
+                is_duplicate INTEGER NOT NULL DEFAULT 0,
+                verdict TEXT NOT NULL,
+                loot_score INTEGER NOT NULL DEFAULT 0,
+                one_liner TEXT NOT NULL DEFAULT '',
+                web_searched INTEGER NOT NULL DEFAULT 0
+            );
+            """
+        )
+        conn0.commit()
+    finally:
+        conn0.close()
+
+    tracker = SessionStatsTracker(db_path=db_file, now_mono=100.0, now_epoch=1_798_300_100.0)
+
+    # Runs #1 & #2: `WillemDafoeBow` logs into Act 1 Town (`LevelId=1`) twice for ~22s to move items in Shared Stash
+    for idx, t_start in enumerate((110.0, 140.0), start=1):
+        tok = 0x5000 + idx
+        tracker.observe_game_state(
+            in_game=True, character_name="WillemDafoeBow", session_token=tok, now_mono=t_start, now_epoch=1_798_300_000.0 + t_start
+        )
+        # 0.5s later, 1s combat telemetry reports `level_id=1` (Town) -> retro-classifies initial 0.5s as town!
+        tracker.observe_combat_telemetry(
+            in_game=True,
+            character_name="WillemDafoeBow",
+            session_token=tok,
+            character_level=89,
+            experience_u32=1_520_000_000,
+            magic_find_pct=210,
+            level_id=1,
+            now_mono=t_start + 0.5,
+            now_epoch=1_798_300_000.5 + t_start,
+        )
+        tracker.observe_game_state(
+            in_game=False, now_mono=t_start + 22.0, now_epoch=1_798_300_022.0 + t_start
+        )
+
+    s_after_mules = tracker.snapshot(now_mono=165.0)
+    assert s_after_mules.completed_runs == 2
+    assert s_after_mules.combat_runs_completed == 0
+    assert s_after_mules.combat_field_total_sec == 0.0
+    assert abs(s_after_mules.town_total_sec - 44.0) < 0.01
+
+    # Run #3 (`WinnieOff Lv.97`):
+    # - t=200 -> 215 (15s in Pandemonium Fortress `LevelId=103`, town)
+    # - t=215 -> 240 (25s in River of Flame `LevelId=107`, field)
+    # - t=240 -> 815 (575s in Chaos Sanctuary `LevelId=108`, field -> 300 kills, +2,000,000 XP)
+    lv97_start_xp = 3_179_000_000
+    tracker.observe_game_state(
+        in_game=True, character_name="WinnieOff", session_token=0x6003, now_mono=200.0, now_epoch=1_798_300_200.0
+    )
+    tracker.observe_combat_telemetry(
+        in_game=True,
+        character_name="WinnieOff",
+        session_token=0x6003,
+        character_level=97,
+        experience_u32=lv97_start_xp,
+        magic_find_pct=292,
+        level_id=103,  # Pandemonium Fortress (Town)
+        now_mono=200.4,
+        now_epoch=1_798_300_200.4,
+    )
+    tracker.observe_combat_telemetry(
+        in_game=True,
+        character_name="WinnieOff",
+        session_token=0x6003,
+        character_level=97,
+        experience_u32=lv97_start_xp,
+        magic_find_pct=292,
+        level_id=107,  # River of Flame (Field starts at t=215.0!)
+        now_mono=215.0,
+        now_epoch=1_798_300_215.0,
+    )
+    tracker.observe_combat_telemetry(
+        in_game=True,
+        character_name="WinnieOff",
+        session_token=0x6003,
+        character_level=97,
+        experience_u32=lv97_start_xp + 120_000,
+        magic_find_pct=292,
+        level_id=108,  # Chaos Sanctuary (t=240.0)
+        new_total_kills=18,
+        new_elite_kills=2,
+        now_mono=240.0,
+        now_epoch=1_798_300_240.0,
+    )
+    tracker.observe_combat_telemetry(
+        in_game=True,
+        character_name="WinnieOff",
+        session_token=0x6003,
+        character_level=97,
+        experience_u32=lv97_start_xp + 2_000_000,
+        magic_find_pct=292,
+        level_id=108,
+        new_total_kills=282,
+        new_elite_kills=20,
+        new_boss_kills=1,  # Diablo!
+        now_mono=815.0,
+        now_epoch=1_798_300_815.0,
+    )
+
+    snap_field = tracker.snapshot(now_mono=815.0)
+    assert abs(snap_field.combat_field_total_sec - 600.0) < 0.01  # 25s RoF + 575s CS = 600s!
+    assert abs(snap_field.kills_per_min - 30.0) < 0.01            # 300 kills / 10.0 field mins!
+    assert abs(snap_field.exp_per_hour - 12_000_000.0) < 1.0      # 2.0M XP / (1/6 field hr) = 12.0M/hr!
+    eta_before_gambling = snap_field.eta_next_level_sec
+    assert eta_before_gambling > 0.0
+
+    # At t=815.0, portal to `Rogue Encampment (LevelId=1)`, ID `艾迪亚布罗斯学术` with Cain, and gamble at Gheed for 15 mins (`900s` -> t=1715.0)!
+    tracker.observe_combat_telemetry(
+        in_game=True,
+        character_name="WinnieOff",
+        session_token=0x6003,
+        character_level=97,
+        experience_u32=lv97_start_xp + 2_000_000,
+        magic_find_pct=292,
+        level_id=1,  # Rogue Encampment (Town!)
+        now_mono=815.0,
+        now_epoch=1_798_300_815.0,
+    )
+    tracker.record_appraisal(
+        verdict="KEEP",
+        item_name="艾迪亚布罗斯学术（亵渎魔典）",
+        one_liner="TC85火系混沌术士毕业副手，22%火伤极香必留！",
+        loot_score=85,
+        tooltip_fingerprint="ars_aldiabolos|417|2|25|22|3",
+        now_mono=860.0,
+        now_epoch=1_798_300_860.0,
+    )
+
+    # Snapshot after 15 full minutes (`900s`) of standing at Gheed in town (`t = 1715.0`)!
+    snap_after_gambling = tracker.snapshot(now_mono=1715.0)
+    assert snap_after_gambling.currently_in_town is True
+    assert snap_after_gambling.current_level_id == 1
+    assert abs(snap_after_gambling.combat_field_total_sec - 600.0) < 0.01  # ZERO dilution!
+    assert abs(snap_after_gambling.town_total_sec - (44.0 + 15.0 + 900.0)) < 0.01
+    assert abs(snap_after_gambling.kills_per_min - 30.0) < 0.01            # STILL 30.0/min!
+    assert abs(snap_after_gambling.exp_per_hour - 12_000_000.0) < 1.0      # STILL 1,200.0万/h!
+    assert abs(snap_after_gambling.eta_next_level_sec - eta_before_gambling) < 0.01  # STILL exact same ETA!
+    # Pure-town mule runs (#1, #2) excluded from average combat run time (`10:00`, NOT `00:22`!)
+    assert abs(snap_after_gambling.avg_combat_run_sec - 600.0) < 0.01
+    assert snap_after_gambling.best_drop is not None
+    assert snap_after_gambling.best_drop.level_id == 108
+
+    # Verify tri-language report cards (`zh-CN`, `zh-TW`, `en`) dynamically localize both current town & drop map!
+    v_cn = format_session_report_card(snap_after_gambling, "zh-CN")
+    assert "⚔️ 野外:" in v_cn.html_body and "00:10:00" in v_cn.html_body
+    assert "🏠 城镇:" in v_cn.html_body and "15:59" in v_cn.html_body
+    assert "🏠流亡者营地·停表 | 野外 10:00" in v_cn.html_body
+    assert "1,200.0万/h" in v_cn.html_body
+    assert "混沌避难所" in v_cn.html_body
+
+    v_tw = format_session_report_card(snap_after_gambling, "zh-TW")
+    assert "🏠俠盜營地·停錶 | 野外 10:00" in v_tw.html_body
+    assert "混沌魔殿" in v_tw.html_body
+
+    v_en = format_session_report_card(snap_after_gambling, "en")
+    assert "🏠Rogue Encampment·Paused | Field 10:00" in v_en.html_body
+    assert "The Chaos Sanctuary" in v_en.html_body
+
+    # Brief 5s step back into River of Flame (107) before exiting -> primary run area in DB MUST STILL be Chaos Sanctuary (108, 575s > 30s)!
+    tracker.observe_combat_telemetry(
+        in_game=True,
+        character_name="WinnieOff",
+        session_token=0x6003,
+        character_level=97,
+        experience_u32=lv97_start_xp + 2_000_000,
+        magic_find_pct=292,
+        level_id=107,
+        now_mono=1715.0,
+        now_epoch=1_798_301_715.0,
+    )
+    tracker.close(now_mono=1720.0, now_epoch=1_798_301_720.0)
+
+    v_conn = sqlite3.connect(str(db_file))
+    try:
+        run_rows = v_conn.execute(
+            "SELECT run_index, character_name, area_name, primary_level_id, round(duration_sec,1), "
+            "round(combat_sec,1), round(town_sec,1) FROM runs ORDER BY id"
+        ).fetchall()
+        app_row = v_conn.execute("SELECT area_name, level_id FROM appraisals").fetchone()
+        assert run_rows[0] == (1, "WillemDafoeBow", "", 0, 22.0, 0.0, 22.0)
+        assert run_rows[1] == (2, "WillemDafoeBow", "", 0, 22.0, 0.0, 22.0)
+        assert run_rows[2] == (3, "WinnieOff", "混沌避难所", 108, 1520.0, 605.0, 915.0)
+        assert app_row == ("混沌避难所", 108)
+    finally:
+        v_conn.close()
