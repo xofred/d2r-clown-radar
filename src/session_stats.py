@@ -1243,8 +1243,13 @@ def format_session_report_card(
 
         clvl = snap.character_level
         pct = snap.level_progress_pct
+        is_multi_char = len(snap.characters_seen) >= 2
         if clvl >= 99:
-            lbl_xp = ("经验进度", "經驗進度", "Experience")[li]
+            lbl_xp = (
+                ("本角经验", "本角經驗", "Hero XP")[li]
+                if is_multi_char
+                else ("经验进度", "經驗進度", "Experience")[li]
+            )
             xp_desc = (
                 "Lv.99 (100.0% · 满级封顶)",
                 "Lv.99 (100.0% · 滿級封頂)",
@@ -1255,22 +1260,27 @@ def format_session_report_card(
                 f'<span style="color:#FFE066; font-weight:700;">{html.escape(xp_desc)}</span>'
             )
         elif snap.char_net_exp > 0 and snap.exp_per_hour > 0:
-            lbl_xp = ("经验效率", "經驗效率", "XP Pace")[li]
+            lbl_xp = (
+                ("本角经验", "本角經驗", "Hero XP")[li]
+                if is_multi_char
+                else ("经验效率", "經驗效率", "XP Pace")[li]
+            )
             gain_s = f"+{format_exp_compact(snap.char_net_exp, lang)}"
             rate_s = f"{format_exp_compact(int(round(snap.exp_per_hour)), lang)}/h"
+            lvl_prefix = f"Lv.{clvl} ({pct:.1f}%)" if not snap.character_name else f"{pct:.1f}%"
             if clvl >= 1 and snap.eta_next_level_sec > 0:
                 eta_s = format_eta_compact(snap.eta_next_level_sec, lang)
-                eta_tail = (
-                    f"Lv.{clvl} ({pct:.1f}%) · 预计 {eta_s} 升 Lv.{clvl + 1}",
-                    f"Lv.{clvl} ({pct:.1f}%) · 預計 {eta_s} 升 Lv.{clvl + 1}",
-                    f"Lv.{clvl} ({pct:.1f}%) · ETA {eta_s} -> Lv.{clvl + 1}",
+                eta_tail_html = (
+                    f"{html.escape(lvl_prefix)} · 约 {html.escape(eta_s)} 升&nbsp;Lv.{clvl + 1}",
+                    f"{html.escape(lvl_prefix)} · 約 {html.escape(eta_s)} 升&nbsp;Lv.{clvl + 1}",
+                    f"{html.escape(lvl_prefix)} · ETA {html.escape(eta_s)} -&gt;&nbsp;Lv.{clvl + 1}",
                 )[li]
             else:
-                eta_tail = f"Lv.{clvl} ({pct:.1f}%)" if clvl >= 1 else ""
+                eta_tail_html = html.escape(lvl_prefix) if clvl >= 1 else ""
             tail_html = (
-                f'&nbsp;&nbsp;<span style="color:#6E6559;">·</span>&nbsp;&nbsp;'
-                f'<span style="color:#E5C278; font-weight:600;">{html.escape(eta_tail)}</span>'
-                if eta_tail
+                f'&nbsp;<span style="color:#6E6559;">·</span>&nbsp;'
+                f'<span style="color:#E5C278; font-weight:600;">{eta_tail_html}</span>'
+                if eta_tail_html
                 else ""
             )
             xp_row = (
@@ -1280,25 +1290,37 @@ def format_session_report_card(
                 f"{tail_html}"
             )
         elif snap.char_net_exp < 0:
-            lbl_xp = ("经验效率", "經驗效率", "XP Pace")[li]
+            lbl_xp = (
+                ("本角经验", "本角經驗", "Hero XP")[li]
+                if is_multi_char
+                else ("经验效率", "經驗效率", "XP Pace")[li]
+            )
             loss_s = format_exp_compact(snap.char_net_exp, lang)
             rec_note = (
                 f"{loss_s} (跑尸追回中)",
                 f"{loss_s} (撿屍追回中)",
                 f"{loss_s} (corpse recovery)",
             )[li]
-            lvl_note = f"  ·  Lv.{clvl} ({pct:.1f}%)" if clvl >= 1 else ""
+            lvl_note = f" · {pct:.1f}%" if (clvl >= 1 and snap.character_name) else (f" · Lv.{clvl} ({pct:.1f}%)" if clvl >= 1 else "")
             xp_row = (
                 f'<span style="color:#A89B87; font-weight:600;">✨ {lbl_xp}:</span> '
                 f'<span style="color:#FF7B73; font-weight:700;">{html.escape(rec_note)}</span>'
                 f'<span style="color:#CFC6B8;">{html.escape(lvl_note)}</span>'
             )
         else:
-            lbl_xp = ("经验进度", "經驗進度", "XP Progress")[li]
+            lbl_xp = (
+                ("本角经验", "本角經驗", "Hero XP")[li]
+                if is_multi_char
+                else ("经验进度", "經驗進度", "XP Progress")[li]
+            )
             idle_xp = (
-                f"+0  ·  Lv.{clvl} ({pct:.1f}% -> Lv.{clvl + 1})"
-                if clvl >= 1
-                else ("+0 (等待开怪)", "+0 (等待開怪)", "+0 (awaiting kills)")[li]
+                f"+0 · {pct:.1f}% -> Lv.{clvl + 1}"
+                if (clvl >= 1 and snap.character_name)
+                else (
+                    f"+0 · Lv.{clvl} ({pct:.1f}% -> Lv.{clvl + 1})"
+                    if clvl >= 1
+                    else ("+0 (等待开怪)", "+0 (等待開怪)", "+0 (awaiting kills)")[li]
+                )
             )
             xp_row = (
                 f'<span style="color:#A89B87; font-weight:600;">✨ {lbl_xp}:</span> '

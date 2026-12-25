@@ -61,8 +61,9 @@ logger = logging.getLogger(__name__)
 _PATTERN_CACHE: dict[tuple[int, int], tuple[int, str, int, str]] = {}
 # Tracks `(pid, base_address)` keys whose `ppgame_addr` has been live-validated (`g_score > 0`) inside a map
 _VERIFIED_LIVE_PGAME_KEYS: set[tuple[int, int]] = set()
-# Throttles `.text` re-scans while `D2R.exe` is still unpacking `.text` during the first 1-2s of startup
+# Throttles `.text` re-scans while `D2R.exe` is still unpacking `.text` at title screen / startup
 _LAST_UNVERIFIED_SCAN_AT: dict[tuple[int, int], float] = {}
+_UNVERIFIED_SCAN_ATTEMPTS: dict[tuple[int, int], int] = {}
 _INGAME_RESCAN_COUNTS: dict[tuple[int, int], int] = {}
 IS_WINDOWS = sys.platform == "win32"
 
@@ -3090,21 +3091,24 @@ def resolve_or_cache_tables(
         _PATTERN_CACHE.pop(cache_key, None)
         _VERIFIED_LIVE_PGAME_KEYS.discard(cache_key)
         _LAST_UNVERIFIED_SCAN_AT.pop(cache_key, None)
+        _UNVERIFIED_SCAN_ATTEMPTS.pop(cache_key, None)
     else:
+        attempts = _UNVERIFIED_SCAN_ATTEMPTS.get(cache_key, 0)
+        retry_cooldown = 1.5 if attempts < 2 else 4.0
         cached = _PATTERN_CACHE.get(cache_key)
         if cached is not None:
             c_tbl, _, ppgame_ptr, _ = cached
             if ppgame_ptr:
                 return c_tbl, ppgame_ptr
-            # Legacy/synthetic client-only entry: retry after 1.5s cooldown in case `.text` finished unpacking
+            # Legacy/synthetic client-only entry: retry after cooldown in case `.text` finished unpacking
             last_try = _LAST_UNVERIFIED_SCAN_AT.get(cache_key, 0.0)
-            if (now_mono - last_try) < 1.5:
+            if (now_mono - last_try) < retry_cooldown:
                 return c_tbl, ppgame_ptr
             _PATTERN_CACHE.pop(cache_key, None)
         else:
-            # Throttle repeated full-module reads during the 1-2s window while D2R.exe unpacks `.text`
+            # Throttle repeated full-module reads while D2R.exe sits at Title Screen before `.text` unpacks
             last_try = _LAST_UNVERIFIED_SCAN_AT.get(cache_key, -999.0)
-            if (now_mono - last_try) < 1.5:
+            if (now_mono - last_try) < retry_cooldown:
                 return 0, 0
 
     image_bytes, _ = reader.read_module_image()
@@ -3189,8 +3193,10 @@ def resolve_or_cache_tables(
             best_pgame_name,
         )
         _LAST_UNVERIFIED_SCAN_AT.pop(cache_key, None)
+        _UNVERIFIED_SCAN_ATTEMPTS.pop(cache_key, None)
     else:
         _LAST_UNVERIFIED_SCAN_AT[cache_key] = now_mono
+        _UNVERIFIED_SCAN_ATTEMPTS[cache_key] = _UNVERIFIED_SCAN_ATTEMPTS.get(cache_key, 0) + 1
         if best_client_table:
             _PATTERN_CACHE[cache_key] = (
                 best_client_table,
@@ -4817,16 +4823,21 @@ class CachedAmmoPoller:
         scan_ms: float = 0.0,
         snap: BowAmmoSnapshot | None = None,
     ) -> None:
-        if elapsed_ms < self._slow_threshold_ms:
-            return
         in_game = snap.in_game if snap is not None else False
+        eff_threshold = (
+            max(self._slow_threshold_ms, 250.0)
+            if (not in_game and aob_ms > 0.0)
+            else self._slow_threshold_ms
+        )
+        if elapsed_ms < eff_threshold:
+            return
         show = snap.should_show if snap is not None else False
         logger.warning(
             "[AmmoSlowPoll] elapsed_ms=%.3f (>=%.0fms) | path=%s | reason=%s | "
             "rpm=%d (fast_verify=%d, aob=%d, scan=%d) | "
             "stages_ms=(fast=%.3f, aob=%.3f, scan=%.3f) | in_game=%s show=%s",
             elapsed_ms,
-            self._slow_threshold_ms,
+            eff_threshold,
             path,
             reason,
             total_rpm,
@@ -5735,6 +5746,9 @@ def _prune_pattern_cache_except(active_pid: int) -> None:
     for key in list(_LAST_UNVERIFIED_SCAN_AT.keys()):
         if key[0] != active_pid:
             _LAST_UNVERIFIED_SCAN_AT.pop(key, None)
+    for key in list(_UNVERIFIED_SCAN_ATTEMPTS.keys()):
+        if key[0] != active_pid:
+            _UNVERIFIED_SCAN_ATTEMPTS.pop(key, None)
     for key in list(_INGAME_RESCAN_COUNTS.keys()):
         if key[0] != active_pid:
             _INGAME_RESCAN_COUNTS.pop(key, None)

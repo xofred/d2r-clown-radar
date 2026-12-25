@@ -818,20 +818,23 @@ def test_phase1a_sqlite_migration_per_char_xp_isolation_eta_and_trilingual_comba
     assert "🍀 MF:" in c_cn.html_body and "312%" in c_cn.html_body
     assert "600 怪" in c_cn.html_body and "20.0/分" in c_cn.html_body and "本把 360" in c_cn.html_body
     assert "👑精英 42" in c_cn.html_body and "💀首领 3" in c_cn.html_body
+    assert "本角经验" in c_cn.html_body
     assert "+3,000.0万" in c_cn.html_body and "9,000.0万/h" in c_cn.html_body
-    assert "预计 1h 15m 升 Lv.95" in c_cn.html_body
+    assert "约 1h 15m 升&nbsp;Lv.95" in c_cn.html_body
     assert "因公殉职 2 次 (本把 1 次)" in c_cn.html_body
 
     c_tw = format_session_report_card(snap, "zh-TW")
     assert "擊殺效率" in c_tw.html_body and "💀首領 3" in c_tw.html_body
-    assert "+3,000.0萬" in c_tw.html_body and "預計 1h 15m 升 Lv.95" in c_tw.html_body
+    assert "本角經驗" in c_tw.html_body
+    assert "+3,000.0萬" in c_tw.html_body and "約 1h 15m 升&nbsp;Lv.95" in c_tw.html_body
     assert "因公殉職 2 次" in c_tw.html_body
 
     c_en = format_session_report_card(snap, "en")
     assert "WinnieOff Lv.94 (2 chars)" in c_en.title
     assert "20.0/min" in c_en.html_body and "👑Elite 42" in c_en.html_body and "💀Boss 3" in c_en.html_body
+    assert "Hero XP" in c_en.html_body
     assert "+30.00M" in c_en.html_body and "90.00M/h" in c_en.html_body
-    assert "ETA 1h 15m -&gt; Lv.95" in c_en.html_body
+    assert "ETA 1h 15m -&gt;&nbsp;Lv.95" in c_en.html_body
     assert "2 RIP(s) (1 this run)" in c_en.html_body
 
     # 5. Edge states: death XP penalty (`char_net_exp < 0`) and `Lv.99` Max Level cap
