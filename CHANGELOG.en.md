@@ -6,6 +6,25 @@ This project adheres to Semantic Versioning.
 
 ---
 
+## [v1.5.0] - 2026-12-25 — `F11` / Gamepad `Select+R3` Session Battle & Loot Report, Deduplicated SQLite Ledger & Live Combat Efficiency Telemetry
+
+### ✨ Added & Improved
+- **`F11` / Gamepad `Select + R3` Sanctuary Session Loot Report & Local `stats.db` Ledger (`src/session_stats.py`, `src/gemini_judge.py`, `src/hotkey_listener.py`, `src/gamepad_listener.py`, `src/overlay_window.py`, `src/tray_app.py`)**:
+  - Press **`F11`** on keyboard (`stats_hotkey: "f11"`) or **`Select + R3`** on controller (`stats_gamepad_enabled: true`, supporting both relaxed "hold Select, then click R3" chords and simultaneous presses without colliding with `L3 + R3` appraisal or short-tap map toggles) to pop a **12-second auto-fading** dark-gold report card; pressing `F11` / `Select + R3` again while visible (or `Esc`) toggles it closed immediately.
+  - **100% Battle.net-Safe Dual-Mode Design**: When `memory_probe_enabled: false` (default pure-screenshot mode), makes **zero `OpenProcess` memory calls** while tracking session duration, total appraisal triggers, **smart tooltip deduplication** (canonicalized `tooltip_fingerprint` + per-run short-window fallback so admiring a GG drop multiple times counts 1 unique item while distinct rolls on back-to-back gambled Nagelrings stay separate; empty-screen mispresses and network timeouts are isolated in `skipped/errors` without inflating Clown rates), 4-tier verdict distribution, GG Hit Rate / Keepable Rate, and the `0–100` `loot_score`-ranked **🏆 Best Drop of the Session**.
+  - **Local SQLite WAL Persistence (`stats.db`)**: Automatically persists all completed runs and appraisals to `stats.db` (with seamless non-destructive column migration on existing DBs), plus new System Tray actions **`📊 Session Loot Report`** and **`🔄 Reset Session Stats`** (clears in-memory session counters while preserving historical SQLite records).
+- **Offline SSF Exclusive: Zero-Cost Quick-Run Counter & 1.0s Live Combat Efficiency Telemetry (`src/memory_probe.py`, `src/d2r_monster_dict.py`, `src/session_stats.py`)**:
+  - **Quick-Run Tracking & Multi-Hero Attribution**: When `memory_probe_enabled: true`, tracks **in-map farming time, run count (`Run #N live / M done / avg duration`)**, and multi-character session attribution (without falsely splitting runs on `W` weapon swaps to *Gull* / *Ali Baba* or quiver refills).
+  - **Kill Classification, Density & Anti-Inflation Filtering**: Sweeps `Server pGame` every 1.0s against official D2R `3.4.29496.0` `monstats.txt` killable hostile species to track **total kills, kills/min (plus current-run kills), 👑 Elites (Champions, Uniques & SuperUniques), and 💀 Bosses (Act Bosses, Ubers, Diablo Clone & 3.4 Colossal Ancients)**—seeding pre-existing corpses on mid-run attach (`0` fake kills) and strictly excluding Warlock Bound Demons, Necromancer Revives, Shaman re-kills, Throne Baal / Baal Clone / Compelling Orb / Bone Prison / Barricade Dummies, and Mercenaries.
+  - **Unsigned `uint32` `Lv.93+` Experience Decoding, Per-Hero Baseline Isolation & Next-Level ETA**: Solves signed 32-bit overflow above `2.147B` XP (`Lv.94–99`, verified live on `Lv.97` at `3.17B+` XP); isolates XP baselines and in-map farming seconds per character name so switching heroes mid-evening never causes fake XP spikes, computing live **level progress %, XP/hour pace, and Next-Level ETA** (including `Lv.99` Max Level cap and corpse-recovery negative XP states).
+  - **Live `🍀 MF%` & Mercenary RIP Counter**: Displays live total Magic Find % (updating dynamically on `W` MF weapon swaps) and tracks hireling survival (`0 RIPs · Rock Solid` vs. `X RIP(s)` across town resurrections).
+
+### 🐛 Bug Fixes & Polish
+- **Fixed Character Selection Lobby 3D Preview Gluing Quick-Run Timers (`src/memory_probe.py`, `src/session_stats.py`)**: Blocked `Client UnitHashTable` fallback whenever `*ppGame == 0` (where D2R renders the 3D lobby preview avatar with equipped bow/arrows) and added `pGame` session-token tracking to split ultra-fast NVMe reloads cleanly.
+- **Deduplicated 40-Frame Transient `Spectral Hit` Cold Rolls & Quieted Title-Screen Cold-AOB Logs**: Stripped transient 40-frame `Spectral Hit` cold rolls (`Stat#56=40`) stacked onto Holy Freeze melee cold damage on Warlock Bound Demons; tightened single-request Gemini timeout to `55s`; and added progressive `1.5s -> 4.0s` title-screen AOB backoff with cold-scan log noise suppression.
+
+---
+
 ## [v1.4.0] - 2026-12-22 — Warlock `F10` Bound Demon Live Inspector, Exact Single-Hit Damage & Net Fire Resist Stripping
 
 ### ✨ Added & Improved

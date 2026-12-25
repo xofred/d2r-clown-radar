@@ -17,6 +17,9 @@ Hover over any item in-game, press **`L3 + R3`** on your controller (or **`F9`**
   - **Native PlayStation Mode**: Long-press the **`Touchpad` button for `0.6s`** (DualShock 4 / DualSense via SDL2 HIDAPI), coexisting cleanly with short-tap map toggles.
   - Automatic USB / Bluetooth wake-up hotplug detection.
 - **📊 Full-Screen Live Stats Panel Fusion**: Open your **Character Sheet** and **Advanced Stats Panel** alongside the item tooltip—Cyber Deckard Cain reads your live Level, Str/Dex, 4 Resistances, and total IAS / FCR / FHR / Leech / Absorb to calculate exact **frame breakpoint shifts** (live on-screen stats 100% override static profile text!).
+- **📈 `F11` / Gamepad `Select + R3` Session Loot Report & Live Combat Efficiency Overlay** *(New in v1.5)*:
+  - **Universal Deduplicated Loot Ledger (100% Battle.net-Safe Zero-Memory Mode Supported)**: Press **`F11`** or **`Select + R3`** anytime to toggle a 12-second auto-fading session report card—featuring smart tooltip fingerprint deduplication, empty-screen/error isolation, 4-tier verdict breakdown, GG Hit Rate & Keepable Rate, `0–100` `loot_score`-ranked **🏆 Best Drop of the Session**, and automatic local SQLite (`stats.db`) persistence (with one-click in-memory reset from the System Tray).
+  - **Offline SSF Live Combat Telemetry**: When read-only memory mode is enabled, the report automatically unlocks **in-map farming time, Quick-Run counter & average run time**, **total kills / kills per minute / 👑 Elites / 💀 Bosses** (excluding Bound Demons, Revives, Shaman re-kills, and non-killable dummies), **unsigned `uint32` `Lv.93+` XP/hour pace & Next-Level ETA (isolated per character across hero switches)**, **live `🍀 MF%`**, and **Mercenary RIP tracking**!
 - **🌐 Live Google Search Grounding for Warlock DLC & Patch 3.3/3.4 Reworked Classic Items** *(New in v1.3, enabled by default)*: Ordinary bases, magic, and rare/crafted items appraise instantaneously with 0 search calls, while **① *Reign of the Warlock* DLC Uniques/Sets/Grimoires/Colossal Jewels/Runewords** (e.g., *Entropy Locket*, *Hellwarden's Will*, *Gheed's Wager*) and **② Patch 3.3 / 3.4 reworked 20-year-old classic Uniques/Sets/Runewords** (e.g., *Manald Heal* `+10% FCR`, *Isenhart's Case* `+25% Magic Res`, *Silks of the Victor* `30% IAS + 50-100% ED`, *Veil of Steel* `+2 Skills/DR/Magic Res`, *Lava Gout* `CBF`, 5os Bow *Eternity*, respecting pre-patch vs post-patch tooltip ground-truth!) trigger **live Google Search cross-verification** (`🌐` badge on card) so reworked gems are never dismissed by 20-year-old LoD autopilot!
 - **🏹 Offline SSF Exclusive: Top-Right Bow Ammo Mini-HUD & `F10` Valkyrie / Warlock Bound Demon Inspector** *(New in v1.2 & v1.4, disabled by default, strictly for Offline Single-Player)*:
   - **Collision-Free Bow/Crossbow Ammo Counter**: Live **`🏹 488 (+80)`** pill (equipped quiver + backpack reserve quivers) anchored neatly in the top-right safe zone—clear of Area/Difficulty text, clear of official low-ammo/low-durability icons, and clear of the controller inventory border. Features total-ammo `<=120` amber and `<=40` (or `0` empty!) pulsing crimson alerts, and auto-hides on non-bow characters.
@@ -27,8 +30,8 @@ Hover over any item in-game, press **`L3 + R3`** on your controller (or **`F9`**
 
 > [!WARNING]
 > **⚠️ Battle.net Online Safety Notice (Do NOT Enable Memory Probe Online!)**
-> - **By default (`memory_probe_enabled: false`), D2R ClownRadar is 100% a pure desktop screenshot tool**—it never calls `OpenProcess` and never touches `D2R.exe` process memory.
-> - **The Bow Ammo HUD & `F10` Valkyrie / Warlock Bound Demon Inspector read local game memory**: Even though they strictly use `PROCESS_VM_READ` read-only access (zero memory writes, zero hooks, zero DLL injection), online anti-cheat (Battle.net Warden) may flag any third-party process reading game memory. **Keep `memory_probe_enabled: false` whenever playing on Battle.net Online—enable it strictly for Offline Single-Player (SSF) fun!**
+> - **By default (`memory_probe_enabled: false`), D2R ClownRadar is 100% a pure desktop screenshot tool** (including `F9` appraisals and the `F11` / `Select+R3` Session Loot Report)—it never calls `OpenProcess` and never touches `D2R.exe` process memory.
+> - **The Bow Ammo HUD, `F10` Valkyrie / Warlock Bound Demon Inspector, and Quick-Run / Combat Efficiency Telemetry read local game memory**: Even though they strictly use `PROCESS_VM_READ` read-only access (zero memory writes, zero hooks, zero DLL injection), online anti-cheat (Battle.net Warden) may flag any third-party process reading game memory. **Keep `memory_probe_enabled: false` whenever playing on Battle.net Online—enable it strictly for Offline Single-Player (SSF) fun!**
 
 ---
 
@@ -74,7 +77,10 @@ Hover over any item in-game, press **`L3 + R3`** on your controller (or **`F9`**
 | `overlay_position` | `"top_right"` | Screen corner: `top_right` / `top_left` / `bottom_right` / `bottom_left` |
 | `overlay_width` | `440` | Overlay card width in logical pixels (`320`–`820`) |
 | `display_seconds` | `24` | Auto-fade display duration in seconds |
-| `memory_probe_enabled` | `false` | **(⚠️ Offline Single-Player ONLY! Never enable on Battle.net Online)** Enable strict read-only memory HUD (top-right Bow Ammo counter & `F10` Valkyrie / Warlock Bound Demon Inspector; also toggleable via System Tray checkbox) |
+| `stats_hotkey` | `"f11"` | Keyboard hotkey to pop / toggle closed the Sanctuary Session Battle & Loot Report (`""` disables keyboard hotkey) |
+| `stats_gamepad_enabled` | `true` | Enable controller **`Select + R3`** chord/simultaneous press to pop / toggle closed the Session Report |
+| `stats_display_seconds` | `12` | Auto-fade display duration in seconds for the Session Report card (`3`–`60`) |
+| `memory_probe_enabled` | `false` | **(⚠️ Offline Single-Player ONLY! Never enable on Battle.net Online)** Enable strict read-only memory features (top-right Bow Ammo counter, `F10` Valkyrie / Warlock Bound Demon Inspector, and Quick-Run / Kills / XP / MF / Mercenary telemetry in `F11` report; also toggleable via System Tray checkbox) |
 | `memory_probe_hotkey` | `"f10"` | Hotkey to pop the instant class-aware local Valkyrie Rolled Gear / Warlock Bound Demon card (zero AI cost) when memory mode is enabled |
 | `ammo_hud_enabled` | `true` | Automatically display the top-right Bow/Crossbow Ammo mini-HUD when `memory_probe_enabled` is `true` |
 | `ammo_hud_poll_ms` | `500` | Background read-only ammo polling interval in ms (`200`–`5000`) |
