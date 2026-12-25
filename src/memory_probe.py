@@ -33,8 +33,11 @@ import time
 from typing import Protocol
 
 from src.d2r_monster_dict import (
+    ACT_AND_UBER_BOSS_IDS,
     AURA_SKILL_INFO,
     DEMON_SPECIES_TXT_IDS,
+    HOSTILE_EXP_MONSTER_IDS,
+    MERCENARY_TXT_IDS,
     MONLVL_SCALE_TABLE,
     MONSTER_BLOCK_INFO,
     MONSTER_COMBAT_INFO,
@@ -3818,6 +3821,16 @@ def _resolve_bound_demon_combat_damage(
         ):
             c_min = max(0, c_min - spec_min)
             c_max = max(0, c_max - spec_max)
+        elif (
+            18 not in enchants
+            and b_map.get((56, 0), 0) == 0
+            and merged_m.get((56, 0), 0) == 40
+            and c_min > spec_min
+            and c_max > spec_max
+        ):
+            # Spectral Hit Cold roll (40-frame coldlength, Stat#56=40) stacked onto Holy Freeze's melee cold in FullStats
+            c_min = max(0, c_min - spec_min)
+            c_max = max(0, c_max - spec_max)
 
     if base_a1_max > 0:
         if 9 in enchants and f_max <= 0:
@@ -5727,19 +5740,287 @@ def _prune_pattern_cache_except(active_pid: int) -> None:
             _INGAME_RESCAN_COUNTS.pop(key, None)
 
 
+# ---------------------------------------------------------------------------
+# Phase 1B Offline Read-Only Combat Efficiency & Player Telemetry Poller (1.0s)
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True, slots=True)
+class CombatTelemetryDelta:
+    """Incremental 1.0s offline single-player combat efficiency & player telemetry delta."""
+
+    attached: bool = False
+    in_game: bool = False
+    game_session_id: int = 0
+    character_name: str = ""
+    character_level: int = 0
+    experience_u32: int | None = None
+    magic_find_pct: int = 0
+    new_total_kills: int = 0
+    new_elite_kills: int = 0
+    new_boss_kills: int = 0
+    new_merc_deaths: int = 0
+
+
+def _read_actor_flat_stats_from_sl_ptr(
+    analyzer: D2RMemoryAnalyzer,
+    actor_sl: int,
+) -> dict[tuple[int, int], int]:
+    """Fast 2-RPM flat stat reader (`BaseStats` + `FullStats`) without walking child buff trees."""
+    if not actor_sl or not analyzer.is_heap_ptr(actor_sl):
+        return {}
+    root_raw = analyzer._read_struct_prefix(actor_sl, max_size=SIZEOF_STATLIST_EX, min_size=0x48)
+    if not root_raw or len(root_raw) < 0x48:
+        return {}
+
+    merged: dict[tuple[int, int], int] = {}
+    analyzer._read_stat_array_entries(root_raw, OFFSET_STATLIST_BASE_ARR, merged)
+
+    dw_f18, dw_f1c = struct.unpack_from("<II", root_raw, 0x18) if len(root_raw) >= 0x20 else (0, 0)
+    if ((dw_f18 | dw_f1c) & 0x80000000) != 0:
+        for arr_off in (OFFSET_STATLIST_FULL_ARR, OFFSET_STATLIST_EXTRA_ARR):
+            if arr_off + 12 <= len(root_raw):
+                p_cand, c_cand = analyzer._looks_like_stat_array(root_raw, arr_off, allow_zero_cap=False)
+                if p_cand and 0 < c_cand <= 160:
+                    full_map: dict[tuple[int, int], int] = {}
+                    if analyzer._read_stat_array_entries(
+                        root_raw, arr_off, full_map, require_strict_stat_id=True
+                    ) > 0:
+                        merged.update(full_map)
+                        break
+    return merged
+
+
+class CombatTelemetryPoller:
+    """Stateful per-`pGame` monster kill, Mercenary RIP, unsigned uint32 XP, and MF% poller."""
+
+    def __init__(self) -> None:
+        self._active_session_key: tuple[int, int] | None = None
+        self._has_observed_prior_state: bool = False
+        self._initial_seed_done: bool = False
+        self._monster_meta_cache: dict[int, tuple[int, int]] = {}
+        self._friendly_spawn_uids: set[int] = set()
+        self._inspected_alive_uids: set[int] = set()
+        self._counted_dead_uids: set[int] = set()
+        self._alive_merc_uids: set[int] = set()
+
+    def reset(self, *, mark_lobby_seen: bool = False) -> None:
+        self._active_session_key = None
+        self._initial_seed_done = False
+        if mark_lobby_seen:
+            self._has_observed_prior_state = True
+        self._monster_meta_cache.clear()
+        self._friendly_spawn_uids.clear()
+        self._inspected_alive_uids.clear()
+        self._counted_dead_uids.clear()
+        self._alive_merc_uids.clear()
+
+    def _is_friendly_bound_or_revived(
+        self,
+        analyzer: D2RMemoryAnalyzer,
+        unit_addr: int,
+        txt_no: int,
+        unit_id: int,
+        actor_sl: int,
+        player_uid: int,
+    ) -> bool:
+        flat = _read_actor_flat_stats_from_sl_ptr(analyzer, actor_sl)
+        # Stat#172 (`alignment == 2` friendly/Revive/Convert) or Stat#349 (`passive_summon_resist` from Bind Demon)
+        if flat.get((172, 0), 0) == 2 or flat.get((349, 0), 0) > 0:
+            return True
+        if txt_no in DEMON_SPECIES_TXT_IDS:
+            _, _, _, m_states = analyzer.read_actor_stat_details(
+                unit_addr, unit_type=UNIT_MONSTER, unit_id=unit_id
+            )
+            for n in m_states:
+                if n.state_id == STATE_BIND_DEMON_UNDERLING:
+                    return True
+                if n.owner_type == UNIT_PLAYER and n.owner_id == player_uid and (
+                    {25, 31, 36, 67, 68, 111, 349} & {sid for (sid, _) in n.stats}
+                ):
+                    return True
+        return False
+
+    def poll(
+        self,
+        reader: ProcessMemoryReader,
+        *,
+        verified_pgame_hint: tuple[int, int, int] | None = None,
+    ) -> CombatTelemetryDelta:
+        """Sweep authoritative `Server pGame` player stats & monster bucket delta in ~30 RPM calls."""
+        analyzer = D2RMemoryAnalyzer(reader)
+        _, ppgame_ptr = resolve_or_cache_tables(reader)
+        if not ppgame_ptr:
+            self.reset()
+            return CombatTelemetryDelta(attached=True, in_game=False)
+
+        cand_pgame = analyzer.read_u64(ppgame_ptr) or 0
+        if not cand_pgame or not analyzer.is_heap_ptr(cand_pgame):
+            self.reset(mark_lobby_seen=True)
+            return CombatTelemetryDelta(attached=True, in_game=False)
+
+        if (
+            verified_pgame_hint is not None
+            and verified_pgame_hint[0] == reader.pid
+            and verified_pgame_hint[1] == cand_pgame
+        ):
+            pgame_addr = cand_pgame
+            players_off = verified_pgame_hint[2]
+        else:
+            pgame_addr, players_off, g_score, _ = analyzer.validate_server_pgame(ppgame_ptr)
+            if not pgame_addr or g_score <= 0:
+                self.reset(mark_lobby_seen=True)
+                return CombatTelemetryDelta(attached=True, in_game=False)
+
+        players_table = pgame_addr + players_off
+        players = analyzer.enumerate_units_in_table(players_table, UNIT_PLAYER, OFFSET_SERVER_NEXT, max_total=16)
+        chosen = _select_active_player_unit(analyzer, players)
+        if chosen is None:
+            self.reset(mark_lobby_seen=True)
+            return CombatTelemetryDelta(attached=True, in_game=False)
+
+        p_addr, _p_class, p_uid, p_name = chosen
+        p_unit_raw = reader.read_bytes(p_addr, 0x98)
+        p_sl = struct.unpack_from("<Q", p_unit_raw, OFFSET_UNIT_STATS)[0] if (p_unit_raw and len(p_unit_raw) >= 0x90) else 0
+        p_stats = _read_actor_flat_stats_from_sl_ptr(analyzer, p_sl)
+
+        clvl = max(0, p_stats.get((12, 0), 0))
+        if (13, 0) in p_stats:
+            exp_u32: int | None = p_stats[(13, 0)] & 0xFFFFFFFF
+        elif clvl == 1:
+            exp_u32 = 0
+        else:
+            exp_u32 = None
+        mf_pct = p_stats.get((80, 0), 0)
+
+        session_key = (reader.pid, pgame_addr)
+        if self._active_session_key != session_key:
+            had_prior = self._has_observed_prior_state or (self._active_session_key is not None)
+            self.reset(mark_lobby_seen=had_prior)
+            self._active_session_key = session_key
+
+        is_first_sweep = not self._initial_seed_done
+        cold_midrun_attach = is_first_sweep and (not self._has_observed_prior_state)
+
+        new_total = 0
+        new_elite = 0
+        new_boss = 0
+        new_merc_rips = 0
+
+        monsters_table = pgame_addr + (players_off + 0x400)
+        raw_buckets = reader.read_bytes(monsters_table, UNIT_HASH_BUCKETS * 8)
+        if raw_buckets and len(raw_buckets) >= UNIT_HASH_BUCKETS * 8:
+            visited: set[int] = set()
+            total_seen = 0
+            unit_read_len = max(0x98, OFFSET_SERVER_NEXT + 16)
+
+            for b_idx in range(UNIT_HASH_BUCKETS):
+                (curr,) = struct.unpack_from("<Q", raw_buckets, b_idx * 8)
+                steps = 0
+                while curr and analyzer.is_heap_ptr(curr) and steps < MAX_CHAIN_STEPS and total_seen < 1024:
+                    if curr in visited:
+                        break
+                    visited.add(curr)
+                    steps += 1
+
+                    snap = reader.read_bytes(curr, unit_read_len)
+                    if not snap or len(snap) < OFFSET_SERVER_NEXT + 8:
+                        break
+
+                    u_type, txt_no, u_id, u_mode = struct.unpack_from("<IIII", snap, 0x00)
+                    if u_type == UNIT_MONSTER and u_id != 0xFFFFFFFF:
+                        total_seen += 1
+                        (mdata_ptr,) = struct.unpack_from("<Q", snap, OFFSET_UNIT_DATA)
+                        (actor_sl,) = struct.unpack_from("<Q", snap, OFFSET_UNIT_STATS)
+
+                        # 1. Player/Party Mercenaries (`txt_no in MERCENARY_TXT_IDS`)
+                        if txt_no in MERCENARY_TXT_IDS:
+                            if u_mode not in (0, 12):
+                                self._alive_merc_uids.add(u_id)
+                            elif u_id in self._alive_merc_uids:
+                                self._alive_merc_uids.discard(u_id)
+                                new_merc_rips += 1
+
+                        # 2. Killable Hostile Monsters (`txt_no in HOSTILE_EXP_MONSTER_IDS`)
+                        elif txt_no in HOSTILE_EXP_MONSTER_IDS:
+                            cached_meta = self._monster_meta_cache.get(u_id)
+                            if cached_meta is None or cached_meta[0] != txt_no:
+                                f_flags = 0
+                                if mdata_ptr and analyzer.is_heap_ptr(mdata_ptr):
+                                    m_hdr = reader.read_bytes(mdata_ptr, 0x20)
+                                    if m_hdr and len(m_hdr) >= 0x1B:
+                                        f_flags = m_hdr[0x1A]
+                                self._monster_meta_cache[u_id] = (txt_no, f_flags)
+                            else:
+                                f_flags = cached_meta[1]
+
+                            if u_mode not in (0, 12):
+                                # First time seeing this monster alive: check if spawned as a Necro Revive / Bound pet
+                                if u_id not in self._inspected_alive_uids:
+                                    self._inspected_alive_uids.add(u_id)
+                                    flat_alive = _read_actor_flat_stats_from_sl_ptr(analyzer, actor_sl)
+                                    if flat_alive.get((172, 0), 0) == 2 or flat_alive.get((349, 0), 0) > 0:
+                                        self._friendly_spawn_uids.add(u_id)
+                            else:
+                                # Monster is dying (`mode == 0`) or a stationary corpse (`mode == 12`)
+                                if u_id not in self._counted_dead_uids:
+                                    self._counted_dead_uids.add(u_id)
+                                    # Seed pre-existing corpses (`mode == 12` on any initial map sweep, plus
+                                    # `mode == 0` when cold-attaching mid-run) without counting a fake kill!
+                                    if is_first_sweep and (u_mode == 12 or cold_midrun_attach):
+                                        pass
+                                    elif u_id in self._friendly_spawn_uids:
+                                        pass
+                                    elif self._is_friendly_bound_or_revived(
+                                        analyzer, curr, txt_no, u_id, actor_sl, p_uid
+                                    ):
+                                        self._friendly_spawn_uids.add(u_id)
+                                    else:
+                                        new_total += 1
+                                        if txt_no in ACT_AND_UBER_BOSS_IDS:
+                                            new_boss += 1
+                                        elif (f_flags & 0x0E) != 0:
+                                            new_elite += 1
+
+                    (nxt,) = struct.unpack_from("<Q", snap, OFFSET_SERVER_NEXT)
+                    if nxt != 0 and not analyzer.is_heap_ptr(nxt):
+                        (alt_nxt,) = struct.unpack_from("<Q", snap, OFFSET_CLIENT_NEXT)
+                        nxt = alt_nxt if analyzer.is_heap_ptr(alt_nxt) else 0
+                    curr = nxt
+
+        self._initial_seed_done = True
+        self._has_observed_prior_state = True
+
+        return CombatTelemetryDelta(
+            attached=True,
+            in_game=True,
+            game_session_id=pgame_addr,
+            character_name=p_name,
+            character_level=clvl,
+            experience_u32=exp_u32,
+            magic_find_pct=mf_pct,
+            new_total_kills=new_total,
+            new_elite_kills=new_elite,
+            new_boss_kills=new_boss,
+            new_merc_deaths=new_merc_rips,
+        )
+
+
 class D2RLiveMemorySession:
-    """Thread-safe persistent read-only Win32 memory session for 500ms Bow Ammo & F10 Valkyrie Gossip."""
+    """Thread-safe persistent read-only Win32 memory session for 500ms Bow Ammo, 1s Combat Telemetry & F10 Gossip."""
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._reader: Win32ProcessMemoryReader | None = None
         self._ammo_poller = CachedAmmoPoller()
+        self._combat_poller = CombatTelemetryPoller()
 
     def close(self, *, flush_perf_stats: bool = False) -> None:
         with self._lock:
             if flush_perf_stats:
                 self._ammo_poller.perf.flush_to_log("close")
             self._ammo_poller.invalidate("session_closed")
+            self._combat_poller.reset()
             if self._reader is not None:
                 self._reader.close()
                 self._reader = None
@@ -5767,6 +6048,7 @@ class D2RLiveMemorySession:
             if self._reader.is_process_alive():
                 return self._reader
             self._ammo_poller.invalidate("process_closed")
+            self._combat_poller.reset()
             self._reader.close()
             self._reader = None
 
@@ -5776,6 +6058,7 @@ class D2RLiveMemorySession:
             return self._reader
         except Exception:
             self._ammo_poller.invalidate("process_closed")
+            self._combat_poller.reset()
             return None
 
     def poll_bow_ammo(
@@ -5790,17 +6073,40 @@ class D2RLiveMemorySession:
             if reader is None:
                 return BowAmmoSnapshot(attached=False, in_game=False, should_show=False)
             try:
-                return self._ammo_poller.poll(
+                snap = self._ammo_poller.poll(
                     reader,
                     fast_cache_enabled=fast_cache_enabled,
                     perf_stats_enabled=perf_stats_enabled,
                 )
+                if snap.attached and not snap.in_game:
+                    self._combat_poller.reset(mark_lobby_seen=True)
+                return snap
             except Exception as exc:
                 logger.debug("Bow ammo poll transient read error: %s", exc)
                 self._ammo_poller.invalidate("read_error")
+                self._combat_poller.reset()
                 self._reader.close()
                 self._reader = None
                 return BowAmmoSnapshot(attached=False, in_game=False, should_show=False)
+
+    def poll_combat_telemetry(self) -> CombatTelemetryDelta:
+        """Thread-safe 1.0s combat efficiency & player telemetry delta poll (offline read-only)."""
+        with self._lock:
+            reader = self._ensure_reader_locked()
+            if reader is None:
+                return CombatTelemetryDelta(attached=False, in_game=False)
+            try:
+                return self._combat_poller.poll(
+                    reader,
+                    verified_pgame_hint=self._ammo_poller._verified_pgame,
+                )
+            except Exception as exc:
+                logger.debug("Combat telemetry poll transient read error: %s", exc)
+                self._ammo_poller.invalidate("read_error")
+                self._combat_poller.reset()
+                self._reader.close()
+                self._reader = None
+                return CombatTelemetryDelta(attached=False, in_game=False)
 
     def read_valkyrie_snapshot(self) -> ValkyrieSnapshot:
         """Thread-safe on-demand Valkyrie rolled equipment snapshot (`F10` / tray menu)."""

@@ -9,6 +9,7 @@ from pathlib import Path
 import subprocess
 import sys
 import threading
+import time
 
 from PySide6.QtCore import QObject, QTimer, QUrl, Signal
 from PySide6.QtGui import QAction, QActionGroup, QDesktopServices
@@ -25,6 +26,7 @@ from src.i18n import tr
 from src.memory_probe import (
     BoundDemonSnapshot,
     BowAmmoSnapshot,
+    CombatTelemetryDelta,
     CompanionGossipResult,
     D2RLiveMemorySession,
     ProbeSummary,
@@ -71,6 +73,7 @@ class ClownRadarController(QObject):
     appraisal_ready_signal = Signal(int, object)
     valkyrie_ready_signal = Signal(object)
     ammo_snapshot_signal = Signal(object)
+    combat_telemetry_signal = Signal(object)
     probe_ready_signal = Signal(object)
 
     def __init__(self, app: QApplication, config_mgr: ConfigManager) -> None:
@@ -119,6 +122,7 @@ class ClownRadarController(QObject):
         self.appraisal_ready_signal.connect(self._on_appraisal_ready)
         self.valkyrie_ready_signal.connect(self._on_valkyrie_ready)
         self.ammo_snapshot_signal.connect(self._on_ammo_snapshot_main_thread)
+        self.combat_telemetry_signal.connect(self._on_combat_telemetry_main_thread)
         self.probe_ready_signal.connect(self._on_probe_ready)
 
         self._tray = QSystemTrayIcon(create_tray_qicon(), self)
@@ -221,6 +225,8 @@ class ClownRadarController(QObject):
 
         def _ammo_loop() -> None:
             last_emitted_key: tuple[object, ...] | None = None
+            last_combat_poll_mono = 0.0
+            last_emitted_combat_key: tuple[object, ...] | None = None
             while not self._shutting_down:
                 self._ammo_wake_event.wait()
                 self._ammo_wake_event.clear()
@@ -229,6 +235,8 @@ class ClownRadarController(QObject):
                 cfg = self._config_mgr.config
                 if not cfg.memory_probe_enabled:
                     last_emitted_key = None
+                    last_combat_poll_mono = 0.0
+                    last_emitted_combat_key = None
                     continue
                 epoch = self._ammo_emit_epoch
                 snap = self._live_mem.poll_bow_ammo(
@@ -254,6 +262,32 @@ class ClownRadarController(QObject):
                     last_emitted_key = emit_key
                     self.ammo_snapshot_signal.emit(snap)
 
+                # Phase 1B: 1.0s offline combat efficiency & player XP/MF delta poll (strictly in-game only)
+                if snap.attached and snap.in_game:
+                    now_m = time.monotonic()
+                    if (now_m - last_combat_poll_mono) >= 0.95:
+                        last_combat_poll_mono = now_m
+                        c_delta = self._live_mem.poll_combat_telemetry()
+                        if not self._shutting_down and c_delta.attached and c_delta.in_game:
+                            c_key = (
+                                epoch,
+                                c_delta.game_session_id,
+                                c_delta.character_name,
+                                c_delta.character_level,
+                                c_delta.experience_u32,
+                                c_delta.magic_find_pct,
+                            )
+                            if (
+                                c_delta.new_total_kills > 0
+                                or c_delta.new_merc_deaths > 0
+                                or c_key != last_emitted_combat_key
+                            ):
+                                last_emitted_combat_key = c_key
+                                self.combat_telemetry_signal.emit(c_delta)
+                else:
+                    last_combat_poll_mono = 0.0
+                    last_emitted_combat_key = None
+
         self._ammo_worker_thread = threading.Thread(
             target=_ammo_loop,
             name="d2r-ammo-poller",
@@ -275,6 +309,24 @@ class ClownRadarController(QObject):
             self._ammo_hud.apply_snapshot(result)
         else:
             self._ammo_hud.apply_snapshot(BowAmmoSnapshot())
+
+    def _on_combat_telemetry_main_thread(self, result: object) -> None:
+        if not isinstance(result, CombatTelemetryDelta):
+            return
+        if not self._config_mgr.config.memory_probe_enabled:
+            return
+        self._stats_tracker.observe_combat_telemetry(
+            in_game=bool(result.attached and result.in_game),
+            character_name=result.character_name,
+            session_token=result.game_session_id,
+            character_level=result.character_level,
+            experience_u32=result.experience_u32,
+            magic_find_pct=result.magic_find_pct,
+            new_total_kills=result.new_total_kills,
+            new_elite_kills=result.new_elite_kills,
+            new_boss_kills=result.new_boss_kills,
+            new_merc_deaths=result.new_merc_deaths,
+        )
 
     def _sync_ammo_polling_state(self) -> None:
         cfg = self._config_mgr.config
@@ -547,9 +599,15 @@ class ClownRadarController(QObject):
         snap = self._stats_tracker.snapshot()
         view = format_session_report_card(snap, lang=lang)
         logger.info(
-            "Showing session loot report via [%s]: runs=%d calls=%d unique=%d (UP=%d KEEP=%d STASH=%d CLOWN=%d)",
+            "Showing session loot report via [%s]: runs=%d kills=%d (E=%d B=%d) xp=%+d merc_rips=%d "
+            "calls=%d unique=%d (UP=%d KEEP=%d STASH=%d CLOWN=%d)",
             source,
             snap.completed_runs,
+            snap.total_kills,
+            snap.elite_kills,
+            snap.boss_kills,
+            snap.char_net_exp,
+            snap.merc_deaths,
             snap.total_calls,
             snap.unique_items,
             snap.upgrade_count,

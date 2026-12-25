@@ -21,6 +21,8 @@ import threading
 import time
 import uuid
 
+from src.d2r_monster_dict import PLAYER_LEVEL_EXP_THRESHOLD
+
 logger = logging.getLogger(__name__)
 
 MIN_VALID_RUN_SECONDS = 2.0
@@ -177,6 +179,23 @@ class SessionStatsSnapshot:
     best_drop: BestDropRecord | None = None
     characters_seen: tuple[str, ...] = ()
 
+    # Phase 1B Offline Live Combat Efficiency Telemetry
+    combat_telemetry_active: bool = False
+    character_level: int = 0
+    level_progress_pct: float = 0.0
+    magic_find_pct: int = 0
+    total_kills: int = 0
+    elite_kills: int = 0
+    boss_kills: int = 0
+    current_run_kills: int = 0
+    kills_per_min: float = 0.0
+    char_net_exp: int = 0
+    session_net_exp: int = 0
+    exp_per_hour: float = 0.0
+    eta_next_level_sec: float = 0.0
+    merc_deaths: int = 0
+    current_run_merc_deaths: int = 0
+
 
 @dataclass(frozen=True, slots=True)
 class SessionReportView:
@@ -197,6 +216,36 @@ class _ActiveRunState:
     character_name: str
     area_name: str
     session_token: int = 0
+    kills_total: int = 0
+    kills_elite: int = 0
+    kills_boss: int = 0
+    merc_deaths: int = 0
+    start_exp_u32: int | None = None
+    latest_exp_u32: int | None = None
+
+
+@dataclass(slots=True)
+class _CharCombatState:
+    character_name: str
+    level: int = 0
+    magic_find_pct: int = 0
+    baseline_exp_u32: int | None = None
+    latest_exp_u32: int | None = None
+    completed_in_game_sec: float = 0.0
+
+
+def compute_level_progress_and_remaining(level: int, exp_u32: int | None) -> tuple[float, int]:
+    """Return `(level_progress_pct 0..100, remaining_exp_to_next_level)` from `experience.txt` thresholds."""
+    if level >= 99:
+        return 100.0, 0
+    if level < 1 or exp_u32 is None:
+        return 0.0, 0
+    floor_xp = PLAYER_LEVEL_EXP_THRESHOLD.get(level, 0)
+    next_xp = PLAYER_LEVEL_EXP_THRESHOLD.get(level + 1, floor_xp + 1)
+    span = max(1, next_xp - floor_xp)
+    pct = max(0.0, min(100.0, (exp_u32 - floor_xp) * 100.0 / span))
+    rem = max(0, next_xp - exp_u32)
+    return pct, rem
 
 
 class StatsSqliteStore:
@@ -231,7 +280,12 @@ class StatsSqliteStore:
                     area_name TEXT NOT NULL DEFAULT '',
                     started_at REAL NOT NULL,
                     ended_at REAL,
-                    duration_sec REAL NOT NULL DEFAULT 0.0
+                    duration_sec REAL NOT NULL DEFAULT 0.0,
+                    kills_total INTEGER NOT NULL DEFAULT 0,
+                    kills_elite INTEGER NOT NULL DEFAULT 0,
+                    kills_boss INTEGER NOT NULL DEFAULT 0,
+                    exp_gained INTEGER NOT NULL DEFAULT 0,
+                    merc_deaths INTEGER NOT NULL DEFAULT 0
                 );
 
                 CREATE TABLE IF NOT EXISTS appraisals (
@@ -254,6 +308,13 @@ class StatsSqliteStore:
                 CREATE INDEX IF NOT EXISTS idx_runs_session ON runs(session_uuid);
                 """
             )
+            # Seamless in-place migration for existing Phase 1A `stats.db` databases
+            existing_run_cols = {
+                str(row[1]) for row in conn.execute("PRAGMA table_info(runs)").fetchall()
+            }
+            for col_name in ("kills_total", "kills_elite", "kills_boss", "exp_gained", "merc_deaths"):
+                if col_name not in existing_run_cols:
+                    conn.execute(f"ALTER TABLE runs ADD COLUMN {col_name} INTEGER NOT NULL DEFAULT 0")
             conn.commit()
             self._conn = conn
         except Exception as exc:
@@ -296,6 +357,11 @@ class StatsSqliteStore:
         started_at: float,
         ended_at: float,
         duration_sec: float,
+        kills_total: int = 0,
+        kills_elite: int = 0,
+        kills_boss: int = 0,
+        exp_gained: int = 0,
+        merc_deaths: int = 0,
     ) -> int | None:
         with self._lock:
             if self._conn is None:
@@ -303,10 +369,27 @@ class StatsSqliteStore:
             try:
                 cur = self._conn.execute(
                     """
-                    INSERT INTO runs(session_uuid, run_index, character_name, area_name, started_at, ended_at, duration_sec)
-                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                    INSERT INTO runs(
+                        session_uuid, run_index, character_name, area_name,
+                        started_at, ended_at, duration_sec,
+                        kills_total, kills_elite, kills_boss, exp_gained, merc_deaths
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
-                    (session_uuid, run_index, character_name, area_name, started_at, ended_at, duration_sec),
+                    (
+                        session_uuid,
+                        run_index,
+                        character_name,
+                        area_name,
+                        started_at,
+                        ended_at,
+                        duration_sec,
+                        kills_total,
+                        kills_elite,
+                        kills_boss,
+                        exp_gained,
+                        merc_deaths,
+                    ),
                 )
                 self._conn.execute(
                     "UPDATE sessions SET ended_at = ?, completed_runs = ? WHERE session_uuid = ?",
@@ -419,6 +502,13 @@ class SessionStatsTracker:
         self._best_rank_tuple: tuple[int, int, int] = (-1, -1, -1)
         self._item_seq: int = 0
 
+        self._combat_telemetry_active: bool = False
+        self._total_kills: int = 0
+        self._elite_kills: int = 0
+        self._boss_kills: int = 0
+        self._merc_deaths: int = 0
+        self._char_combat_states: dict[str, _CharCombatState] = {}
+
         self.reset_session(now_mono=now_mono, now_epoch=now_epoch)
 
     def reset_session(
@@ -437,6 +527,11 @@ class SessionStatsTracker:
             prev_char = self._character_name
             prev_area = self._last_combat_area
             prev_mem_active = self._memory_tracking_active
+            prev_combat_active = self._combat_telemetry_active
+            prev_cs = self._char_combat_states.get(prev_char) if prev_char else None
+            carry_level = prev_cs.level if prev_cs is not None else 0
+            carry_mf = prev_cs.magic_find_pct if prev_cs is not None else 0
+            carry_exp = prev_cs.latest_exp_u32 if prev_cs is not None else None
 
             if self._session_uuid and self._store is not None:
                 self._finalize_active_run_locked(mono, epoch)
@@ -463,6 +558,8 @@ class SessionStatsTracker:
                     character_name=prev_char,
                     area_name=prev_area,
                     session_token=prev_token,
+                    start_exp_u32=carry_exp,
+                    latest_exp_u32=carry_exp,
                 )
                 if was_in_game
                 else None
@@ -480,6 +577,22 @@ class SessionStatsTracker:
             self._best_rank_tuple = (-1, -1, -1)
             self._item_seq = 0
 
+            self._combat_telemetry_active = prev_combat_active and was_in_game
+            self._total_kills = 0
+            self._elite_kills = 0
+            self._boss_kills = 0
+            self._merc_deaths = 0
+            self._char_combat_states.clear()
+            if was_in_game and prev_char and (carry_level > 0 or carry_exp is not None):
+                self._char_combat_states[prev_char] = _CharCombatState(
+                    character_name=prev_char,
+                    level=carry_level,
+                    magic_find_pct=carry_mf,
+                    baseline_exp_u32=carry_exp,
+                    latest_exp_u32=carry_exp,
+                    completed_in_game_sec=0.0,
+                )
+
             if self._store is not None:
                 self._store.record_session_start(self._session_uuid, epoch)
 
@@ -493,15 +606,29 @@ class SessionStatsTracker:
             return
         self._completed_runs += 1
         self._completed_runs_sec += dur
+        c_name = run.character_name or self._character_name
+        if c_name:
+            cs = self._char_combat_states.setdefault(c_name, _CharCombatState(character_name=c_name))
+            cs.completed_in_game_sec += dur
+        run_exp_gained = (
+            (run.latest_exp_u32 - run.start_exp_u32)
+            if (run.start_exp_u32 is not None and run.latest_exp_u32 is not None)
+            else 0
+        )
         if self._store is not None:
             self._store.insert_completed_run(
                 session_uuid=self._session_uuid,
                 run_index=self._completed_runs,
-                character_name=run.character_name or self._character_name,
+                character_name=c_name,
                 area_name=run.area_name or self._last_combat_area,
                 started_at=run.started_epoch,
                 ended_at=epoch,
                 duration_sec=dur,
+                kills_total=run.kills_total,
+                kills_elite=run.kills_elite,
+                kills_boss=run.kills_boss,
+                exp_gained=run_exp_gained,
+                merc_deaths=run.merc_deaths,
             )
 
     def observe_game_state(
@@ -568,6 +695,103 @@ class SessionStatsTracker:
             else:
                 if self._active_run is not None:
                     self._finalize_active_run_locked(mono, epoch)
+
+    def observe_combat_telemetry(
+        self,
+        *,
+        in_game: bool = True,
+        character_name: str = "",
+        session_token: int = 0,
+        character_level: int = 0,
+        experience_u32: int | None = None,
+        magic_find_pct: int = 0,
+        new_total_kills: int = 0,
+        new_elite_kills: int = 0,
+        new_boss_kills: int = 0,
+        new_merc_deaths: int = 0,
+        now_mono: float | None = None,
+        now_epoch: float | None = None,
+    ) -> None:
+        """Ingest incremental 1.0s offline single-player combat & player XP/MF telemetry."""
+        mono = time.monotonic() if now_mono is None else now_mono
+        epoch = time.time() if now_epoch is None else now_epoch
+        clean_char = (character_name or "").strip()
+
+        with self._lock:
+            self._memory_tracking_active = True
+            if not in_game:
+                if self._active_run is not None:
+                    self._finalize_active_run_locked(mono, epoch)
+                return
+
+            self._combat_telemetry_active = True
+            if clean_char:
+                self._character_name = clean_char
+                if clean_char not in self._characters_seen:
+                    self._characters_seen.append(clean_char)
+
+            if self._active_run is not None:
+                token_changed = (
+                    session_token != 0
+                    and self._active_run.session_token != 0
+                    and session_token != self._active_run.session_token
+                )
+                char_changed = (
+                    bool(clean_char)
+                    and bool(self._active_run.character_name)
+                    and clean_char != self._active_run.character_name
+                )
+                if token_changed or char_changed:
+                    self._finalize_active_run_locked(mono, epoch)
+
+            if self._active_run is None:
+                self._run_sequence_id += 1
+                self._active_run = _ActiveRunState(
+                    db_run_id=None,
+                    run_index=self._completed_runs + 1,
+                    started_mono=mono,
+                    started_epoch=epoch,
+                    character_name=self._character_name,
+                    area_name=self._last_combat_area,
+                    session_token=session_token,
+                )
+            else:
+                if clean_char:
+                    self._active_run.character_name = clean_char
+                if session_token != 0 and self._active_run.session_token == 0:
+                    self._active_run.session_token = session_token
+
+            char_key = self._character_name or "__default__"
+            cs = self._char_combat_states.setdefault(
+                char_key, _CharCombatState(character_name=char_key)
+            )
+            if character_level > 0:
+                cs.level = int(character_level)
+            cs.magic_find_pct = int(magic_find_pct)
+
+            if experience_u32 is not None:
+                exp_val = int(experience_u32) & 0xFFFFFFFF
+                if cs.baseline_exp_u32 is None:
+                    cs.baseline_exp_u32 = exp_val
+                cs.latest_exp_u32 = exp_val
+                if self._active_run.start_exp_u32 is None:
+                    self._active_run.start_exp_u32 = exp_val
+                self._active_run.latest_exp_u32 = exp_val
+
+            dk = max(0, int(new_total_kills))
+            de = max(0, int(new_elite_kills))
+            db = max(0, int(new_boss_kills))
+            dm = max(0, int(new_merc_deaths))
+
+            self._total_kills += dk
+            self._elite_kills += de
+            self._boss_kills += db
+            self._merc_deaths += dm
+
+            self._active_run.kills_total += dk
+            self._active_run.kills_elite += de
+            self._active_run.kills_boss += db
+            self._active_run.merc_deaths += dm
 
     def record_appraisal(
         self,
@@ -703,6 +927,53 @@ class SessionStatsTracker:
             keepable_hits = up_c + kp_c + st_c
             items_per_keep = (uniq / keepable_hits) if keepable_hits > 0 else 0.0
 
+            active_char_key = self._character_name or "__default__"
+            active_cs = self._char_combat_states.get(active_char_key)
+            c_lvl = active_cs.level if active_cs is not None else 0
+            c_mf = active_cs.magic_find_pct if active_cs is not None else 0
+            c_latest_exp = active_cs.latest_exp_u32 if active_cs is not None else None
+            lvl_pct, rem_exp = compute_level_progress_and_remaining(c_lvl, c_latest_exp)
+
+            char_net_exp = (
+                (active_cs.latest_exp_u32 - active_cs.baseline_exp_u32)
+                if (
+                    active_cs is not None
+                    and active_cs.baseline_exp_u32 is not None
+                    and active_cs.latest_exp_u32 is not None
+                )
+                else 0
+            )
+            session_net_exp = sum(
+                (st.latest_exp_u32 - st.baseline_exp_u32)
+                for st in self._char_combat_states.values()
+                if st.baseline_exp_u32 is not None and st.latest_exp_u32 is not None
+            )
+
+            active_run_for_char = (
+                self._active_run is not None
+                and (self._active_run.character_name or "__default__") == active_char_key
+            )
+            char_in_game_sec = (active_cs.completed_in_game_sec if active_cs is not None else 0.0) + (
+                cur_run_sec if active_run_for_char else 0.0
+            )
+            exp_per_hr = (
+                (char_net_exp * 3600.0 / char_in_game_sec)
+                if (char_net_exp > 0 and char_in_game_sec >= 5.0)
+                else 0.0
+            )
+            eta_sec = (
+                (rem_exp * 3600.0 / exp_per_hr)
+                if (1 <= c_lvl < 99 and rem_exp > 0 and exp_per_hr > 0.0)
+                else 0.0
+            )
+            kills_per_min = (
+                (self._total_kills * 60.0 / in_game_total)
+                if (self._total_kills > 0 and in_game_total >= 1.0)
+                else 0.0
+            )
+            cur_run_kills = self._active_run.kills_total if self._active_run is not None else 0
+            cur_run_merc_rips = self._active_run.merc_deaths if self._active_run is not None else 0
+
             return SessionStatsSnapshot(
                 session_uuid=self._session_uuid,
                 session_elapsed_sec=elapsed,
@@ -732,6 +1003,21 @@ class SessionStatsTracker:
                 items_per_keepable=items_per_keep,
                 best_drop=self._best_drop,
                 characters_seen=tuple(self._characters_seen),
+                combat_telemetry_active=self._combat_telemetry_active,
+                character_level=c_lvl,
+                level_progress_pct=lvl_pct,
+                magic_find_pct=c_mf,
+                total_kills=self._total_kills,
+                elite_kills=self._elite_kills,
+                boss_kills=self._boss_kills,
+                current_run_kills=cur_run_kills,
+                kills_per_min=kills_per_min,
+                char_net_exp=char_net_exp,
+                session_net_exp=session_net_exp,
+                exp_per_hour=exp_per_hr,
+                eta_next_level_sec=eta_sec,
+                merc_deaths=self._merc_deaths,
+                current_run_merc_deaths=cur_run_merc_rips,
             )
 
     def close(
@@ -775,6 +1061,44 @@ def format_duration_ms_short(seconds: float) -> str:
     return f"{mins:02d}:{secs:02d}"
 
 
+def format_exp_compact(exp_val: int, lang: str = "zh-CN") -> str:
+    """Format experience counts cleanly (`万`/`亿` for CJK, `K`/`M` for English)."""
+    li = _lang_idx(lang)
+    sign = "-" if exp_val < 0 else ""
+    a_val = abs(int(exp_val))
+    if li == 2:
+        if a_val >= 1_000_000_000:
+            return f"{sign}{a_val / 1_000_000_000:.2f}B"
+        if a_val >= 1_000_000:
+            return f"{sign}{a_val / 1_000_000:.2f}M"
+        if a_val >= 1_000:
+            return f"{sign}{a_val / 1_000:.1f}K"
+        return f"{sign}{a_val:,}"
+
+    unit_yi = "亿" if li == 0 else "億"
+    unit_wan = "万" if li == 0 else "萬"
+    if a_val >= 100_000_000:
+        return f"{sign}{a_val / 100_000_000:.2f}{unit_yi}"
+    if a_val >= 10_000:
+        return f"{sign}{a_val / 10_000:,.1f}{unit_wan}"
+    return f"{sign}{a_val:,}"
+
+
+def format_eta_compact(seconds: float, lang: str = "zh-CN") -> str:
+    """Format estimated seconds to next level (`<1分`, `24m`, `11h 24m`, `145h`)."""
+    li = _lang_idx(lang)
+    if seconds < 60.0:
+        return ("<1分", "<1分", "<1m")[li]
+    if seconds < 3600.0:
+        mins = max(1, int(round(seconds / 60.0)))
+        return (f"{mins}分", f"{mins}分", f"{mins}m")[li]
+    if seconds < 360_000.0:
+        hrs, rem = divmod(int(seconds), 3600)
+        mins = rem // 60
+        return f"{hrs}h {mins:02d}m"
+    return f"{seconds / 3600.0:.0f}h"
+
+
 def format_session_report_card(
     snap: SessionStatsSnapshot,
     lang: str = "zh-CN",
@@ -787,6 +1111,11 @@ def format_session_report_card(
         "聖休亞瑞 · 本次拓荒戰報",
         "Sanctuary · Session Loot Report",
     )[li]
+    lvl_tag = (
+        f" Lv.{snap.character_level}"
+        if (snap.combat_telemetry_active and snap.character_level > 0)
+        else ""
+    )
     if snap.character_name:
         if len(snap.characters_seen) >= 2:
             multi_note = (
@@ -794,9 +1123,9 @@ def format_session_report_card(
                 f" (本晚{len(snap.characters_seen)}角色)",
                 f" ({len(snap.characters_seen)} chars)",
             )[li]
-            title = f"{base_title}  ·  {snap.character_name}{multi_note}"
+            title = f"{base_title}  ·  {snap.character_name}{lvl_tag}{multi_note}"
         else:
-            title = f"{base_title}  ·  {snap.character_name}"
+            title = f"{base_title}  ·  {snap.character_name}{lvl_tag}"
     else:
         title = base_title
 
@@ -842,12 +1171,20 @@ def format_session_report_card(
     if has_runs:
         lbl_ingame = ("局内刷图", "局內刷圖", "In-Map Time")[li]
         ingame_str = format_duration_hms(snap.in_game_total_sec)
+        mf_inline_html = ""
+        if snap.combat_telemetry_active and snap.character_level > 0:
+            mf_inline_html = (
+                f'&nbsp;&nbsp;<span style="color:#6E6559;">|</span>&nbsp;&nbsp;'
+                f'<span style="color:#A89B87; font-weight:600;">🍀 MF:</span> '
+                f'<span style="color:#FFE066; font-weight:700;">{snap.magic_find_pct}%</span>'
+            )
         time_line = (
             f'<span style="color:#A89B87; font-weight:600;">⏱️ {lbl_total_time}:</span> '
             f'<span style="color:#F5EBD6; font-weight:700;">{total_time_str}</span>'
             f'&nbsp;&nbsp;<span style="color:#6E6559;">|</span>&nbsp;&nbsp;'
             f'<span style="color:#A89B87; font-weight:600;">⚔️ {lbl_ingame}:</span> '
             f'<span style="color:#72F29C; font-weight:700;">{ingame_str}</span>'
+            f"{mf_inline_html}"
         )
 
         cur_s = format_duration_ms_short(snap.current_run_sec)
@@ -876,6 +1213,129 @@ def format_session_report_card(
         )
 
     sec1_html = f'<div style="margin-bottom:6px; line-height:1.45;">{time_line}{run_sub_html}</div>'
+
+    # --- Section 1.5: Live Combat Efficiency (Offline Single-Player Memory Mode ONLY) ---
+    combat_html = ""
+    if snap.combat_telemetry_active:
+        lbl_kills = ("击杀效率", "擊殺效率", "Kills")[li]
+        unit_mobs = (" 怪", " 怪", "")[li]
+        rate_unit = ("/分", "/分", "/min")[li]
+        lbl_elite = ("👑精英", "👑精英", "👑Elite")[li]
+        lbl_boss = ("💀首领", "💀首領", "💀Boss")[li]
+
+        cur_run_kill_note = ""
+        if snap.in_current_run and snap.completed_runs >= 1 and snap.current_run_kills > 0:
+            cur_run_kill_note = (
+                f" (本把 {snap.current_run_kills:,})",
+                f" (本把 {snap.current_run_kills:,})",
+                f" (run {snap.current_run_kills:,})",
+            )[li]
+
+        kill_row = (
+            f'<span style="color:#A89B87; font-weight:600;">⚔️ {lbl_kills}:</span> '
+            f'<span style="color:#F5EBD6; font-weight:800;">{snap.total_kills:,}{unit_mobs}</span> '
+            f'<span style="color:#9FD8E5; font-size:11.5px;">({snap.kills_per_min:.1f}{rate_unit}{html.escape(cur_run_kill_note)})</span>'
+            f'&nbsp;&nbsp;<span style="color:#6E6559;">·</span>&nbsp;&nbsp;'
+            f'<span style="color:#F5CA6E; font-weight:700;">{lbl_elite} {snap.elite_kills:,}</span>'
+            f'&nbsp;&nbsp;<span style="color:#6E6559;">·</span>&nbsp;&nbsp;'
+            f'<span style="color:#FF8B7B; font-weight:700;">{lbl_boss} {snap.boss_kills:,}</span>'
+        )
+
+        clvl = snap.character_level
+        pct = snap.level_progress_pct
+        if clvl >= 99:
+            lbl_xp = ("经验进度", "經驗進度", "Experience")[li]
+            xp_desc = (
+                "Lv.99 (100.0% · 满级封顶)",
+                "Lv.99 (100.0% · 滿級封頂)",
+                "Lv.99 (100.0% · Max Level)",
+            )[li]
+            xp_row = (
+                f'<span style="color:#A89B87; font-weight:600;">✨ {lbl_xp}:</span> '
+                f'<span style="color:#FFE066; font-weight:700;">{html.escape(xp_desc)}</span>'
+            )
+        elif snap.char_net_exp > 0 and snap.exp_per_hour > 0:
+            lbl_xp = ("经验效率", "經驗效率", "XP Pace")[li]
+            gain_s = f"+{format_exp_compact(snap.char_net_exp, lang)}"
+            rate_s = f"{format_exp_compact(int(round(snap.exp_per_hour)), lang)}/h"
+            if clvl >= 1 and snap.eta_next_level_sec > 0:
+                eta_s = format_eta_compact(snap.eta_next_level_sec, lang)
+                eta_tail = (
+                    f"Lv.{clvl} ({pct:.1f}%) · 预计 {eta_s} 升 Lv.{clvl + 1}",
+                    f"Lv.{clvl} ({pct:.1f}%) · 預計 {eta_s} 升 Lv.{clvl + 1}",
+                    f"Lv.{clvl} ({pct:.1f}%) · ETA {eta_s} -> Lv.{clvl + 1}",
+                )[li]
+            else:
+                eta_tail = f"Lv.{clvl} ({pct:.1f}%)" if clvl >= 1 else ""
+            tail_html = (
+                f'&nbsp;&nbsp;<span style="color:#6E6559;">·</span>&nbsp;&nbsp;'
+                f'<span style="color:#E5C278; font-weight:600;">{html.escape(eta_tail)}</span>'
+                if eta_tail
+                else ""
+            )
+            xp_row = (
+                f'<span style="color:#A89B87; font-weight:600;">✨ {lbl_xp}:</span> '
+                f'<span style="color:#72F29C; font-weight:800;">{html.escape(gain_s)}</span> '
+                f'<span style="color:#CFC6B8; font-size:11.5px;">({html.escape(rate_s)})</span>'
+                f"{tail_html}"
+            )
+        elif snap.char_net_exp < 0:
+            lbl_xp = ("经验效率", "經驗效率", "XP Pace")[li]
+            loss_s = format_exp_compact(snap.char_net_exp, lang)
+            rec_note = (
+                f"{loss_s} (跑尸追回中)",
+                f"{loss_s} (撿屍追回中)",
+                f"{loss_s} (corpse recovery)",
+            )[li]
+            lvl_note = f"  ·  Lv.{clvl} ({pct:.1f}%)" if clvl >= 1 else ""
+            xp_row = (
+                f'<span style="color:#A89B87; font-weight:600;">✨ {lbl_xp}:</span> '
+                f'<span style="color:#FF7B73; font-weight:700;">{html.escape(rec_note)}</span>'
+                f'<span style="color:#CFC6B8;">{html.escape(lvl_note)}</span>'
+            )
+        else:
+            lbl_xp = ("经验进度", "經驗進度", "XP Progress")[li]
+            idle_xp = (
+                f"+0  ·  Lv.{clvl} ({pct:.1f}% -> Lv.{clvl + 1})"
+                if clvl >= 1
+                else ("+0 (等待开怪)", "+0 (等待開怪)", "+0 (awaiting kills)")[li]
+            )
+            xp_row = (
+                f'<span style="color:#A89B87; font-weight:600;">✨ {lbl_xp}:</span> '
+                f'<span style="color:#CFC6B8; font-weight:600;">{html.escape(idle_xp)}</span>'
+            )
+
+        lbl_merc = ("佣兵状态", "傭兵狀態", "Mercenary")[li]
+        if snap.merc_deaths == 0:
+            merc_ok = ("零殉职 · 稳如泰山", "零殉職 · 穩如泰山", "0 RIPs · Rock Solid")[li]
+            merc_row = (
+                f'<span style="color:#A89B87; font-weight:600;">🛡️ {lbl_merc}:</span> '
+                f'<span style="color:#72F29C; font-weight:700;">{html.escape(merc_ok)}</span>'
+            )
+        else:
+            if snap.in_current_run and snap.completed_runs >= 1 and snap.current_run_merc_deaths > 0:
+                merc_rip = (
+                    f"因公殉职 {snap.merc_deaths} 次 (本把 {snap.current_run_merc_deaths} 次)",
+                    f"因公殉職 {snap.merc_deaths} 次 (本把 {snap.current_run_merc_deaths} 次)",
+                    f"{snap.merc_deaths} RIP(s) ({snap.current_run_merc_deaths} this run)",
+                )[li]
+            else:
+                merc_rip = (
+                    f"因公殉职 {snap.merc_deaths} 次",
+                    f"因公殉職 {snap.merc_deaths} 次",
+                    f"{snap.merc_deaths} RIP(s) tonight",
+                )[li]
+            merc_row = (
+                f'<span style="color:#A89B87; font-weight:600;">⚰️ {lbl_merc}:</span> '
+                f'<span style="color:#FF8B7B; font-weight:700;">{html.escape(merc_rip)}</span>'
+            )
+
+        combat_html = (
+            f'<div style="margin-bottom:6px; padding:5px 8px; background-color:rgba(255,155,85,12); '
+            f'border-radius:4px; line-height:1.46;">'
+            f"{kill_row}<br/>{xp_row}<br/>{merc_row}"
+            f"</div>"
+        )
 
     # --- Section 2: Deduplicated Cyber Appraisal Breakdown ---
     lbl_calls = ("鉴宝调用", "鑑寶呼叫", "Triggers")[li]
@@ -1017,6 +1477,6 @@ def format_session_report_card(
     return SessionReportView(
         title=title,
         one_liner=one_liner,
-        html_body=sec1_html + sec2_html + sec3_html,
+        html_body=sec1_html + combat_html + sec2_html + sec3_html,
         has_jackpot=has_jackpot,
     )

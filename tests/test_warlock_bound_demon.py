@@ -1207,7 +1207,11 @@ def test_urdar_single_hit_club_damage_anti_double_count_and_differential_tainted
     ]
     reader.write_heap(base_ent, b"".join(struct.pack("<HHi", 0, s, v) for s, v in base_stats_live))
 
-    for transient_spec in ([(52, 66), (53, 100)], [(57, 66), (58, 100), (59, 40)]):
+    for transient_spec in (
+        [(52, 66), (53, 100)],
+        [(57, 66), (58, 100), (59, 40)],
+        [(54, 151), (55, 190), (56, 40)],  # Holy Freeze 85-90 + Spectral Cold 66-100 (40f coldlength)!
+    ):
         full_stats_live = [
             (6, 4526080),
             (7, 4526080),

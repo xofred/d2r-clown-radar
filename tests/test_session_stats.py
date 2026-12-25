@@ -507,3 +507,371 @@ def test_bowazon_lobby_client_table_and_fast_pgame_reload_split_runs_cleanly(
     assert "第1把 · WinnieOff" in card_cn.html_body
 
     tracker.close(now_mono=365.0, now_epoch=1_798_114_587.0)
+
+
+def test_combat_telemetry_poller_corpse_seed_unsigned_lv94_xp_bosses_friendly_pets_and_merc_rips() -> None:
+    """Verify 1.0s `CombatTelemetryPoller` against a live-layout `pGame` heap:
+
+    1. Unsigned `uint32` XP above `INT32_MAX` (`Lv.94`, `2,350,000,000` stored as negative signed `<i`) + `MF 268%`.
+    2. Cold-attach seeding: already-dead corpses (`mode=12` & `mode=0`) and an already-dead Merc (`mode=12`)
+       produce `0` fake kills and `0` fake Merc RIPs on first attach.
+    3. Subsequent kills classify Normal, Minion (`0x10` -> NOT Elite), Champion (`0x04`), Unique (`0x08`),
+       SuperUnique (`0x02`), and Act Boss (`544` Baal), while unkillable `baalthrone (543)`, `baalclone (570)`,
+       `compellingorb (366)`, Necro Revives (`Stat#172 == 2`), Warlock Bound Demons (`Stat#349 > 0`), and
+       Shaman-resurrected monsters add `0` false kills.
+    4. Mercenary death -> corpse persistence -> town resurrection -> second death counts exact `2` RIPs.
+    """
+    import struct
+    from src.memory_probe import (
+        CLASS_ID_WARLOCK,
+        CombatTelemetryPoller,
+        OFFSET_PGAME_MONSTERS,
+        OFFSET_PGAME_PLAYERS,
+        OFFSET_SERVER_NEXT,
+        OFFSET_STATLIST_FULL_ARR,
+        OFFSET_UNIT_DATA,
+        OFFSET_UNIT_STATS,
+        UNIT_MONSTER,
+        UNIT_PLAYER,
+    )
+    from tests.test_phase2b_hud_and_valkyrie import _setup_pgame_reader
+
+    reader, pgame_addr = _setup_pgame_reader(pid=19501)
+
+    def _pack_signed_i32(u32_val: int) -> int:
+        u = u32_val & 0xFFFFFFFF
+        return u - (1 << 32) if u >= 0x80000000 else u
+
+    def _write_unit(
+        unit_addr: int,
+        *,
+        u_type: int,
+        txt_no: int,
+        uid: int,
+        mode: int,
+        f_flags: int = 0,
+        stats: list[tuple[int, int]] | None = None,
+        next_ptr: int = 0,
+    ) -> None:
+        u_buf = bytearray(0x170)
+        struct.pack_into("<IIII", u_buf, 0x00, u_type, txt_no, uid, mode)
+        if u_type == UNIT_PLAYER:
+            pdata = unit_addr + 0x200
+            reader.write_heap(pdata, b"WinnieOff\x00" + b"\x00" * 22)
+            struct.pack_into("<Q", u_buf, OFFSET_UNIT_DATA, pdata)
+        else:
+            mdata = unit_addr + 0x200
+            md_buf = bytearray(0x30)
+            md_buf[0x1A] = f_flags
+            reader.write_heap(mdata, bytes(md_buf))
+            struct.pack_into("<Q", u_buf, OFFSET_UNIT_DATA, mdata)
+
+        if stats:
+            sl_addr = unit_addr + 0x300
+            ent_addr = unit_addr + 0x450
+            raw_ent = b"".join(struct.pack("<HHi", 0, sid, val) for sid, val in stats)
+            reader.write_heap(ent_addr, raw_ent)
+            sl_buf = bytearray(0x110)
+            struct.pack_into("<II", sl_buf, 0x08, u_type, uid)
+            struct.pack_into("<I", sl_buf, 0x1C, 0x80000000)
+            struct.pack_into("<QQQ", sl_buf, OFFSET_STATLIST_FULL_ARR, ent_addr, len(stats), len(stats))
+            reader.write_heap(sl_addr, bytes(sl_buf))
+            struct.pack_into("<Q", u_buf, OFFSET_UNIT_STATS, sl_addr)
+
+        if next_ptr:
+            struct.pack_into("<Q", u_buf, OFFSET_SERVER_NEXT, next_ptr)
+        reader.write_heap(unit_addr, bytes(u_buf))
+
+    def _set_mode(unit_addr: int, new_mode: int) -> None:
+        cur = bytearray(reader.heap[unit_addr])
+        struct.pack_into("<I", cur, 0x0C, new_mode)
+        reader.write_heap(unit_addr, bytes(cur))
+
+    # Player `WinnieOff`: Lv.94, XP = 2,350,000,000 (> INT32_MAX, negative in signed int32!), MF = 268%
+    player_addr = 0x250001000
+    lv94_exp = 2_350_000_000
+    _write_unit(
+        player_addr,
+        u_type=UNIT_PLAYER,
+        txt_no=CLASS_ID_WARLOCK,
+        uid=1,
+        mode=1,
+        stats=[(12, 94), (13, _pack_signed_i32(lv94_exp)), (80, 268)],
+    )
+
+    # Monsters in bucket chains:
+    # - Pre-existing dead corpses (`uid=10` mode=12, `uid=11` mode=0) + pre-existing dead Rogue merc (`uid=12`, txt=271, mode=12)
+    # - Alive Act 2 Merc Emilio (`uid=13`, txt=338, mode=2)
+    # - Alive Normal Fallen (`uid=20`, txt=0, mode=2, flags=0x00)
+    # - Alive Minion Carver (`uid=21`, txt=20, mode=2, flags=0x10 MONTYPE_MINION -> NOT Elite!)
+    # - Alive Champion (`uid=22`, txt=43, mode=2, flags=0x04)
+    # - Alive Unique (`uid=23`, txt=189, mode=2, flags=0x08)
+    # - Alive SuperUnique Rakanishu (`uid=24`, txt=20, mode=2, flags=0x02)
+    # - Alive Real Baal (`uid=25`, txt=544, mode=2, flags=0x08)
+    # - Dummies/Clones: `baalthrone` (`uid=26`, txt=543), `baalclone` (`uid=27`, txt=570), `compellingorb` (`uid=28`, txt=366)
+    # - Friendly Necro Revive (`uid=29`, txt=189, mode=2, Stat#172=2 at birth)
+    # - Wild Urdar later bound by Warlock (`uid=30`, txt=189, mode=2, Stat#172=0 at birth -> gains Stat#349=73 before dying)
+    specs = [
+        (0x250010000, 0, 10, 12, 0x00, None),
+        (0x250011000, 0, 11, 0, 0x08, None),
+        (0x250012000, 271, 12, 12, 0x00, None),
+        (0x250013000, 338, 13, 2, 0x00, None),
+        (0x250020000, 0, 20, 2, 0x00, None),
+        (0x250021000, 20, 21, 2, 0x10, None),
+        (0x250022000, 43, 22, 2, 0x04, None),
+        (0x250023000, 189, 23, 2, 0x08, None),
+        (0x250024000, 20, 24, 2, 0x02, None),
+        (0x250025000, 544, 25, 2, 0x08, None),
+        (0x250026000, 543, 26, 2, 0x00, None),
+        (0x250027000, 570, 27, 2, 0x00, None),
+        (0x250028000, 366, 28, 2, 0x00, None),
+        (0x250029000, 189, 29, 2, 0x00, [(172, 2)]),
+        (0x25002A000, 189, 30, 2, 0x08, [(172, 0)]),
+    ]
+
+    pgame_buf = bytearray(0x3800)
+    struct.pack_into("<Q", pgame_buf, OFFSET_PGAME_PLAYERS + (1 & 0x7F) * 8, player_addr)
+    for addr, txt_no, uid, mode, flags, st in specs:
+        _write_unit(addr, u_type=UNIT_MONSTER, txt_no=txt_no, uid=uid, mode=mode, f_flags=flags, stats=st)
+        struct.pack_into("<Q", pgame_buf, OFFSET_PGAME_MONSTERS + (uid & 0x7F) * 8, addr)
+    reader.write_heap(pgame_addr, bytes(pgame_buf))
+
+    poller = CombatTelemetryPoller()
+
+    # Sweep 1 (Cold attach mid-run): 0 fake kills, 0 fake merc RIPs, exact unsigned Lv.94 XP & 268% MF!
+    d1 = poller.poll(reader)
+    assert d1.attached is True and d1.in_game is True
+    assert d1.character_name == "WinnieOff"
+    assert d1.character_level == 94
+    assert d1.experience_u32 == 2_350_000_000
+    assert d1.magic_find_pct == 268
+    assert (d1.new_total_kills, d1.new_elite_kills, d1.new_boss_kills, d1.new_merc_deaths) == (0, 0, 0, 0)
+
+    # Sweep 2: Kill Normal (20), Minion (21), Champ (22), Unique (23), SuperUnique (24), Real Baal (25),
+    # AND kill/despawn dummies (26, 27, 28), Revive (29, even if Stat#172 cleared on death!),
+    # Bound Urdar (30, gains Stat#349=73 from Bind Demon then dies), AND Emilio (13) dies (`mode=0`)!
+    for addr in (
+        0x250020000,
+        0x250021000,
+        0x250022000,
+        0x250023000,
+        0x250024000,
+        0x250025000,
+        0x250026000,
+        0x250027000,
+        0x250028000,
+    ):
+        _set_mode(addr, 12)
+    # Revive loses Stat#172 on corpse frame — still remembered from `_friendly_spawn_uids`!
+    _write_unit(0x250029000, u_type=UNIT_MONSTER, txt_no=189, uid=29, mode=12, f_flags=0x00, stats=[(172, 0)])
+    # Wild Urdar was bound (`Stat#349=73`) before being unsummoned/killed
+    _write_unit(0x25002A000, u_type=UNIT_MONSTER, txt_no=189, uid=30, mode=12, f_flags=0x08, stats=[(349, 73)])
+    # Emilio transitions to `mode=0` (dying)
+    _set_mode(0x250013000, 0)
+
+    d2 = poller.poll(reader)
+    # Expected kills: 1 Normal + 1 Minion + 3 Elites (Champ/Unique/SuperUnique) + 1 Boss (Baal) = 6 total!
+    assert d2.new_total_kills == 6
+    assert d2.new_elite_kills == 3
+    assert d2.new_boss_kills == 1
+    assert d2.new_merc_deaths == 1
+
+    # Sweep 3: Emilio settles into `mode=12` corpse; Shaman resurrects Fallen (`uid=20 -> mode=2`) -> 0 extra!
+    _set_mode(0x250013000, 12)
+    _set_mode(0x250020000, 2)
+    d3 = poller.poll(reader)
+    assert (d3.new_total_kills, d3.new_merc_deaths) == (0, 0)
+
+    # Sweep 4: Resurrected Fallen dies again (`mode=12` -> 0 extra kills!), Emilio resurrected in town (`mode=2`)
+    _set_mode(0x250020000, 12)
+    _set_mode(0x250013000, 2)
+    d4 = poller.poll(reader)
+    assert (d4.new_total_kills, d4.new_merc_deaths) == (0, 0)
+
+    # Sweep 5: Emilio dies a SECOND time (`mode=12`) -> counts RIP #2!
+    _set_mode(0x250013000, 12)
+    d5 = poller.poll(reader)
+    assert d5.new_merc_deaths == 1
+
+
+def test_phase1a_sqlite_migration_per_char_xp_isolation_eta_and_trilingual_combat_card(
+    tmp_path: Path,
+) -> None:
+    """Verify seamless Phase 1A `stats.db` upgrade, multi-character XP baseline isolation, ETA, Lv.99, and death XP."""
+    db_file = tmp_path / "legacy_phase1a.db"
+
+    # 1. Seed a genuine Phase 1A SQLite database (WITHOUT the 5 new Phase 1B `runs` columns!)
+    raw_conn = sqlite3.connect(str(db_file))
+    try:
+        raw_conn.executescript(
+            """
+            CREATE TABLE sessions (
+                session_uuid TEXT PRIMARY KEY,
+                started_at REAL NOT NULL,
+                ended_at REAL,
+                completed_runs INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE TABLE runs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                session_uuid TEXT NOT NULL,
+                run_index INTEGER NOT NULL,
+                character_name TEXT NOT NULL DEFAULT '',
+                area_name TEXT NOT NULL DEFAULT '',
+                started_at REAL NOT NULL,
+                ended_at REAL,
+                duration_sec REAL NOT NULL DEFAULT 0.0
+            );
+            INSERT INTO sessions VALUES ('oldphase1asess00', 1700000000.0, 1700000600.0, 1);
+            INSERT INTO runs(session_uuid, run_index, character_name, area_name, started_at, ended_at, duration_sec)
+            VALUES ('oldphase1asess00', 1, 'WillemDafoeBow', 'The Pit', 1700000000.0, 1700000600.0, 600.0);
+            """
+        )
+        raw_conn.commit()
+    finally:
+        raw_conn.close()
+
+    # 2. Open `SessionStatsTracker` on the Phase 1A DB -> must migrate `runs` in-place preserving old row!
+    tracker = SessionStatsTracker(db_path=db_file, now_mono=100.0, now_epoch=1_798_200_100.0)
+
+    # Battle.net / pure-screenshot baseline: `combat_telemetry_active` MUST be False (no Combat block rendered!)
+    bnet_snap = tracker.snapshot(now_mono=105.0)
+    assert bnet_snap.combat_telemetry_active is False
+    bnet_card = format_session_report_card(bnet_snap, "zh-CN")
+    assert "击杀效率" not in bnet_card.html_body
+
+    # 3. Run #1: `WillemDafoeBow` (`Lv.88`, `1,380,000,000 -> 1,395,000,000` XP = `+15,000,000` in 600s = `9,000万/h`)
+    tracker.observe_combat_telemetry(
+        in_game=True,
+        character_name="WillemDafoeBow",
+        session_token=0x1111,
+        character_level=88,
+        experience_u32=1_380_000_000,
+        magic_find_pct=215,
+        now_mono=200.0,
+        now_epoch=1_798_200_200.0,
+    )
+    tracker.observe_combat_telemetry(
+        in_game=True,
+        character_name="WillemDafoeBow",
+        session_token=0x1111,
+        character_level=88,
+        experience_u32=1_395_000_000,
+        magic_find_pct=215,
+        new_total_kills=240,
+        new_elite_kills=18,
+        new_boss_kills=1,
+        new_merc_deaths=1,
+        now_mono=800.0,
+        now_epoch=1_798_200_800.0,
+    )
+    tracker.observe_game_state(in_game=False, now_mono=800.0, now_epoch=1_798_200_800.0)
+
+    # 4. Run #2: Switch to `WinnieOff` (`Lv.94`, `2,286,478,756` floor -> starts at `2,350,000,000`, gains `+30,000,000`
+    #    to `2,380,000,000` in 1200s = `9,000万/h`, `MF 312%`).
+    #    MUST NOT create a fake `+955,000,000` XP jump from `1.395B -> 2.350B`!
+    tracker.observe_combat_telemetry(
+        in_game=True,
+        character_name="WinnieOff",
+        session_token=0x2222,
+        character_level=94,
+        experience_u32=2_350_000_000,
+        magic_find_pct=312,
+        now_mono=810.0,
+        now_epoch=1_798_200_810.0,
+    )
+    tracker.observe_combat_telemetry(
+        in_game=True,
+        character_name="WinnieOff",
+        session_token=0x2222,
+        character_level=94,
+        experience_u32=2_380_000_000,
+        magic_find_pct=312,
+        new_total_kills=360,
+        new_elite_kills=24,
+        new_boss_kills=2,
+        new_merc_deaths=1,
+        now_mono=2010.0,
+        now_epoch=1_798_202_010.0,
+    )
+
+    snap = tracker.snapshot(now_mono=2010.0)
+    assert snap.combat_telemetry_active is True
+    assert snap.character_name == "WinnieOff"
+    assert snap.character_level == 94
+    assert snap.magic_find_pct == 312
+    assert snap.total_kills == 600
+    assert snap.elite_kills == 42
+    assert snap.boss_kills == 3
+    assert snap.current_run_kills == 360
+    assert snap.merc_deaths == 2
+    assert snap.current_run_merc_deaths == 1
+    assert abs(snap.kills_per_min - 20.0) < 0.01  # 600 kills / 30.0 in-game mins = 20.0/min
+    assert snap.char_net_exp == 30_000_000        # Isolated to WinnieOff!
+    assert snap.session_net_exp == 45_000_000     # 15M Bowazon + 30M Warlock
+    assert abs(snap.exp_per_hour - 90_000_000.0) < 1.0  # 30M in 1200s (1/3 hr) = 90M/hr!
+    # Lv.95 threshold = 2,492,671,933 -> remaining = 112,671,933 @ 90M/hr = ~4506.87s (~1h 15m)
+    assert 4500.0 <= snap.eta_next_level_sec <= 4515.0
+
+    # Render tri-language HTML cards (`zh-CN`, `zh-TW`, `en`)
+    c_cn = format_session_report_card(snap, "zh-CN")
+    assert "WinnieOff Lv.94 (本晚2角色)" in c_cn.title
+    assert "🍀 MF:" in c_cn.html_body and "312%" in c_cn.html_body
+    assert "600 怪" in c_cn.html_body and "20.0/分" in c_cn.html_body and "本把 360" in c_cn.html_body
+    assert "👑精英 42" in c_cn.html_body and "💀首领 3" in c_cn.html_body
+    assert "+3,000.0万" in c_cn.html_body and "9,000.0万/h" in c_cn.html_body
+    assert "预计 1h 15m 升 Lv.95" in c_cn.html_body
+    assert "因公殉职 2 次 (本把 1 次)" in c_cn.html_body
+
+    c_tw = format_session_report_card(snap, "zh-TW")
+    assert "擊殺效率" in c_tw.html_body and "💀首領 3" in c_tw.html_body
+    assert "+3,000.0萬" in c_tw.html_body and "預計 1h 15m 升 Lv.95" in c_tw.html_body
+    assert "因公殉職 2 次" in c_tw.html_body
+
+    c_en = format_session_report_card(snap, "en")
+    assert "WinnieOff Lv.94 (2 chars)" in c_en.title
+    assert "20.0/min" in c_en.html_body and "👑Elite 42" in c_en.html_body and "💀Boss 3" in c_en.html_body
+    assert "+30.00M" in c_en.html_body and "90.00M/h" in c_en.html_body
+    assert "ETA 1h 15m -&gt; Lv.95" in c_en.html_body
+    assert "2 RIP(s) (1 this run)" in c_en.html_body
+
+    # 5. Edge states: death XP penalty (`char_net_exp < 0`) and `Lv.99` Max Level cap
+    tracker.observe_combat_telemetry(
+        in_game=True,
+        character_name="WinnieOff",
+        session_token=0x2222,
+        character_level=94,
+        experience_u32=2_340_000_000,  # Lost 10M below session baseline after Hell death
+        magic_find_pct=0,
+        now_mono=2020.0,
+        now_epoch=1_798_202_020.0,
+    )
+    death_card = format_session_report_card(tracker.snapshot(now_mono=2020.0), "zh-CN")
+    assert "跑尸追回中" in death_card.html_body
+
+    tracker.observe_combat_telemetry(
+        in_game=True,
+        character_name="MaxHero",
+        session_token=0x3333,
+        character_level=99,
+        experience_u32=3_520_485_254,
+        magic_find_pct=400,
+        now_mono=2030.0,
+        now_epoch=1_798_202_030.0,
+    )
+    lv99_card = format_session_report_card(tracker.snapshot(now_mono=2040.0), "zh-CN")
+    assert "Lv.99 (100.0% · 满级封顶)" in lv99_card.html_body
+
+    tracker.close(now_mono=2050.0, now_epoch=1_798_202_050.0)
+
+    # 6. Verify SQLite preserved the legacy Phase 1A row AND wrote full Phase 1B combat metrics on new runs!
+    verify_conn = sqlite3.connect(str(db_file))
+    try:
+        rows = verify_conn.execute(
+            "SELECT character_name, kills_total, kills_elite, kills_boss, exp_gained, merc_deaths "
+            "FROM runs ORDER BY id"
+        ).fetchall()
+        assert rows[0] == ("WillemDafoeBow", 0, 0, 0, 0, 0)  # Legacy Phase 1A row intact!
+        assert rows[1] == ("WillemDafoeBow", 240, 18, 1, 15_000_000, 1)
+        assert rows[2] == ("WinnieOff", 360, 24, 2, -10_000_000, 1)
+    finally:
+        verify_conn.close()
