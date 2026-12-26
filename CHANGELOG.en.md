@@ -6,6 +6,22 @@ This project adheres to Semantic Versioning.
 
 ---
 
+## [v1.6.0] - 2026-12-27 — Town-Time Exclusion (Pure Field Combat Pace), Live `LevelId` Area & Drop Provenance Tracking, and Base-Item Dedup Hardening
+
+### ✨ Added & Improved
+- **Offline SSF Exclusive: Automatic Town-Time Pause & Self-Verifying `1..137` `LevelId` Area Tracking (`src/memory_probe.py`, `src/d2r_monster_dict.py`, `src/session_stats.py`, `src/tray_app.py`)**:
+  - **Double-Reciprocal 64-Bit Pointer Verification**: Resolves the active player's live `dwLevelNo` via `UnitAny -> pPath -> pRoom1 <-> pRoom2 <-> pLevel -> dwLevelNo` with sibling-level distinctness checks (locking into a **4-RPM** per-process cached fast path and retaining last valid map across 1-frame `pRoom1 == 0` portal transitions). Embeds official D2R `3.4.29496.0` `levels.txt` tri-language names for all **137** areas (including `39 The Secret Cow Level`, `136 Uber Tristram`, and `137 Colossal Summit`), distinguishing the 5 Act Towns (`1 Rogue Encampment`, `40 Lut Gholein`, `75 Kurast Docktown`, `103 The Pandemonium Fortress`, `109 Harrogath`) from combat fields (also logged in `memory_probe.log`).
+  - **Town-Excluded Pure Combat Efficiency Clock**: Splits in-game duration into **`⚔️ Field`** (pure combat time) and **`🏠 Town`** (paused town time, e.g., `(🏠Rogue Encampment·Paused 36:18)`). All efficiency denominators—**`XP/hour`**, **`Next-Level ETA`**, **`Kills/min`**, and **`Average Field Run Time`**—now use **pure town-excluded field combat seconds** so stashing loot, identifying with Cain, or gambling circlets at Gheed for 30 minutes never dilutes your true farming pace (pure-town `0s` field mule logins are also excluded from average run times).
+  - **Combat-Zone Loot Provenance (Including Post-Boss `Save & Exit -> Cain ID in Next Game`)**: Appraising loot in the field, after portaling to town, or right at Cain in town after clicking `Save & Exit -> New Game` following a Mephisto/Diablo kill automatically attributes the drop to the actual combat zone farmed by that character (e.g., `[GG KEEP · Score 84 · Run #10 · WinnieOff · The Chaos Sanctuary]`, dynamically localized across `en` / `zh-CN` / `zh-TW` without bleeding across hero switches). `stats.db` seamlessly auto-migrates to persist `runs(primary_level_id, combat_sec, town_sec)` and `appraisals(level_id)`.
+
+### 🐛 Bug Fixes & Polish
+- **Multiset-Aware Base-Item Fingerprint Dedup & Horadric Cube Socket Guard (`src/session_stats.py`, `src/gemini_judge.py`)**:
+  - Canonicalizes `ethereal -> eth`, damage ranges, and socket suffixes in `tooltip_fingerprint` and adds same-run/short-window **multiset (`Counter`) containment matching** so re-appraising an unrolled white/ethereal base (even if AI omits durability or ilvl on the second press) counts once, while strictly checking **socket signatures and explicit title roll tags** so Horadric-Cubed bases (`0os -> 4os Ethereal Giant Thresher`) and distinct-roll Uniques sharing identical defense (`27%` vs `39% MF` Chance Guards) always register as fresh drops.
+- **5h+ Marathon Single-Line Layout Calibration & Zero-Slow-Poll Map Creation (`src/overlay_window.py`, `src/session_stats.py`, `src/memory_probe.py`)**:
+  - Calibrated the Stats Report card minimum width to `520px` against real `1920x1080` Windows `Microsoft YaHei UI` pixel spans, compacted single-digit hours, and bound `🍀 MF XXX%` and run units with non-breaking `&nbsp;` spaces to prevent orphan wraps after `1h+` town time or double-digit runs; skipped redundant `544`-offset sweeps on new-map first frames once a process's live `pGame` is verified (`0` `[AmmoSlowPoll]` warnings across 5+ hour marathons).
+
+---
+
 ## [v1.5.0] - 2026-12-25 — `F11` / Gamepad `Select+R3` Session Battle & Loot Report, Deduplicated SQLite Ledger & Live Combat Efficiency Telemetry
 
 ### ✨ Added & Improved
