@@ -1273,9 +1273,10 @@ def test_phase2a_5h_marathon_base_item_dedup_post_exit_cain_id_and_single_line_l
        `第 10 把进行中 (🏠流亡者营地·停表 36:18) · 已完 9 把 (均刷 25:04)`): fits within the 500px stats card
        (`464px` inner label width) with zero orphan wraps!
     """
-    from PySide6.QtCore import Qt
-    from PySide6.QtWidgets import QLabel
-    from src.overlay_window import FONT_FAMILY_CSS
+    from dataclasses import replace
+    import html as html_mod
+    import re
+    from src.overlay_window import ClownRadarOverlay
 
     _ensure_qapp()
     db_file = tmp_path / "marathon_polish.db"
@@ -1463,9 +1464,10 @@ def test_phase2a_5h_marathon_base_item_dedup_post_exit_cain_id_and_single_line_l
     finally:
         conn.close()
 
-    # 3. Verify 5h18m marathon Section 1 single-line pixel widths inside 500px Stats Card (`inner_text_w = 464px`)
-    from dataclasses import replace
-
+    # 3. Verify 5h18m marathon Section 1 compact single-line contract & 520px Stats Card geometry
+    #    (Avoid `QLabel.sizeHint().width()` pixel assertions under `QT_QPA_PLATFORM=offscreen`: on headless
+    #     Windows Server CI, Qt's `qoffscreen` FreeType backend loads no DirectWrite system CJK fonts and
+    #     reports ~24px fallback glyph boxes -> 741px!)
     marathon_snap = replace(
         s_tal,
         session_elapsed_sec=5 * 3600 + 18 * 60 + 27,
@@ -1484,17 +1486,35 @@ def test_phase2a_5h_marathon_base_item_dedup_post_exit_cain_id_and_single_line_l
     )
     rendered = format_session_report_card(marathon_snap, "zh-CN")
     sec1_inner = rendered.html_body.split("</div>", 1)[0].split(">", 1)[1]
+    assert sec1_inner.count("<br/>") == 1
     line1_html, line2_html = sec1_inner.split("<br/>", 1)
 
-    probe_lbl = QLabel()
-    probe_lbl.setWordWrap(False)
-    probe_lbl.setTextFormat(Qt.TextFormat.RichText)
-    probe_lbl.setStyleSheet(f"color: #DDD5C7; font-family: {FONT_FAMILY_CSS}; font-size: 12.5px;")
-    inner_card_text_w = 512 - 36  # 476px
+    # Compact H:MM:SS (no leading zero on single-digit hours) + atomic non-breaking `🍀&nbsp;MF ... 292%`
+    assert "5:18:27" in line1_html and "05:18:27" not in line1_html
+    assert "3:56:57" in line1_html and "03:56:57" not in line1_html
+    assert "1:20:48" in line1_html
+    assert (
+        '🍀&nbsp;MF</span>&nbsp;<span style="color:#FFE066; font-weight:700;">292%</span>'
+        in line1_html
+    )
+    # Compact town pause badge + atomic non-breaking run summary
+    assert "🔄 速刷:" in line2_html
+    assert f"第 10 把进行中 (🏠流亡者营地·停表 36:18) · 已完9把 (均\u00a025:04)" in html_mod.unescape(line2_html)
 
-    probe_lbl.setText(line1_html)
-    w_line1 = probe_lbl.sizeHint().width()
-    probe_lbl.setText(line2_html)
-    w_line2 = probe_lbl.sizeHint().width()
-    assert w_line1 <= inner_card_text_w, f"Section 1 timer+MF row too wide ({w_line1}px > {inner_card_text_w}px)"
-    assert w_line2 <= inner_card_text_w, f"Section 1 quick-run row too wide ({w_line2}px > {inner_card_text_w}px)"
+    plain_line1 = html_mod.unescape(re.sub(r"<[^>]+>", "", line1_html))
+    plain_line2 = html_mod.unescape(re.sub(r"<[^>]+>", "", line2_html))
+    assert len(plain_line1) <= 62, f"Timer+MF plain text too long ({len(plain_line1)}): {plain_line1!r}"
+    assert len(plain_line2) <= 52, f"Quick-run plain text too long ({len(plain_line2)}): {plain_line2!r}"
+
+    overlay = ClownRadarOverlay(overlay_width=440)
+    try:
+        overlay.show_stats_report(
+            title=rendered.title,
+            one_liner=rendered.one_liner,
+            html_body=rendered.html_body,
+            has_jackpot=rendered.has_jackpot,
+        )
+        assert overlay.width() == 520
+        assert overlay._bullets_label.width() == 520 - 36
+    finally:
+        overlay.dismiss_immediately()
