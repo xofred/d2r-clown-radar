@@ -11,6 +11,7 @@ Designed for dual-mode operation:
 
 from __future__ import annotations
 
+from collections import Counter
 from dataclasses import dataclass, field
 import html
 import logging
@@ -33,6 +34,7 @@ logger = logging.getLogger(__name__)
 
 MIN_VALID_RUN_SECONDS = 2.0
 FALLBACK_DEDUP_WINDOW_SECONDS = 120.0
+FUZZY_FINGERPRINT_WINDOW_SECONDS = 600.0
 
 VERDICT_TIER_RANK: dict[str, int] = {
     "UPGRADE": 3,
@@ -141,11 +143,83 @@ def canonicalize_fingerprint(raw_fp: str) -> str:
     # Collapse whitespace and standardize separators
     cleaned = re.sub(r"\s+", "", cleaned)
     cleaned = cleaned.replace("；", "|").replace(";", "|").replace(",", "|")
+
+    norm_tokens: list[str] = []
+    for raw_tok in cleaned.split("|"):
+        tok = raw_tok.strip("_ ")
+        if not tok:
+            continue
+        # Collapse `28/28` identical current/max durability into `28`
+        m_same_frac = re.fullmatch(r"(\d+)/\1", tok)
+        if m_same_frac:
+            norm_tokens.append(m_same_frac.group(1))
+            continue
+        # Split unsigned `60-171` damage ranges into `60`, `171` (preserving negative rolls like `-20`)
+        m_range = re.fullmatch(r"(\d+)-(\d+)", tok)
+        if m_range:
+            norm_tokens.append(m_range.group(1))
+            norm_tokens.append(m_range.group(2))
+            continue
+        if tok == "ethereal":
+            norm_tokens.append("eth")
+            continue
+        if tok == "sup":
+            norm_tokens.append("superior")
+            continue
+        if tok in {"0os", "0s", "0sock", "0socket", "0sockets", "unsocketed", "nosockets"}:
+            continue
+        m_sock = re.fullmatch(r"([1-6])(?:os|s|sock|socket|sockets)", tok)
+        if m_sock:
+            norm_tokens.append(m_sock.group(1))
+            continue
+        norm_tokens.append(tok)
+
+    rejoined = "|".join(norm_tokens)
     # Must carry at least 3 meaningful chars to avoid trivial collisions like `"|"`
-    alnum = re.sub(r"[^0-9a-z\u4e00-\u9fff]+", "", cleaned)
+    alnum = re.sub(r"[^0-9a-z\u4e00-\u9fff]+", "", rejoined)
     if len(alnum) < 3:
         return ""
-    return cleaned[:180]
+    return rejoined[:180]
+
+
+def extract_socket_signature(item_name: str) -> str:
+    """Extract explicit socket count tag (`'0os'`..`'6os'` or `''`) from `item_name`."""
+    low = (item_name or "").strip().lower()
+    if not low:
+        return ""
+    if any(tag in low for tag in ("0孔", "无孔", "無孔", "unsocketed")) or re.search(
+        r"\b0\s*(?:os|sock|socket|sockets)\b", low
+    ):
+        return "0os"
+    m_cjk = re.search(r"([1-6])\s*孔", low)
+    if m_cjk:
+        return f"{m_cjk.group(1)}os"
+    m_en = re.search(r"\b([1-6])\s*(?:os|sock|socket|sockets)\b", low)
+    if m_en:
+        return f"{m_en.group(1)}os"
+    return ""
+
+
+def extract_title_roll_tags(item_name: str) -> frozenset[str]:
+    """Extract explicit roll qualifiers (`'27%'`, `'+3'`, `'7/7'`) printed in `item_name`."""
+    low = (item_name or "").strip().lower()
+    if not low:
+        return frozenset()
+    tags: set[str] = set()
+    for m in re.finditer(r"[+\-]\d+%?|\d+%|\b\d+/\d+\b", low):
+        tags.add(m.group(0))
+    return frozenset(tags)
+
+
+def split_fingerprint_head_and_tokens(canon_fp: str) -> tuple[str, Counter[str]]:
+    """Split canonical fingerprint into `(head_item_key, attribute_token_multiset)`."""
+    parts = [p for p in canon_fp.split("|") if p]
+    if not parts:
+        return "", Counter()
+    head = parts[0]
+    if re.fullmatch(r"[+\-]?\d+", head):
+        return "", Counter(parts)
+    return head, Counter(parts[1:])
 
 
 def canonicalize_item_name(item_name: str) -> str:
@@ -273,6 +347,17 @@ class _ActiveRunState:
     merc_deaths: int = 0
     start_exp_u32: int | None = None
     latest_exp_u32: int | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class _SeenFingerprintEntry:
+    canon_fp: str
+    head_key: str
+    attr_tokens: Counter[str]
+    socket_sig: str
+    title_rolls: frozenset[str]
+    run_seq_id: int
+    seen_mono: float
 
 
 @dataclass(slots=True)
@@ -559,6 +644,7 @@ class SessionStatsTracker:
         self._characters_seen: list[str] = []
         self._last_combat_area: str = ""
         self._last_combat_level_id: int = 0
+        self._last_combat_char: str = ""
 
         self._active_run: _ActiveRunState | None = None
         self._completed_runs: int = 0
@@ -580,6 +666,7 @@ class SessionStatsTracker:
             "CLOWN": 0,
         }
         self._seen_fingerprints: set[str] = set()
+        self._seen_fp_entries: list[_SeenFingerprintEntry] = []
         # (run_sequence_id, canonical_name) -> last_seen_mono
         self._recent_name_seen_at: dict[tuple[int, str], float] = {}
         self._best_drop: BestDropRecord | None = None
@@ -615,6 +702,7 @@ class SessionStatsTracker:
             prev_char = self._character_name
             prev_area = self._last_combat_area
             prev_combat_lvl_id = self._last_combat_level_id
+            prev_combat_char = self._last_combat_char
             prev_mem_active = self._memory_tracking_active
             prev_area_tracking = self._area_tracking_active
             prev_combat_active = self._combat_telemetry_active
@@ -637,6 +725,7 @@ class SessionStatsTracker:
             self._characters_seen = [prev_char] if prev_char else []
             self._last_combat_area = prev_area if (was_in_game and not prev_in_town) else ""
             self._last_combat_level_id = prev_combat_lvl_id if (was_in_game and not prev_in_town) else 0
+            self._last_combat_char = prev_combat_char if (was_in_game and not prev_in_town) else ""
 
             self._completed_runs = 0
             self._completed_runs_sec = 0.0
@@ -673,6 +762,7 @@ class SessionStatsTracker:
             for k in self._verdict_counts:
                 self._verdict_counts[k] = 0
             self._seen_fingerprints.clear()
+            self._seen_fp_entries.clear()
             self._recent_name_seen_at.clear()
             self._best_drop = None
             self._best_rank_tuple = (-1, -1, -1)
@@ -768,6 +858,9 @@ class SessionStatsTracker:
                 run.current_area_name = resolved_name
 
         if not new_in_town:
+            c_owner = run.character_name or self._character_name
+            if c_owner:
+                self._last_combat_char = c_owner
             if level_id > 0:
                 self._last_combat_level_id = level_id
                 run.primary_combat_level_id = level_id
@@ -786,6 +879,8 @@ class SessionStatsTracker:
         if run.area_name_combat_sec:
             best_nm = max(run.area_name_combat_sec, key=lambda k: run.area_name_combat_sec[k])
             return 0, best_nm
+        if run.area_known and run.combat_sec <= 0.0:
+            return 0, ""
         return 0, (run.area_name or fallback_area)
 
     def _finalize_active_run_locked(self, mono: float, epoch: float) -> None:
@@ -1013,6 +1108,56 @@ class SessionStatsTracker:
             self._active_run.kills_boss += db
             self._active_run.merc_deaths += dm
 
+    def _is_near_duplicate_fingerprint_locked(
+        self,
+        *,
+        head_key: str,
+        attr_tokens: Counter[str],
+        socket_sig: str,
+        title_rolls: frozenset[str],
+        mono: float,
+    ) -> bool:
+        """Detect AI fingerprint drift on the same item (e.g. omitted durability `28` on re-appraisal)
+        without ever merging distinct-roll items (`18%` vs `30%` Nagelring, `27%` vs `39%` Chance Guards,
+        or `0os` pre-cube vs `4os` post-cube bases).
+        """
+        if not head_key:
+            return False
+        len_a = sum(attr_tokens.values())
+        if len_a < 4:
+            return False
+
+        for prev in reversed(self._seen_fp_entries):
+            if prev.head_key != head_key:
+                continue
+            same_run = prev.run_seq_id == self._run_sequence_id
+            if not same_run and abs(mono - prev.seen_mono) > FUZZY_FINGERPRINT_WINDOW_SECONDS:
+                continue
+            if socket_sig and prev.socket_sig and socket_sig != prev.socket_sig:
+                continue
+            if title_rolls and prev.title_rolls and title_rolls != prev.title_rolls:
+                continue
+
+            len_b = sum(prev.attr_tokens.values())
+            if len_b < 4:
+                continue
+            min_len = min(len_a, len_b)
+            max_len = max(len_a, len_b)
+            inter_len = sum((attr_tokens & prev.attr_tokens).values())
+
+            # Case 1: 100% multiset subset with <=2 extra boilerplate tokens (durability / ilvl)
+            if inter_len == min_len and (max_len - min_len) <= 2:
+                return True
+            # Case 2: >=6 tokens where at most 1 boilerplate token was swapped (e.g. durability vs ilvl)
+            if (
+                min_len >= 6
+                and inter_len >= (min_len - 1)
+                and (max_len - min_len) <= 1
+                and (inter_len / max_len) >= 0.75
+            ):
+                return True
+        return False
+
     def record_appraisal(
         self,
         *,
@@ -1049,15 +1194,35 @@ class SessionStatsTracker:
             score = clamp_loot_score(loot_score, norm_verdict)
             canon_fp = canonicalize_fingerprint(tooltip_fingerprint)
             canon_name = canonicalize_item_name(clean_name)
+            socket_sig = extract_socket_signature(clean_name)
+            title_rolls = extract_title_roll_tags(clean_name)
             cur_run_num = self._completed_runs + (1 if self._active_run is not None else 0)
             name_bucket = (self._run_sequence_id, canon_name)
 
             is_dup = False
             if canon_fp:
-                if canon_fp in self._seen_fingerprints:
+                head_key, attr_tokens = split_fingerprint_head_and_tokens(canon_fp)
+                if canon_fp in self._seen_fingerprints or self._is_near_duplicate_fingerprint_locked(
+                    head_key=head_key,
+                    attr_tokens=attr_tokens,
+                    socket_sig=socket_sig,
+                    title_rolls=title_rolls,
+                    mono=mono,
+                ):
                     is_dup = True
                 else:
                     self._seen_fingerprints.add(canon_fp)
+                    self._seen_fp_entries.append(
+                        _SeenFingerprintEntry(
+                            canon_fp=canon_fp,
+                            head_key=head_key,
+                            attr_tokens=attr_tokens,
+                            socket_sig=socket_sig,
+                            title_rolls=title_rolls,
+                            run_seq_id=self._run_sequence_id,
+                            seen_mono=mono,
+                        )
+                    )
                     if canon_name:
                         self._recent_name_seen_at[name_bucket] = mono
             elif canon_name:
@@ -1071,21 +1236,32 @@ class SessionStatsTracker:
                 if (self._active_run is not None and self._active_run.character_name)
                 else self._character_name
             )
-            if self._active_run is not None:
-                if self._active_run.primary_combat_level_id > 0:
-                    attr_lvl_id = self._active_run.primary_combat_level_id
-                elif self._active_run.area_known and self._active_run.currently_in_town and not self._active_run.area_name:
-                    # Pure-town session (e.g. entered a fresh game solely to gamble at Gheed without stepping into field)
-                    attr_lvl_id = self._active_run.current_level_id
-                else:
-                    attr_lvl_id = self._last_combat_level_id
-            else:
+            same_combat_char = (
+                not attr_char
+                or not self._last_combat_char
+                or attr_char == self._last_combat_char
+            )
+            if self._active_run is not None and self._active_run.primary_combat_level_id > 0:
+                attr_lvl_id = self._active_run.primary_combat_level_id
+            elif self._last_combat_level_id > 0 and same_combat_char:
+                # Covers post-boss `Save & Exit -> New Game -> ID with Cain in town` before next field entry!
                 attr_lvl_id = self._last_combat_level_id
+            elif (
+                self._active_run is not None
+                and self._active_run.area_known
+                and self._active_run.currently_in_town
+            ):
+                # Pure-town session where this character has not visited any combat field yet
+                attr_lvl_id = self._active_run.current_level_id
+            else:
+                attr_lvl_id = self._last_combat_level_id if same_combat_char else 0
 
             if attr_lvl_id > 0:
                 attr_area = get_level_name_i18n(attr_lvl_id, "zh-CN")
             elif self._active_run is not None and self._active_run.area_name:
                 attr_area = self._active_run.area_name
+            elif self._last_combat_area and same_combat_char:
+                attr_area = self._last_combat_area
             elif (
                 self._active_run is not None
                 and self._active_run.area_known
@@ -1094,7 +1270,7 @@ class SessionStatsTracker:
             ):
                 attr_area = self._active_run.current_area_name
             else:
-                attr_area = self._last_combat_area
+                attr_area = ""
 
             if self._store is not None:
                 self._store.insert_appraisal(
@@ -1335,11 +1511,19 @@ def _lang_idx(lang: str) -> int:
 
 
 def format_duration_hms(seconds: float) -> str:
-    """Format seconds into `HH:MM:SS` (or `MM:SS` when `< 3600s` and compact requested)."""
+    """Format seconds into `HH:MM:SS`."""
     total = max(0, int(seconds))
     hrs, rem = divmod(total, 3600)
     mins, secs = divmod(rem, 60)
     return f"{hrs:02d}:{mins:02d}:{secs:02d}"
+
+
+def format_duration_hms_compact(seconds: float) -> str:
+    """Format seconds into `H:MM:SS` (drops leading zero on single-digit hours to keep 4-column rows compact)."""
+    total = max(0, int(seconds))
+    hrs, rem = divmod(total, 3600)
+    mins, secs = divmod(rem, 60)
+    return f"{hrs}:{mins:02d}:{secs:02d}"
 
 
 def format_duration_ms_short(seconds: float) -> str:
@@ -1461,22 +1645,29 @@ def format_session_report_card(
     if has_runs:
         mf_inline_html = ""
         if snap.combat_telemetry_active and snap.character_level > 0:
-            mf_lbl = "MF" if snap.area_tracking_active else "MF:"
-            mf_inline_html = (
-                f'&nbsp;<span style="color:#6E6559;">|</span>&nbsp;'
-                f'<span style="color:#A89B87; font-weight:600;">🍀 {mf_lbl}</span> '
-                f'<span style="color:#FFE066; font-weight:700;">{snap.magic_find_pct}%</span>'
-            )
+            if snap.area_tracking_active:
+                mf_inline_html = (
+                    f'&nbsp;<span style="color:#6E6559;">|</span>&nbsp;'
+                    f'<span style="color:#A89B87; font-weight:600;">🍀&nbsp;MF</span>&nbsp;'
+                    f'<span style="color:#FFE066; font-weight:700;">{snap.magic_find_pct}%</span>'
+                )
+            else:
+                mf_inline_html = (
+                    f'&nbsp;<span style="color:#6E6559;">|</span>&nbsp;'
+                    f'<span style="color:#A89B87; font-weight:600;">🍀 MF:</span>&nbsp;'
+                    f'<span style="color:#FFE066; font-weight:700;">{snap.magic_find_pct}%</span>'
+                )
 
         if snap.area_tracking_active:
             lbl_tot_short = ("总计", "總計", "Total")[li]
             lbl_field = ("野外", "野外", "Field")[li]
             lbl_town = ("城镇", "城鎮", "Town")[li]
-            field_str = format_duration_hms(snap.combat_field_total_sec)
+            tot_compact_str = format_duration_hms_compact(snap.session_elapsed_sec)
+            field_str = format_duration_hms_compact(snap.combat_field_total_sec)
             town_str = format_duration_ms_short(snap.town_total_sec)
             time_line = (
                 f'<span style="color:#A89B87; font-weight:600;">⏱️ {lbl_tot_short}:</span> '
-                f'<span style="color:#F5EBD6; font-weight:700;">{total_time_str}</span>'
+                f'<span style="color:#F5EBD6; font-weight:700;">{tot_compact_str}</span>'
                 f'&nbsp;<span style="color:#6E6559;">|</span>&nbsp;'
                 f'<span style="color:#A89B87; font-weight:600;">⚔️ {lbl_field}:</span> '
                 f'<span style="color:#72F29C; font-weight:700;">{field_str}</span>'
@@ -1496,29 +1687,29 @@ def format_session_report_card(
                 if snap.currently_in_town:
                     area_badge = (
                         (
-                            f"🏠{cur_area_disp}·停表 | 野外 {cur_field_s}",
-                            f"🏠{cur_area_disp}·停錶 | 野外 {cur_field_s}",
-                            f"🏠{cur_area_disp}·Paused | Field {cur_field_s}",
+                            f"🏠{cur_area_disp}·停表 {cur_field_s}",
+                            f"🏠{cur_area_disp}·停錶 {cur_field_s}",
+                            f"🏠{cur_area_disp}·Paused {cur_field_s}",
                         )[li]
                         if cur_area_disp
                         else (
-                            f"🏠城镇停表 | 野外 {cur_field_s}",
-                            f"🏠城鎮停錶 | 野外 {cur_field_s}",
-                            f"🏠Town Paused | Field {cur_field_s}",
+                            f"🏠城镇停表 {cur_field_s}",
+                            f"🏠城鎮停錶 {cur_field_s}",
+                            f"🏠Town Paused {cur_field_s}",
                         )[li]
                     )
                 else:
                     area_badge = f"{cur_area_disp} {cur_field_s}".strip() if cur_area_disp else cur_field_s
                 run_txt = (
-                    f"第 {snap.run_number} 把进行中 ({area_badge}) · 已完 {snap.completed_runs} 把 (均刷 {avg_field_s})",
-                    f"第 {snap.run_number} 把進行中 ({area_badge}) · 已完 {snap.completed_runs} 把 (均刷 {avg_field_s})",
-                    f"Run #{snap.run_number} live ({area_badge}) · {snap.completed_runs} done (avg {avg_field_s})",
+                    f"第 {snap.run_number} 把进行中 ({area_badge}) · 已完{snap.completed_runs}把 (均\u00a0{avg_field_s})",
+                    f"第 {snap.run_number} 把進行中 ({area_badge}) · 已完{snap.completed_runs}把 (均\u00a0{avg_field_s})",
+                    f"Run #{snap.run_number} live ({area_badge}) · {snap.completed_runs}\u00a0done (avg\u00a0{avg_field_s})",
                 )[li]
             else:
                 run_txt = (
-                    f"已完成 {snap.completed_runs} 把 (均净刷 {avg_field_s} · 当前在大厅休整)",
-                    f"已完成 {snap.completed_runs} 把 (均淨刷 {avg_field_s} · 目前在大廳休整)",
-                    f"{snap.completed_runs} run(s) completed (avg field {avg_field_s} · in lobby)",
+                    f"已完成\u00a0{snap.completed_runs}\u00a0把 (均净刷\u00a0{avg_field_s} · 当前在大厅休整)",
+                    f"已完成\u00a0{snap.completed_runs}\u00a0把 (均淨刷\u00a0{avg_field_s} · 目前在大廳休整)",
+                    f"{snap.completed_runs}\u00a0run(s) completed (avg field\u00a0{avg_field_s} · in lobby)",
                 )[li]
         else:
             lbl_ingame = ("局内刷图", "局內刷圖", "In-Map Time")[li]
@@ -1546,7 +1737,11 @@ def format_session_report_card(
                     f"{snap.completed_runs} run(s) completed (avg {avg_s} · currently in lobby)",
                 )[li]
 
-        lbl_runs = ("速刷把数", "速刷把數", "Runs")[li]
+        lbl_runs = (
+            ("速刷", "速刷", "Runs")[li]
+            if snap.area_tracking_active
+            else ("速刷把数", "速刷把數", "Runs")[li]
+        )
         run_sub_html = (
             f'<br/><span style="color:#A89B87; font-weight:600;">🔄 {lbl_runs}:</span> '
             f'<span style="color:#E5C278; font-weight:600;">{html.escape(run_txt)}</span>'

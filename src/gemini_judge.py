@@ -52,8 +52,9 @@ class AppraisalSchema(BaseModel):
     tooltip_fingerprint: str = Field(
         default="",
         description=(
-            "Compact language-agnostic dedup key built ONLY from the hovered item's English base/unique name "
-            "and raw numbers printed on its tooltip, e.g. 'griffons_eye|218|-20|15' or 'rare_ring|10|18|28|19' "
+            "Compact language-agnostic dedup key built ONLY from the hovered item's English base/unique name, "
+            "'eth' if ethereal, socket count if >0, and rolled stat numbers (omit current/max durability), "
+            "e.g. 'griffons_eye|218|-20|15', 'giant_thresher|99|60|171|111|152|66|eth', or 'rare_ring|10|18|28|19' "
             "(empty string if no item tooltip visible)"
         ),
     )

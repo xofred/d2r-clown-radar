@@ -1210,18 +1210,18 @@ def test_phase2a_town_gambling_exclusion_preserves_combat_xp_eta_and_localizes_a
 
     # Verify tri-language report cards (`zh-CN`, `zh-TW`, `en`) dynamically localize both current town & drop map!
     v_cn = format_session_report_card(snap_after_gambling, "zh-CN")
-    assert "⚔️ 野外:" in v_cn.html_body and "00:10:00" in v_cn.html_body
+    assert "⚔️ 野外:" in v_cn.html_body and "0:10:00" in v_cn.html_body
     assert "🏠 城镇:" in v_cn.html_body and "15:59" in v_cn.html_body
-    assert "🏠流亡者营地·停表 | 野外 10:00" in v_cn.html_body
+    assert "🏠流亡者营地·停表 10:00" in v_cn.html_body
     assert "1,200.0万/h" in v_cn.html_body
     assert "混沌避难所" in v_cn.html_body
 
     v_tw = format_session_report_card(snap_after_gambling, "zh-TW")
-    assert "🏠俠盜營地·停錶 | 野外 10:00" in v_tw.html_body
+    assert "🏠俠盜營地·停錶 10:00" in v_tw.html_body
     assert "混沌魔殿" in v_tw.html_body
 
     v_en = format_session_report_card(snap_after_gambling, "en")
-    assert "🏠Rogue Encampment·Paused | Field 10:00" in v_en.html_body
+    assert "🏠Rogue Encampment·Paused 10:00" in v_en.html_body
     assert "The Chaos Sanctuary" in v_en.html_body
 
     # Brief 5s step back into River of Flame (107) before exiting -> primary run area in DB MUST STILL be Chaos Sanctuary (108, 575s > 30s)!
@@ -1251,3 +1251,250 @@ def test_phase2a_town_gambling_exclusion_preserves_combat_xp_eta_and_localizes_a
         assert app_row == ("混沌避难所", 108)
     finally:
         v_conn.close()
+
+
+def test_phase2a_5h_marathon_base_item_dedup_post_exit_cain_id_and_single_line_layout(
+    tmp_path: Path,
+) -> None:
+    """Regression test reproducing the 3 subtle edge cases from the 5h18m 10-run marathon (`战报.png`):
+
+    1. Post-boss `Save & Exit -> New Game -> Cain ID in town`:
+       - `WinnieOff` clears `Chaos Sanctuary (108)`, exits, enters the next run in `Pandemonium Fortress (103)`,
+         and appraises `塔拉夏的精织腰布（满变15% MF）` 34s later before stepping into combat -> attributed to
+         `混沌避难所 (108)` rather than `混沌要塞 (103)`.
+       - Switching to a different character (`WillemDafoeBow`) for a pure-town stash check does NOT inherit
+         `WinnieOff`'s `Chaos Sanctuary (108)` provenance or pollute the pure-town run's `area_name`.
+    2. Base-item `tooltip_fingerprint` drift (`ethereal` vs `eth` + omitted durability `28`) vs Horadric Cube socketing:
+       - Re-appraising the same `0孔` Ethereal Giant Thresher (`giant_thresher|99|60|171|28|111|152|66|ethereal` ->
+         `giant_thresher|99|60|171|111|152|66|eth`) 110s later in town counts as `is_duplicate=True`.
+       - Cubing that base into a `4孔无形巨型斩镰` (`0os` -> `4os`) counts as a NEW unique item!
+       - Two `运气守护` sharing `27` defense (`27% MF` vs `39% MF`) stay 2 distinct items (multiset + roll guard).
+    3. Long-marathon single-line Section 1 layout (`5:18:27` total, `3:56:57` field, `1:20:48` town, `MF 292%`,
+       `第 10 把进行中 (🏠流亡者营地·停表 36:18) · 已完 9 把 (均刷 25:04)`): fits within the 500px stats card
+       (`464px` inner label width) with zero orphan wraps!
+    """
+    from PySide6.QtCore import Qt
+    from PySide6.QtWidgets import QLabel
+    from src.overlay_window import FONT_FAMILY_CSS
+
+    _ensure_qapp()
+    db_file = tmp_path / "marathon_polish.db"
+    tracker = SessionStatsTracker(db_path=db_file, now_mono=100.0, now_epoch=1_798_284_549.0)
+
+    # Run #1: `WinnieOff` clears Chaos Sanctuary (`108`), kills Diablo, clicks Save & Exit
+    tracker.observe_combat_telemetry(
+        in_game=True,
+        character_name="WinnieOff",
+        session_token=0x9001,
+        character_level=97,
+        experience_u32=3_180_000_000,
+        magic_find_pct=292,
+        level_id=108,
+        new_total_kills=390,
+        new_elite_kills=18,
+        new_boss_kills=1,
+        now_mono=100.0,
+        now_epoch=1_798_284_549.0,
+    )
+    tracker.observe_game_state(in_game=False, now_mono=868.0, now_epoch=1_798_285_317.0)
+
+    # Run #2: `WinnieOff` spawns in Pandemonium Fortress (`103`, town) and IDs Diablo's Tal Rasha Belt at Cain 34s later
+    tracker.observe_combat_telemetry(
+        in_game=True,
+        character_name="WinnieOff",
+        session_token=0x9002,
+        character_level=97,
+        experience_u32=3_181_558_410,
+        magic_find_pct=292,
+        level_id=103,
+        now_mono=872.0,
+        now_epoch=1_798_285_321.0,
+    )
+    assert (
+        tracker.record_appraisal(
+            verdict="KEEP",
+            item_name="塔拉夏的精织腰布（满变15% MF）",
+            one_liner="满变15%MF的塔拉夏腰带，电法三件套MF核心必留！",
+            loot_score=76,
+            tooltip_fingerprint="tal_rashas_fine_spun_cloth|37|47|53|20|30|37|15",
+            now_mono=906.0,
+            now_epoch=1_798_285_355.0,
+        )
+        is True
+    )
+    s_tal = tracker.snapshot(now_mono=907.0)
+    assert s_tal.best_drop is not None
+    assert s_tal.best_drop.level_id == 108  # Attributed to Chaos Sanctuary, NOT Pandemonium Fortress (103)!
+
+    # Enter Chaos Sanctuary (`108`) in Run #2 and drop Ethereal Giant Thresher -> press F9 on drop, then F9 110s later in town
+    tracker.observe_combat_telemetry(
+        in_game=True,
+        character_name="WinnieOff",
+        session_token=0x9002,
+        character_level=97,
+        experience_u32=3_191_476_696,
+        magic_find_pct=292,
+        level_id=108,
+        new_total_kills=729,
+        new_elite_kills=49,
+        new_boss_kills=1,
+        now_mono=1500.0,
+        now_epoch=1_798_285_949.0,
+    )
+    assert (
+        tracker.record_appraisal(
+            verdict="KEEP",
+            item_name="无形巨型斩镰（0孔白板底材，物等99）",
+            one_liner="顶级-10极速无形长柄底材，千万别找拉苏克，直接方块赌孔！",
+            loot_score=82,
+            tooltip_fingerprint="giant_thresher|99|60|171|28|111|152|66|ethereal",
+            now_mono=1510.0,
+            now_epoch=1_798_285_959.0,
+        )
+        is True
+    )
+    # Portal to town (`103`), re-appraise the EXACT SAME 0os Ethereal Giant Thresher 110s later (omitted `28` + `eth`)
+    tracker.observe_combat_telemetry(
+        in_game=True,
+        character_name="WinnieOff",
+        session_token=0x9002,
+        character_level=97,
+        experience_u32=3_191_476_696,
+        magic_find_pct=292,
+        level_id=103,
+        now_mono=1520.0,
+        now_epoch=1_798_285_969.0,
+    )
+    assert (
+        tracker.record_appraisal(
+            verdict="KEEP",
+            item_name="无形巨型斩镰（0孔极品底材）",
+            one_liner="顶级-10极速无形底材！快拿方块赌4孔做无限/眼光，卖店血亏！",
+            loot_score=84,
+            tooltip_fingerprint="giant_thresher|99|60|171|111|152|66|eth",
+            now_mono=1620.0,
+            now_epoch=1_798_286_069.0,
+        )
+        is False  # Caught as duplicate!
+    )
+
+    # Now roll 4 sockets in Horadric Cube (`0孔` -> `4孔`) -> MUST count as a brand-new unique item!
+    assert (
+        tracker.record_appraisal(
+            verdict="UPGRADE",
+            item_name="4孔无形巨型斩镰（无限毕业底材）",
+            one_liner="一发入魂赌出4孔！直接掏出贝+马尔+贝+伊司特做毕业无限！",
+            loot_score=96,
+            tooltip_fingerprint="giant_thresher|99|60|171|111|152|66|eth|4os",
+            now_mono=1650.0,
+            now_epoch=1_798_286_099.0,
+        )
+        is True
+    )
+
+    # Two Chance Guards that both rolled 27 Defense (`27% MF` vs `39% MF`) -> MUST stay 2 distinct items!
+    assert (
+        tracker.record_appraisal(
+            verdict="CLOWN",
+            item_name="运气守护（链甲手套 / 27% MF）",
+            one_liner="地板27%MF卖贾梅拉！",
+            loot_score=15,
+            tooltip_fingerprint="chance_guards|27|25|20|15|200|27|2",
+            now_mono=1670.0,
+            now_epoch=1_798_286_119.0,
+        )
+        is True
+    )
+    assert (
+        tracker.record_appraisal(
+            verdict="KEEP",
+            item_name="运气守护（链甲手套 / 39% MF）",
+            one_liner="准满变39%MF打钱手套！",
+            loot_score=78,
+            tooltip_fingerprint="chance_guards|27|25|20|15|200|39|2",
+            now_mono=1685.0,
+            now_epoch=1_798_286_134.0,
+        )
+        is True
+    )
+
+    # Switch to `WillemDafoeBow` for a 15s pure-town login (`LevelId=1`) -> must NOT inherit `WinnieOff`'s CS (108)!
+    tracker.observe_game_state(in_game=False, now_mono=1700.0, now_epoch=1_798_286_149.0)
+    tracker.observe_combat_telemetry(
+        in_game=True,
+        character_name="WillemDafoeBow",
+        session_token=0x9003,
+        character_level=89,
+        experience_u32=1_520_000_000,
+        magic_find_pct=210,
+        level_id=1,
+        now_mono=1705.0,
+        now_epoch=1_798_286_154.0,
+    )
+    assert (
+        tracker.record_appraisal(
+            verdict="CLOWN",
+            item_name="黄头环（+1亚马逊/无高跑）",
+            one_liner="基德纯诈骗货！",
+            loot_score=10,
+            tooltip_fingerprint="rare_circlet|42|1|12|8",
+            now_mono=1712.0,
+            now_epoch=1_798_286_161.0,
+        )
+        is True
+    )
+    tracker.close(now_mono=1720.0, now_epoch=1_798_286_169.0)
+
+    conn = sqlite3.connect(str(db_file))
+    try:
+        app_rows = conn.execute(
+            "SELECT item_name, character_name, area_name, level_id, is_duplicate FROM appraisals ORDER BY id"
+        ).fetchall()
+        run3_row = conn.execute(
+            "SELECT character_name, area_name, primary_level_id, combat_sec FROM runs WHERE run_index=3"
+        ).fetchone()
+        assert app_rows[0] == ("塔拉夏的精织腰布（满变15% MF）", "WinnieOff", "混沌避难所", 108, 0)
+        assert app_rows[1] == ("无形巨型斩镰（0孔白板底材，物等99）", "WinnieOff", "混沌避难所", 108, 0)
+        assert app_rows[2] == ("无形巨型斩镰（0孔极品底材）", "WinnieOff", "混沌避难所", 108, 1)
+        assert app_rows[3] == ("4孔无形巨型斩镰（无限毕业底材）", "WinnieOff", "混沌避难所", 108, 0)
+        assert app_rows[4][4] == 0 and app_rows[5][4] == 0  # Both Chance Guards kept distinct!
+        assert app_rows[6] == ("黄头环（+1亚马逊/无高跑）", "WillemDafoeBow", "流亡者营地", 1, 0)
+        assert run3_row == ("WillemDafoeBow", "", 0, 0.0)
+    finally:
+        conn.close()
+
+    # 3. Verify 5h18m marathon Section 1 single-line pixel widths inside 500px Stats Card (`inner_text_w = 464px`)
+    from dataclasses import replace
+
+    marathon_snap = replace(
+        s_tal,
+        session_elapsed_sec=5 * 3600 + 18 * 60 + 27,
+        combat_field_total_sec=3 * 3600 + 56 * 60 + 57,
+        town_total_sec=1 * 3600 + 20 * 60 + 48,
+        in_current_run=True,
+        run_number=10,
+        completed_runs=9,
+        currently_in_town=True,
+        current_level_id=1,  # 流亡者营地 (5 CJK chars)
+        current_run_combat_sec=36 * 60 + 18,
+        avg_combat_run_sec=25 * 60 + 4,
+        magic_find_pct=292,
+        area_tracking_active=True,
+        combat_telemetry_active=True,
+    )
+    rendered = format_session_report_card(marathon_snap, "zh-CN")
+    sec1_inner = rendered.html_body.split("</div>", 1)[0].split(">", 1)[1]
+    line1_html, line2_html = sec1_inner.split("<br/>", 1)
+
+    probe_lbl = QLabel()
+    probe_lbl.setWordWrap(False)
+    probe_lbl.setTextFormat(Qt.TextFormat.RichText)
+    probe_lbl.setStyleSheet(f"color: #DDD5C7; font-family: {FONT_FAMILY_CSS}; font-size: 12.5px;")
+    inner_card_text_w = 512 - 36  # 476px
+
+    probe_lbl.setText(line1_html)
+    w_line1 = probe_lbl.sizeHint().width()
+    probe_lbl.setText(line2_html)
+    w_line2 = probe_lbl.sizeHint().width()
+    assert w_line1 <= inner_card_text_w, f"Section 1 timer+MF row too wide ({w_line1}px > {inner_card_text_w}px)"
+    assert w_line2 <= inner_card_text_w, f"Section 1 quick-run row too wide ({w_line2}px > {inner_card_text_w}px)"

@@ -640,7 +640,7 @@ class ClownRadarOverlay(QWidget):
             region=region,
             source=source,
             badge_kind="STATS_REPORT",
-            min_width_px=480,
+            min_width_px=512,
         )
 
     def _apply_full_card_geometry(self, apply_immediately: bool = True) -> QRect:
