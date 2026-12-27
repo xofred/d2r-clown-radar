@@ -2055,13 +2055,16 @@ class SessionStatsTracker:
         for cname, hr in hero_acc.items():
             h_csec = float(hr["combat_sec"])
             h_uniq = int(hr["uniq"])
+            h_kills = int(hr["kills"])
+            # Exclude pure-town 0-combat, 0-appraisal mule / character-switch pass-throughs (e.g. 11s town login)
+            if h_csec <= 0.0 and h_uniq == 0 and h_kills == 0:
+                continue
             h_up = int(hr["UPGRADE"])
             h_kp = int(hr["KEEP"])
             h_st = int(hr["STASH"])
             h_cl = int(hr["CLOWN"])
             h_core = h_up + h_kp
             h_keepable = h_core + h_st
-            h_kills = int(hr["kills"])
             hero_rows_list.append(
                 CareerHeroRow(
                     character_name=cname,
@@ -2127,15 +2130,17 @@ class SessionStatsTracker:
                     ),
                 )
             )
-        area_rows_list.sort(
-            key=lambda a: (
-                1 if (a.unique_items > 0 or a.combat_sec >= 600.0) else 0,
-                round(a.combat_sec, 1),
-                a.upgrade_count + a.keep_count + a.stash_count,
-                a.unique_items,
-            ),
-            reverse=True,
-        )
+        def _area_rank_key(a: CareerAreaRow) -> tuple[int, float, int, int]:
+            keepable = a.upgrade_count + a.keep_count + a.stash_count
+            if keepable > 0 or a.unique_items >= 2 or a.combat_sec >= 1800.0:
+                tier = 2
+            elif a.unique_items > 0 or a.combat_sec >= 600.0:
+                tier = 1
+            else:
+                tier = 0
+            return (tier, round(a.combat_sec, 1), keepable, a.unique_items)
+
+        area_rows_list.sort(key=_area_rank_key, reverse=True)
 
         up_tot = verdict_totals["UPGRADE"]
         kp_tot = verdict_totals["KEEP"]
@@ -2871,11 +2876,18 @@ def format_career_report_card(
         lbl_time = ("生涯刷图", "生涯刷圖", "Career Time")[li]
         lbl_field = ("野外", "野外", "Field")[li]
         lbl_town = ("城镇", "城鎮", "Town")[li]
-        run_summary = (
-            f"速刷\u00a0{snap.total_runs}把 (均\u00a0{avg_s})",
-            f"速刷\u00a0{snap.total_runs}把 (均\u00a0{avg_s})",
-            f"{snap.total_runs}\u00a0runs (avg\u00a0{avg_s})",
-        )[li]
+        if 0 < snap.combat_runs < snap.total_runs:
+            run_summary = (
+                f"出城\u00a0{snap.combat_runs}把 (均\u00a0{avg_s})",
+                f"出城\u00a0{snap.combat_runs}把 (均\u00a0{avg_s})",
+                f"{snap.combat_runs}\u00a0field runs (avg\u00a0{avg_s})",
+            )[li]
+        else:
+            run_summary = (
+                f"速刷\u00a0{snap.total_runs}把 (均\u00a0{avg_s})",
+                f"速刷\u00a0{snap.total_runs}把 (均\u00a0{avg_s})",
+                f"{snap.total_runs}\u00a0runs (avg\u00a0{avg_s})",
+            )[li]
         b1_lines.append(
             f'<span style="color:#A89B87; font-weight:600;">⏱️ {lbl_time}:</span> '
             f'<span style="color:#72F29C; font-weight:700;">{lbl_field}\u00a0{html.escape(field_s)}</span> '
@@ -2976,7 +2988,8 @@ def format_career_report_card(
         for hr in snap.hero_rows[:4]:
             h_core = hr.upgrade_count + hr.keep_count
             h_time_s = format_duration_hm_compact(hr.combat_sec)
-            run_u = (f"{hr.runs_count}把", f"{hr.runs_count}把", f"{hr.runs_count}r")[li]
+            eff_h_runs = hr.combat_runs_count if hr.combat_runs_count > 0 else hr.runs_count
+            run_u = (f"{eff_h_runs}把", f"{eff_h_runs}把", f"{eff_h_runs}r")[li]
             kpm_part = (
                 f" · ⚔️{hr.kills_per_min:.1f}" + ("/分", "/分", "/m")[li]
                 if hr.kills_per_min > 0

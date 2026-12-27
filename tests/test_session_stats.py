@@ -1824,6 +1824,28 @@ def test_phase2b_career_ledger_multi_session_multi_zone_run_areas_live_merge_and
     assert cs_after_exit.total_kills == cs_live.total_kills
     assert cs_after_exit.unique_items == cs_live.unique_items
 
+    # Also simulate an 11s pure-town mule login (`MuleStash`, `0s` combat, `0` kills, `0` appraisals)
+    # -> must NOT clutter `hero_rows` with `0s (1把) | 👑0好货`, and `combat_runs < total_runs` shows `出城 3把`!
+    tracker.observe_combat_telemetry(
+        in_game=True,
+        character_name="MuleStash",
+        session_token=0xC004,
+        character_level=1,
+        experience_u32=0,
+        magic_find_pct=0,
+        level_id=1,
+        now_mono=3051.0,
+        now_epoch=1_798_103_051.0,
+    )
+    tracker.observe_game_state(in_game=False, now_mono=3062.0, now_epoch=1_798_103_062.0)
+    cs_with_mule = tracker.career_snapshot(now_mono=3063.0)
+    assert cs_with_mule.total_runs == 4
+    assert cs_with_mule.combat_runs == 3
+    assert [h.character_name for h in cs_with_mule.hero_rows] == ["WinnieOff", "WillemDafoeBow"]
+    mule_card_cn = format_career_report_card(cs_with_mule, "zh-CN")
+    assert "MuleStash" not in mule_card_cn.html_body
+    assert "出城\u00a03把" in mule_card_cn.html_body
+
     # Verify tri-language localization (`zh-CN`, `zh-TW`, `en`) dynamically translates unified maps & titles!
     for lang, exp_title, exp_cs, exp_cow in [
         ("zh-CN", "生涯历史总账", "混沌避难所", "神秘的奶牛关"),
