@@ -1518,3 +1518,423 @@ def test_phase2a_5h_marathon_base_item_dedup_post_exit_cain_id_and_single_line_l
         assert overlay._bullets_label.width() == 520 - 36
     finally:
         overlay.dismiss_immediately()
+
+
+def test_phase2b_career_ledger_multi_session_multi_zone_run_areas_live_merge_and_hof_dedup(
+    tmp_path: Path,
+) -> None:
+    """End-to-end Phase 2B verification for Cross-Session Career Ledger & Hero/Map ROI Due-Diligence:
+
+    1. Legacy pre-Phase-2A `v1.5.0` SQLite rows (`combat_sec == 0, town_sec == 0, duration_sec == 1800`,
+       English `area_name='The Chaos Sanctuary'`, `level_id=0`) seamlessly migrate, recover `1800s` combat
+       time, and unify into canonical `LevelId=108` (`混沌避难所`).
+    2. Multi-zone single-game run (`WillemDafoeBow` visiting Town `109`, short 90s transit `107`, `129` WSK2,
+       and `39` Secret Cow Level) persists exact per-map pure-field seconds into `run_areas` (excluding town),
+       ranks meaningful drop/10m+ zones ahead of 90s 0-drop transit corridors, and survives `reset_session()`.
+    3. Cross-session Hall of Fame Top 5 ranks strictly by `(tier, loot_score, id)` while collapsing cross-night
+       re-appraisals of the exact same trophy fingerprint (`griffons_eye|218|-20|15`) to its highest score (`98`).
+    4. Mid-run live unfinished `_active_run` merges seamlessly with SQLite history (`has_live_run=True`) with
+       ZERO double-counting of appraisals and ZERO discontinuity at the moment the run exits.
+    """
+    from src.session_stats import format_career_report_card
+
+    db_file = tmp_path / "career_phase2b.db"
+
+    # 1. Seed a genuine `v1.5.0` legacy SQLite database (no `run_areas`, `combat_sec`/`town_sec` columns absent!)
+    c0 = sqlite3.connect(str(db_file))
+    try:
+        c0.executescript(
+            """
+            CREATE TABLE sessions (
+                session_uuid TEXT PRIMARY KEY,
+                started_at REAL NOT NULL,
+                ended_at REAL,
+                completed_runs INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE TABLE runs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                session_uuid TEXT NOT NULL,
+                run_index INTEGER NOT NULL,
+                character_name TEXT NOT NULL DEFAULT '',
+                area_name TEXT NOT NULL DEFAULT '',
+                started_at REAL NOT NULL,
+                ended_at REAL,
+                duration_sec REAL NOT NULL DEFAULT 0.0,
+                kills_total INTEGER NOT NULL DEFAULT 0,
+                kills_elite INTEGER NOT NULL DEFAULT 0,
+                kills_boss INTEGER NOT NULL DEFAULT 0,
+                exp_gained INTEGER NOT NULL DEFAULT 0,
+                merc_deaths INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE TABLE appraisals (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                session_uuid TEXT NOT NULL,
+                run_index INTEGER NOT NULL DEFAULT 0,
+                created_at REAL NOT NULL,
+                character_name TEXT NOT NULL DEFAULT '',
+                area_name TEXT NOT NULL DEFAULT '',
+                item_name TEXT NOT NULL,
+                fingerprint TEXT NOT NULL DEFAULT '',
+                is_duplicate INTEGER NOT NULL DEFAULT 0,
+                verdict TEXT NOT NULL,
+                loot_score INTEGER NOT NULL DEFAULT 0,
+                one_liner TEXT NOT NULL DEFAULT '',
+                web_searched INTEGER NOT NULL DEFAULT 0
+            );
+            INSERT INTO sessions VALUES ('legacy_v150_sess', 1798000000.0, 1798001800.0, 1);
+            INSERT INTO runs(
+                session_uuid, run_index, character_name, area_name, started_at, ended_at,
+                duration_sec, kills_total, kills_elite, kills_boss, exp_gained, merc_deaths
+            )
+            VALUES ('legacy_v150_sess', 1, 'WinnieOff', 'The Chaos Sanctuary', 1798000000.0, 1798001800.0,
+                    1800.0, 540, 32, 1, 6000000, 1);
+            INSERT INTO appraisals(
+                session_uuid, run_index, created_at, character_name, area_name, item_name,
+                fingerprint, is_duplicate, verdict, loot_score, one_liner, web_searched
+            )
+            VALUES ('legacy_v150_sess', 1, 1798001500.0, 'WinnieOff', 'The Chaos Sanctuary',
+                    '狮鹫之眼 (权冠)', 'griffons_eye|218|-20|15', 0, 'UPGRADE', 98,
+                    '满变-20/+15毕业电头！', 0);
+            """
+        )
+        c0.commit()
+    finally:
+        c0.close()
+
+    # 2. Session 2: `WillemDafoeBow` clears a multi-zone run (`109` town 120s -> `107` transit 90s ->
+    #    `129` WSK2 600s -> `39` Cows 1200s)
+    tracker = SessionStatsTracker(db_path=db_file, now_mono=100.0, now_epoch=1_798_100_100.0)
+    tracker.observe_combat_telemetry(
+        in_game=True,
+        character_name="WillemDafoeBow",
+        session_token=0xA001,
+        character_level=93,
+        experience_u32=2_050_000_000,
+        magic_find_pct=211,
+        level_id=109,  # Harrogath (Town)
+        now_mono=100.0,
+        now_epoch=1_798_100_100.0,
+    )
+    tracker.observe_combat_telemetry(
+        in_game=True,
+        character_name="WillemDafoeBow",
+        session_token=0xA001,
+        character_level=93,
+        experience_u32=2_050_000_000,
+        magic_find_pct=211,
+        level_id=107,  # River of Flame (90s transit corridor, 0 appraisals)
+        now_mono=220.0,
+        now_epoch=1_798_100_220.0,
+    )
+    tracker.observe_combat_telemetry(
+        in_game=True,
+        character_name="WillemDafoeBow",
+        session_token=0xA001,
+        character_level=93,
+        experience_u32=2_051_000_000,
+        magic_find_pct=211,
+        level_id=129,  # Worldstone Keep Level 2 (600s)
+        new_total_kills=40,
+        new_elite_kills=3,
+        now_mono=310.0,
+        now_epoch=1_798_100_310.0,
+    )
+    tracker.record_appraisal(
+        verdict="KEEP",
+        item_name="无形巨型鳞铠胸甲（0孔底材）",
+        one_liner="715防无形轻甲，刚毅好坯子！",
+        loot_score=76,
+        tooltip_fingerprint="great_hauberk|715|eth",
+        now_mono=600.0,
+        now_epoch=1_798_100_600.0,
+    )
+    tracker.observe_combat_telemetry(
+        in_game=True,
+        character_name="WillemDafoeBow",
+        session_token=0xA001,
+        character_level=93,
+        experience_u32=2_055_000_000,
+        magic_find_pct=211,
+        level_id=39,  # Secret Cow Level (1200s)
+        new_total_kills=180,
+        new_elite_kills=12,
+        now_mono=910.0,
+        now_epoch=1_798_100_910.0,
+    )
+    tracker.record_appraisal(
+        verdict="KEEP",
+        item_name="3标枪/20攻速 蓝色十字军护手",
+        one_liner="标马毕业3/20蓝手！",
+        loot_score=88,
+        tooltip_fingerprint="magic_gauntlets|68|3|20",
+        now_mono=1200.0,
+        now_epoch=1_798_101_200.0,
+    )
+    tracker.record_appraisal(
+        verdict="STASH",
+        item_name="15%ED 特等君主盾（0孔）",
+        one_liner="满变15ED精神盾胚子！",
+        loot_score=67,
+        tooltip_fingerprint="superior_monarch|171|15",
+        now_mono=1300.0,
+        now_epoch=1_798_101_300.0,
+    )
+    tracker.record_appraisal(
+        verdict="STASH",
+        item_name="纱织（铁网靴）",
+        one_liner="电法续航靴",
+        loot_score=62,
+        tooltip_fingerprint="silkweave|125|180|5",
+        now_mono=1400.0,
+        now_epoch=1_798_101_400.0,
+    )
+    tracker.record_appraisal(
+        verdict="CLOWN",
+        item_name="卡珊的封印",
+        one_liner="牛场日常绿戒指喂阿卡拉",
+        loot_score=5,
+        tooltip_fingerprint="cathans_seal|6|10",
+        now_mono=1500.0,
+        now_epoch=1_798_101_500.0,
+    )
+    # Show off the exact same Griffon's Eye from Session 1 (`griffons_eye|218|-20|15`, scored 97 tonight)
+    tracker.record_appraisal(
+        verdict="UPGRADE",
+        item_name="狮鹫之眼 (权冠)",
+        one_liner="再次拿出来欣赏满变狮鹫！",
+        loot_score=97,
+        tooltip_fingerprint="griffons_eye|218|-20|15",
+        now_mono=1600.0,
+        now_epoch=1_798_101_600.0,
+    )
+
+    tracker.observe_combat_telemetry(
+        in_game=True,
+        character_name="WillemDafoeBow",
+        session_token=0xA001,
+        character_level=93,
+        experience_u32=2_068_000_000,
+        magic_find_pct=211,
+        level_id=39,
+        new_total_kills=520,
+        new_elite_kills=25,
+        new_boss_kills=1,  # Cow King!
+        now_mono=2110.0,
+        now_epoch=1_798_102_110.0,
+    )
+    tracker.observe_game_state(in_game=False, now_mono=2110.0, now_epoch=1_798_102_110.0)
+
+    # Verify `run_areas` persisted exact per-zone pure-field seconds (excluding Harrogath town 109!)
+    chk_conn = sqlite3.connect(str(db_file))
+    try:
+        ra_rows = chk_conn.execute(
+            "SELECT level_id, round(combat_sec, 1) FROM run_areas ORDER BY level_id"
+        ).fetchall()
+        assert ra_rows == [(39, 1200.0), (107, 90.0), (129, 600.0)]
+    finally:
+        chk_conn.close()
+
+    # Reset tonight's in-memory session -> Session 3 starts fresh in-memory, Career Ledger keeps all history!
+    tracker.reset_session(now_mono=2200.0, now_epoch=1_798_102_200.0)
+    assert tracker.snapshot(now_mono=2201.0).unique_items == 0
+
+    # 3. Session 3: Start a LIVE unfinished run on `WinnieOff` in `Chaos Sanctuary (108)` (`600s` field + `150s` town)
+    tracker.observe_combat_telemetry(
+        in_game=True,
+        character_name="WinnieOff",
+        session_token=0xB003,
+        character_level=97,
+        experience_u32=3_190_000_000,
+        magic_find_pct=292,
+        level_id=108,
+        new_total_kills=210,
+        new_elite_kills=14,
+        new_boss_kills=1,
+        new_merc_deaths=1,
+        now_mono=2300.0,
+        now_epoch=1_798_102_300.0,
+    )
+    tracker.record_appraisal(
+        verdict="KEEP",
+        item_name="无形巨型斩镰（0孔极品底材）",
+        one_liner="顶级-10极速无形底材！",
+        loot_score=84,
+        tooltip_fingerprint="giant_thresher|99|60|171|111|152|66|eth",
+        now_mono=2700.0,
+        now_epoch=1_798_102_700.0,
+    )
+    # Portal to Pandemonium Fortress (`103`, town) at t=2900 (`600s` field elapsed), wait `150s` in town -> t=3050!
+    tracker.observe_combat_telemetry(
+        in_game=True,
+        character_name="WinnieOff",
+        session_token=0xB003,
+        character_level=97,
+        experience_u32=3_192_000_000,
+        magic_find_pct=292,
+        level_id=103,
+        now_mono=2900.0,
+        now_epoch=1_798_102_900.0,
+    )
+
+    # Query Career Ledger MID-RUN at `t=3050.0` (BEFORE exiting Run 3!)
+    cs_live = tracker.career_snapshot(now_mono=3050.0)
+    assert cs_live.has_live_run is True
+    assert cs_live.sessions_count == 3
+    assert cs_live.total_runs == 3
+    # Pure field total = 1800s (legacy CS) + (90+600+1200=1890s Bowazon) + 600s (live CS) = 4290.0s!
+    assert abs(cs_live.combat_field_total_sec - 4290.0) < 0.01
+    # Town total = 0s (legacy) + 120s (Bowazon) + 150s (live) = 270.0s!
+    assert abs(cs_live.town_total_sec - 270.0) < 0.01
+    assert cs_live.total_kills == 540 + 740 + 210  # 1,490
+    assert cs_live.boss_kills == 1 + 1 + 1         # 3
+    assert cs_live.merc_deaths == 1 + 0 + 1        # 2
+    assert cs_live.unique_items == 8               # 1 legacy + 6 Session 2 + 1 live Session 3 (zero double-count!)
+
+    # Hero comparison: WinnieOff (1800+600 = 2400s) vs WillemDafoeBow (1890s)
+    assert [h.character_name for h in cs_live.hero_rows] == ["WinnieOff", "WillemDafoeBow"]
+    assert abs(cs_live.hero_rows[0].combat_sec - 2400.0) < 0.01
+    assert abs(cs_live.hero_rows[1].combat_sec - 1890.0) < 0.01
+
+    # Area ROI comparison:
+    # - Legacy English `'The Chaos Sanctuary'` (1800s) + Live `LevelId=108` (600s) unified into ONE `LevelId=108` (2400s)!
+    # - `39` Cows (1200s), `129` WSK2 (600s) come ahead of short 90s 0-drop transit `107` River of Flame!
+    assert [(a.level_id, round(a.combat_sec, 1), a.unique_items) for a in cs_live.area_rows] == [
+        (108, 2400.0, 2),
+        (39, 1200.0, 5),
+        (129, 600.0, 1),
+        (107, 90.0, 0),
+    ]
+
+    # Hall of Fame Top 5: Griffon's Eye (`griffons_eye|218|-20|15`) deduplicated across sessions to single 98pt #1!
+    assert [(it.verdict, it.loot_score, it.level_id) for it in cs_live.hall_of_fame] == [
+        ("UPGRADE", 98, 108),  # 狮鹫之眼 (deduped across Session 1 & 2, kept 98 > 97!)
+        ("KEEP", 88, 39),      # 3/20 蓝手
+        ("KEEP", 84, 108),     # 无形巨型斩镰
+        ("KEEP", 76, 129),     # 无形巨型鳞铠胸甲
+        ("STASH", 67, 39),     # 15ED 君主盾 (62pt Silkweave bumped to #6 outside Top 5!)
+    ]
+
+    # Now exit Run 3 at the exact same timestamp (`t=3050.0`) -> Career totals MUST have ZERO jump / ZERO double-count!
+    tracker.observe_game_state(in_game=False, now_mono=3050.0, now_epoch=1_798_103_050.0)
+    cs_after_exit = tracker.career_snapshot(now_mono=3050.0)
+    assert cs_after_exit.has_live_run is False
+    assert cs_after_exit.total_runs == cs_live.total_runs
+    assert abs(cs_after_exit.combat_field_total_sec - cs_live.combat_field_total_sec) < 0.01
+    assert abs(cs_after_exit.town_total_sec - cs_live.town_total_sec) < 0.01
+    assert cs_after_exit.total_kills == cs_live.total_kills
+    assert cs_after_exit.unique_items == cs_live.unique_items
+
+    # Verify tri-language localization (`zh-CN`, `zh-TW`, `en`) dynamically translates unified maps & titles!
+    for lang, exp_title, exp_cs, exp_cow in [
+        ("zh-CN", "生涯历史总账", "混沌避难所", "神秘的奶牛关"),
+        ("zh-TW", "生涯歷史總帳", "混沌魔殿", "秘密乳牛關"),
+        ("en", "Career Loot & ROI Ledger", "The Chaos Sanctuary", "The Secret Cow Level"),
+    ]:
+        card = format_career_report_card(cs_live, lang)
+        assert card.has_jackpot is True
+        assert exp_title in card.title
+        assert exp_cs in card.html_body
+        assert exp_cow in card.html_body
+        assert "WinnieOff" in card.html_body and "WillemDafoeBow" in card.html_body
+        assert "狮鹫之眼" in card.html_body
+
+    tracker.close(now_mono=3055.0, now_epoch=1_798_103_055.0)
+
+
+def test_phase2b_shift_f11_hotkey_specificity_controller_flip_and_bnet_zero_memory_career(
+    tmp_path: Path,
+) -> None:
+    """Verify `Shift+F11` vs `F11` chord specificity, Battle.net pure-screenshot career card, and overlay flipping."""
+    events: list[tuple[str, str]] = []
+    listener = GlobalHotkeyListener(
+        hotkey_spec="f9",
+        on_trigger=lambda s: events.append(("appraise", s)),
+        on_escape=lambda: events.append(("esc", "esc")),
+        probe_hotkey_spec="f10",
+        probe_enabled=True,
+        on_probe_trigger=lambda s: events.append(("probe", s)),
+        stats_hotkey_spec="f11",
+        stats_enabled=True,
+        on_stats_trigger=lambda s: events.append(("stats", s)),
+        career_hotkey_spec="shift+f11",
+        career_enabled=True,
+        on_career_trigger=lambda s: events.append(("career", s)),
+    )
+
+    # 1. Plain `F11` -> Session Report; `Shift+F11` -> Career Ledger; `Alt+F11` -> Session; `Alt+Shift+F11` -> Career
+    listener._handle_press(keyboard.Key.f11)
+    listener._handle_release(keyboard.Key.f11)
+
+    listener._handle_press(keyboard.Key.shift_l)
+    listener._handle_press(keyboard.Key.f11)
+    listener._handle_release(keyboard.Key.f11)
+    listener._handle_release(keyboard.Key.shift_l)
+
+    listener._handle_press(keyboard.Key.alt_l)
+    listener._handle_press(keyboard.Key.f11)
+    listener._handle_release(keyboard.Key.f11)
+    listener._handle_press(keyboard.Key.shift_r)
+    listener._handle_press(keyboard.Key.f11)
+    listener._handle_release(keyboard.Key.f11)
+    listener._handle_release(keyboard.Key.shift_r)
+    listener._handle_release(keyboard.Key.alt_l)
+
+    assert events == [
+        ("stats", "keyboard:F11"),
+        ("career", "keyboard:SHIFT+F11"),
+        ("stats", "keyboard:F11"),
+        ("career", "keyboard:SHIFT+F11"),
+    ]
+
+    # 2. Battle.net Zero-Memory Controller Mode (`memory_probe_enabled=False`)
+    app = _ensure_qapp()
+    mgr = ConfigManager(base_dir=tmp_path)
+    mgr.load()
+    assert mgr.config.career_hotkey == "shift+f11"
+    assert mgr.config.career_display_seconds == 16.0
+    assert mgr.config.memory_probe_enabled is False
+
+    ctrl = ClownRadarController(app=app, config_mgr=mgr)
+    try:
+        # Empty DB state -> Shift+F11 pops 560px onboarding career card cleanly
+        ctrl._on_career_trigger_main_thread("keyboard:SHIFT+F11")
+        assert ctrl._overlay.is_career_report_active is True
+        assert ctrl._overlay.is_stats_report_active is False
+        assert ctrl._overlay.width() == 560
+
+        # Pressing Shift+F11 again while Career Ledger is active toggles it closed!
+        ctrl._on_career_trigger_main_thread("keyboard:SHIFT+F11")
+        assert ctrl._overlay.is_card_active is False
+
+        # Record a pure-screenshot Battle.net drop (`memory_probe_enabled=False`)
+        ctrl._session_id = 11
+        soj = parse_appraisal_json(
+            '{"verdict": "KEEP", "item_name": "乔丹之石", "one_liner": "+1全技能法力戒指！", '
+            '"bullets": ["自用毕业"], "loot_score": 90, "tooltip_fingerprint": "soj|1|20|25"}'
+        )
+        ctrl._on_appraisal_ready(11, soj)
+
+        # Open Tonight's Session Report (`F11`), then press `Shift+F11` -> flips directly to Career Ledger!
+        ctrl._on_stats_trigger_main_thread("keyboard:F11")
+        assert ctrl._overlay.is_stats_report_active is True
+        assert ctrl._overlay.is_career_report_active is False
+
+        ctrl._on_career_trigger_main_thread("keyboard:SHIFT+F11")
+        assert ctrl._overlay.is_career_report_active is True
+        assert ctrl._overlay.is_stats_report_active is False
+        career_html = ctrl._overlay._bullets_label.text()
+        assert "乔丹之石" in career_html
+        assert "生涯屠魔" not in career_html  # Pure-screenshot mode hides offline memory combat rows!
+
+        # Pressing `F11` while Career Ledger is active flips smoothly back to Tonight's Session Report!
+        ctrl._on_stats_trigger_main_thread("keyboard:F11")
+        assert ctrl._overlay.is_stats_report_active is True
+        assert ctrl._overlay.is_career_report_active is False
+    finally:
+        ctrl._ammo_poll_timer.stop()
+        ctrl._hotkey_listener.stop()
+        ctrl._gamepad_listener.stop()
+        ctrl._overlay.dismiss_immediately()
+        ctrl._ammo_hud.hide()
+        ctrl._stats_tracker.close()
+        ctrl._tray.hide()

@@ -13,6 +13,8 @@
   "stats_hotkey": "f11",
   "stats_gamepad_enabled": true,
   "stats_display_seconds": 12,
+  "career_hotkey": "shift+f11",
+  "career_display_seconds": 16,
   "memory_probe_enabled": false,
   "memory_probe_hotkey": "f10",
   "ammo_hud_enabled": true,

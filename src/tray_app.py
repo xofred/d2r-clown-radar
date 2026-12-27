@@ -37,7 +37,11 @@ from src.memory_probe import (
 from src.overlay_window import ClownRadarOverlay
 from src.paths import get_log_path, get_stats_db_path
 from src.screen_capture import RawScreenShot, encode_raw_screenshot, grab_raw_screen
-from src.session_stats import SessionStatsTracker, format_session_report_card
+from src.session_stats import (
+    SessionStatsTracker,
+    format_career_report_card,
+    format_session_report_card,
+)
 from src.valkyrie_gossip import format_valkyrie_gossip_card
 from src.warlock_demon_gossip import format_bound_demon_gossip_card
 from src.win32_helper import find_d2r_client_rect
@@ -69,6 +73,7 @@ class ClownRadarController(QObject):
     valkyrie_trigger_signal = Signal(str)
     probe_trigger_signal = Signal(str)
     stats_trigger_signal = Signal(str)
+    career_trigger_signal = Signal(str)
     escape_signal = Signal()
     appraisal_ready_signal = Signal(int, object)
     valkyrie_ready_signal = Signal(object)
@@ -118,6 +123,7 @@ class ClownRadarController(QObject):
         self.valkyrie_trigger_signal.connect(self._on_valkyrie_trigger_main_thread)
         self.probe_trigger_signal.connect(self._on_probe_trigger_main_thread)
         self.stats_trigger_signal.connect(self._on_stats_trigger_main_thread)
+        self.career_trigger_signal.connect(self._on_career_trigger_main_thread)
         self.escape_signal.connect(self._on_escape_main_thread)
         self.appraisal_ready_signal.connect(self._on_appraisal_ready)
         self.valkyrie_ready_signal.connect(self._on_valkyrie_ready)
@@ -142,6 +148,9 @@ class ClownRadarController(QObject):
             stats_hotkey_spec=cfg.stats_hotkey,
             stats_enabled=bool(cfg.stats_hotkey),
             on_stats_trigger=lambda src: self.stats_trigger_signal.emit(src),
+            career_hotkey_spec=cfg.career_hotkey,
+            career_enabled=bool(cfg.career_hotkey),
+            on_career_trigger=lambda src: self.career_trigger_signal.emit(src),
         )
 
         self._gamepad_listener = GamepadListener(
@@ -377,6 +386,15 @@ class ClownRadarController(QObject):
         act_stats.triggered.connect(lambda: self.stats_trigger_signal.emit("tray_menu"))
         self._menu.addAction(act_stats)
 
+        career_label = tr(lang, "menu_career_report")
+        if cfg.career_hotkey:
+            career_label = f"🏛️ {career_label} [{cfg.career_hotkey.upper()}]"
+        else:
+            career_label = f"🏛️ {career_label}"
+        act_career = QAction(career_label, self._menu)
+        act_career.triggered.connect(lambda: self.career_trigger_signal.emit("tray_menu"))
+        self._menu.addAction(act_career)
+
         act_stats_reset = QAction(f"🔄 {tr(lang, 'menu_stats_reset')}", self._menu)
         act_stats_reset.triggered.connect(self._reset_session_stats)
         self._menu.addAction(act_stats_reset)
@@ -527,6 +545,7 @@ class ClownRadarController(QObject):
         self._hotkey_listener.update_hotkey(cfg.hotkey_keyboard)
         self._hotkey_listener.update_probe_hotkey(cfg.memory_probe_hotkey, cfg.memory_probe_enabled)
         self._hotkey_listener.update_stats_hotkey(cfg.stats_hotkey, bool(cfg.stats_hotkey))
+        self._hotkey_listener.update_career_hotkey(cfg.career_hotkey, bool(cfg.career_hotkey))
         self._gamepad_listener.update_config(
             combo_enabled=cfg.gamepad_combo_enabled,
             touchpad_long_press_sec=cfg.gamepad_touchpad_long_press_sec,
@@ -629,6 +648,63 @@ class ClownRadarController(QObject):
             lang,
         )
         self._overlay.show_stats_report(
+            title=view.title,
+            one_liner=view.one_liner,
+            html_body=view.html_body,
+            has_jackpot=view.has_jackpot,
+            region=d2r_rect,
+            source=anchor_src,
+        )
+        self._overlay.update_preferences(
+            cfg.overlay_position,
+            cfg.overlay_width,
+            cfg.display_seconds,
+            lang,
+        )
+
+    def _on_career_trigger_main_thread(self, source: str) -> None:
+        """Pop or toggle closed the Cross-Session Sanctuary Career Loot & ROI Ledger (`Shift+F11` / Tray)."""
+        if source != "tray_menu" and self._overlay.is_career_report_active:
+            logger.info("Career ledger hotkey [%s] pressed while active -> toggling closed.", source)
+            self._overlay.dismiss_immediately()
+            return
+
+        cfg = self._config_mgr.config
+        lang = cfg.resolved_language
+        d2r_rect = find_d2r_client_rect()
+        anchor_src = "d2r_window" if d2r_rect is not None else "primary_monitor"
+
+        c_snap = self._stats_tracker.career_snapshot()
+        view = format_career_report_card(c_snap, lang=lang)
+        logger.info(
+            "Showing career loot ledger via [%s]: sessions=%d runs=%d(live=%s) field_s=%.1f town_s=%.1f "
+            "kills=%d (E=%d B=%d) unique=%d (UP=%d KEEP=%d STASH=%d CLOWN=%d) heroes=%d areas=%d hof=%d",
+            source,
+            c_snap.sessions_count,
+            c_snap.total_runs,
+            c_snap.has_live_run,
+            c_snap.combat_field_total_sec,
+            c_snap.town_total_sec,
+            c_snap.total_kills,
+            c_snap.elite_kills,
+            c_snap.boss_kills,
+            c_snap.unique_items,
+            c_snap.upgrade_count,
+            c_snap.keep_count,
+            c_snap.stash_count,
+            c_snap.clown_count,
+            len(c_snap.hero_rows),
+            len(c_snap.area_rows),
+            len(c_snap.hall_of_fame),
+        )
+
+        self._overlay.update_preferences(
+            cfg.overlay_position,
+            cfg.overlay_width,
+            cfg.career_display_seconds,
+            lang,
+        )
+        self._overlay.show_career_report(
             title=view.title,
             one_liner=view.one_liner,
             html_body=view.html_body,

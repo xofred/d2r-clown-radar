@@ -29,6 +29,8 @@ FALLBACK_CONFIG_DICT: dict[str, Any] = {
     "stats_hotkey": "f11",
     "stats_gamepad_enabled": True,
     "stats_display_seconds": 12,
+    "career_hotkey": "shift+f11",
+    "career_display_seconds": 16,
     "memory_probe_enabled": False,
     "memory_probe_hotkey": "f10",
     "ammo_hud_enabled": True,

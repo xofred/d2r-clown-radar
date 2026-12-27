@@ -60,6 +60,8 @@ class AppConfig:
     stats_hotkey: str
     stats_gamepad_enabled: bool
     stats_display_seconds: float
+    career_hotkey: str
+    career_display_seconds: float
     memory_probe_enabled: bool
     memory_probe_hotkey: str
     ammo_hud_enabled: bool
@@ -138,6 +140,8 @@ class AppConfig:
         probe_hotkey = _str("memory_probe_hotkey").lower() or "f10"
         stats_hk_raw = raw.get("stats_hotkey", defaults["stats_hotkey"])
         stats_hotkey = str(stats_hk_raw).strip().lower() if stats_hk_raw is not None else "f11"
+        career_hk_raw = raw.get("career_hotkey", defaults["career_hotkey"])
+        career_hotkey = str(career_hk_raw).strip().lower() if career_hk_raw is not None else "shift+f11"
         crit_warn = _int("ammo_critical_warning", 0, 500)
         low_warn = max(crit_warn, _int("ammo_low_warning", 1, 500))
 
@@ -156,6 +160,8 @@ class AppConfig:
             stats_hotkey=stats_hotkey,
             stats_gamepad_enabled=_bool("stats_gamepad_enabled"),
             stats_display_seconds=_float("stats_display_seconds", 3.0, 120.0),
+            career_hotkey=career_hotkey,
+            career_display_seconds=_float("career_display_seconds", 3.0, 120.0),
             memory_probe_enabled=_bool("memory_probe_enabled"),
             memory_probe_hotkey=probe_hotkey,
             ammo_hud_enabled=_bool("ammo_hud_enabled"),

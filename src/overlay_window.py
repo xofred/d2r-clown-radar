@@ -113,6 +113,14 @@ VERDICT_PALETTES: dict[str, VerdictPalette] = {
         card_border_color=QColor(112, 192, 232, 228),
         top_glow_color=QColor(72, 178, 235, 50),
     ),
+    "CAREER_REPORT": VerdictPalette(
+        verdict_key="verdict_CAREER_REPORT",
+        text_hex="#FFE28A",
+        badge_bg_rgba="rgba(68, 44, 14, 236)",
+        badge_border_hex="#E8B84E",
+        card_border_color=QColor(224, 178, 86, 232),
+        top_glow_color=QColor(236, 182, 72, 54),
+    ),
 }
 
 SCANNING_BORDER_COLOR = QColor(199, 166, 98, 215)
@@ -211,6 +219,10 @@ class ClownRadarOverlay(QWidget):
     @property
     def is_stats_report_active(self) -> bool:
         return self.is_card_active and self._active_card_kind == "STATS_REPORT"
+
+    @property
+    def is_career_report_active(self) -> bool:
+        return self.is_card_active and self._active_card_kind == "CAREER_REPORT"
 
     def set_visibility_callback(self, callback: Callable[[bool], None] | None) -> None:
         self._on_visibility_changed = callback
@@ -641,6 +653,27 @@ class ClownRadarOverlay(QWidget):
             source=source,
             badge_kind="STATS_REPORT",
             min_width_px=520,
+        )
+
+    def show_career_report(
+        self,
+        title: str,
+        one_liner: str,
+        html_body: str,
+        has_jackpot: bool = False,
+        region: tuple[int, int, int, int] | None = None,
+        source: str = "primary_monitor",
+    ) -> None:
+        """Pop the pure-local Cross-Session Sanctuary Career Loot & ROI Due-Diligence card."""
+        self.show_valkyrie_gossip(
+            title=title,
+            one_liner=one_liner,
+            html_body=html_body,
+            has_jackpot=has_jackpot,
+            region=region,
+            source=source,
+            badge_kind="CAREER_REPORT",
+            min_width_px=560,
         )
 
     def _apply_full_card_geometry(self, apply_immediately: bool = True) -> QRect:

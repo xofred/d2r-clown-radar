@@ -82,11 +82,15 @@ class GlobalHotkeyListener:
         stats_hotkey_spec: str = "f11",
         stats_enabled: bool = True,
         on_stats_trigger: Callable[[str], None] | None = None,
+        career_hotkey_spec: str = "shift+f11",
+        career_enabled: bool = True,
+        on_career_trigger: Callable[[str], None] | None = None,
     ) -> None:
         self._on_trigger = on_trigger
         self._on_escape = on_escape
         self._on_probe_trigger = on_probe_trigger
         self._on_stats_trigger = on_stats_trigger
+        self._on_career_trigger = on_career_trigger
         self._lock = threading.Lock()
 
         self._required_mods, self._target_key = parse_hotkey_spec(hotkey_spec)
@@ -105,6 +109,14 @@ class GlobalHotkeyListener:
             self._stats_mods, self._stats_key = frozenset(), ""
         self._stats_enabled = bool(stats_enabled and self._stats_key)
         self._stats_held: bool = False
+
+        self._career_spec = (career_hotkey_spec or "").strip()
+        if self._career_spec:
+            self._career_mods, self._career_key = parse_hotkey_spec(self._career_spec)
+        else:
+            self._career_mods, self._career_key = frozenset(), ""
+        self._career_enabled = bool(career_enabled and self._career_key and self._on_career_trigger is not None)
+        self._career_held: bool = False
 
         self._pressed_mods: set[str] = set()
         self._listener: keyboard.Listener | None = None
@@ -135,6 +147,17 @@ class GlobalHotkeyListener:
             self._stats_held = False
         logger.info("Stats report hotkey updated to '%s' (enabled=%s)", self._stats_spec, self._stats_enabled)
 
+    def update_career_hotkey(self, career_spec: str, enabled: bool = True) -> None:
+        with self._lock:
+            self._career_spec = (career_spec or "").strip()
+            if self._career_spec:
+                self._career_mods, self._career_key = parse_hotkey_spec(self._career_spec)
+            else:
+                self._career_mods, self._career_key = frozenset(), ""
+            self._career_enabled = bool(enabled and self._career_key and self._on_career_trigger is not None)
+            self._career_held = False
+        logger.info("Career ledger hotkey updated to '%s' (enabled=%s)", self._career_spec, self._career_enabled)
+
     def start(self) -> None:
         if self._listener is not None:
             return
@@ -147,12 +170,15 @@ class GlobalHotkeyListener:
             self._listener.daemon = True
             self._listener.start()
             logger.info(
-                "Global keyboard hotkey listener started (appraise='%s', probe='%s'[enabled=%s], stats='%s'[enabled=%s], Esc=dismiss)",
+                "Global keyboard hotkey listener started (appraise='%s', probe='%s'[enabled=%s], "
+                "stats='%s'[enabled=%s], career='%s'[enabled=%s], Esc=dismiss)",
                 self._hotkey_spec,
                 self._probe_spec,
                 self._probe_enabled,
                 self._stats_spec or "disabled",
                 self._stats_enabled,
+                self._career_spec or "disabled",
+                self._career_enabled,
             )
         except Exception as exc:
             logger.warning("Failed to start global keyboard listener: %s", exc)
@@ -208,8 +234,17 @@ class GlobalHotkeyListener:
                 if self._stats_mods.issubset(self._pressed_mods):
                     matches.append((len(self._stats_mods), "stats", f"keyboard:{self._stats_spec.upper()}"))
 
+            if (
+                self._career_enabled
+                and self._on_career_trigger is not None
+                and token == self._career_key
+                and not self._career_held
+            ):
+                if self._career_mods.issubset(self._pressed_mods):
+                    matches.append((len(self._career_mods), "career", f"keyboard:{self._career_spec.upper()}"))
+
             if matches:
-                # Prefer the most specific modifier chord (e.g. `Shift+F9` over plain `F9`)
+                # Prefer the most specific modifier chord (e.g. `Shift+F11` over plain `F11`)
                 matches.sort(key=lambda item: item[0], reverse=True)
                 _, chosen_kind, chosen_label = matches[0]
                 if chosen_kind == "appraise":
@@ -218,6 +253,8 @@ class GlobalHotkeyListener:
                     self._probe_held = True
                 elif chosen_kind == "stats":
                     self._stats_held = True
+                elif chosen_kind == "career":
+                    self._career_held = True
 
         if chosen_kind == "appraise" and chosen_label:
             logger.info("Keyboard appraisal hotkey triggered via %s", chosen_label)
@@ -228,6 +265,9 @@ class GlobalHotkeyListener:
         elif chosen_kind == "stats" and chosen_label and self._on_stats_trigger is not None:
             logger.info("Stats report hotkey triggered via %s", chosen_label)
             self._on_stats_trigger(chosen_label)
+        elif chosen_kind == "career" and chosen_label and self._on_career_trigger is not None:
+            logger.info("Career ledger hotkey triggered via %s", chosen_label)
+            self._on_career_trigger(chosen_label)
 
     def _handle_release(self, key: keyboard.Key | keyboard.KeyCode | None) -> None:
         token = normalize_key_token(key)
@@ -242,3 +282,5 @@ class GlobalHotkeyListener:
                 self._probe_held = False
             if token == self._stats_key:
                 self._stats_held = False
+            if token == self._career_key:
+                self._career_held = False

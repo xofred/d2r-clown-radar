@@ -33,6 +33,7 @@ from src.d2r_monster_dict import (
 logger = logging.getLogger(__name__)
 
 MIN_VALID_RUN_SECONDS = 2.0
+MIN_HOURLY_RATE_SAMPLE_SECONDS = 300.0
 FALLBACK_DEDUP_WINDOW_SECONDS = 120.0
 FUZZY_FINGERPRINT_WINDOW_SECONDS = 600.0
 
@@ -105,6 +106,40 @@ def is_town_location(*, level_id: int = 0, area_name: str = "") -> bool:
     if area_name:
         return area_name.strip().lower() in TOWN_AREA_NAMES
     return False
+
+
+def _build_area_name_reverse_map() -> dict[str, int]:
+    rev: dict[str, int] = {}
+    for lid, names in LEVEL_NAMES_I18N.items():
+        for nm in names:
+            clean = nm.strip().lower()
+            if clean:
+                rev.setdefault(clean, lid)
+                if clean.startswith("the ") and len(clean) >= 8:
+                    rev.setdefault(clean[4:], lid)
+    return rev
+
+
+_AREA_NAME_LOWER_TO_LEVEL_ID: dict[str, int] = _build_area_name_reverse_map()
+
+
+def resolve_canonical_combat_area(level_id: int, area_name: str) -> tuple[int, str, bool]:
+    """Normalize `(level_id, area_name)` into `(canonical_level_id, fallback_name, is_combat_zone)`.
+
+    Maps localized names across `zh-CN` / `zh-TW` / `en` back to their official `LevelId` when possible,
+    and returns `is_combat_zone=False` for Act Towns or empty locations.
+    """
+    clean_area = (area_name or "").strip()
+    lid = int(level_id) if level_id and int(level_id) > 0 else 0
+    if lid == 0 and clean_area:
+        lid = _AREA_NAME_LOWER_TO_LEVEL_ID.get(clean_area.lower(), 0)
+    if lid == 0 and not clean_area:
+        return 0, "", False
+    if is_town_location(level_id=lid, area_name=clean_area):
+        return lid, clean_area, False
+    if lid > 0:
+        return lid, "", True
+    return 0, clean_area, True
 
 
 def is_no_item_placeholder(item_name: str, one_liner: str = "") -> bool:
@@ -322,6 +357,105 @@ class SessionReportView:
     has_jackpot: bool = False
 
 
+@dataclass(frozen=True, slots=True)
+class CareerHeroRow:
+    """Cross-session productivity & loot ROI summary for a single character."""
+
+    character_name: str
+    runs_count: int
+    combat_runs_count: int
+    combat_sec: float
+    town_sec: float
+    kills_total: int
+    kills_elite: int
+    kills_boss: int
+    exp_gained: int
+    merc_deaths: int
+    unique_items: int
+    upgrade_count: int
+    keep_count: int
+    stash_count: int
+    clown_count: int
+    kills_per_min: float
+    core_rate_pct: float
+    keepable_rate_pct: float
+    core_per_hour: float | None
+    keepable_per_hour: float | None
+
+
+@dataclass(frozen=True, slots=True)
+class CareerAreaRow:
+    """Cross-session pure-field farming time & loot ROI summary for a combat zone."""
+
+    level_id: int
+    area_name: str
+    visits_count: int
+    combat_sec: float
+    unique_items: int
+    upgrade_count: int
+    keep_count: int
+    stash_count: int
+    clown_count: int
+    core_rate_pct: float
+    keepable_rate_pct: float
+    keepable_per_hour: float | None
+
+
+@dataclass(frozen=True, slots=True)
+class CareerHallOfFameItem:
+    """Top-ranked historical non-Clown trophy drop in `stats.db`."""
+
+    verdict: str
+    item_name: str
+    one_liner: str
+    loot_score: int
+    character_name: str
+    area_name: str
+    level_id: int
+    created_at: float = 0.0
+
+
+@dataclass(frozen=True, slots=True)
+class CareerStatsSnapshot:
+    """Cross-session Sanctuary due-diligence snapshot (historical `stats.db` + live active run)."""
+
+    sessions_count: int
+    total_runs: int
+    combat_runs: int
+    has_live_run: bool
+    has_memory_telemetry: bool
+
+    in_game_total_sec: float
+    combat_field_total_sec: float
+    town_total_sec: float
+    avg_combat_run_sec: float
+
+    total_kills: int
+    elite_kills: int
+    boss_kills: int
+    kills_per_min: float
+    merc_deaths: int
+    total_exp_gained: int
+
+    total_calls: int
+    unique_items: int
+    duplicate_calls: int
+    skipped_or_errors: int
+    upgrade_count: int
+    keep_count: int
+    stash_count: int
+    clown_count: int
+    core_hit_rate_pct: float
+    keepable_rate_pct: float
+    items_per_keepable: float
+    core_per_hour: float | None
+    keepable_per_hour: float | None
+
+    hero_rows: tuple[CareerHeroRow, ...] = ()
+    area_rows: tuple[CareerAreaRow, ...] = ()
+    hall_of_fame: tuple[CareerHallOfFameItem, ...] = ()
+
+
 @dataclass(slots=True)
 class _ActiveRunState:
     db_run_id: int | None
@@ -447,6 +581,18 @@ class StatsSqliteStore:
 
                 CREATE INDEX IF NOT EXISTS idx_appraisals_session ON appraisals(session_uuid);
                 CREATE INDEX IF NOT EXISTS idx_runs_session ON runs(session_uuid);
+
+                CREATE TABLE IF NOT EXISTS run_areas (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    run_id INTEGER,
+                    session_uuid TEXT NOT NULL,
+                    run_index INTEGER NOT NULL,
+                    character_name TEXT NOT NULL DEFAULT '',
+                    level_id INTEGER NOT NULL DEFAULT 0,
+                    area_name TEXT NOT NULL DEFAULT '',
+                    combat_sec REAL NOT NULL DEFAULT 0.0
+                );
+                CREATE INDEX IF NOT EXISTS idx_run_areas_run_id ON run_areas(run_id);
                 """
             )
             # Seamless in-place migration for existing Phase 1A / 1B `stats.db` databases
@@ -521,6 +667,7 @@ class StatsSqliteStore:
         kills_boss: int = 0,
         exp_gained: int = 0,
         merc_deaths: int = 0,
+        area_breakdown: list[tuple[int, str, float]] | None = None,
     ) -> int | None:
         with self._lock:
             if self._conn is None:
@@ -553,12 +700,27 @@ class StatsSqliteStore:
                         merc_deaths,
                     ),
                 )
+                run_row_id = int(cur.lastrowid) if cur.lastrowid is not None else None
+                if run_row_id is not None and area_breakdown:
+                    self._conn.executemany(
+                        """
+                        INSERT INTO run_areas(
+                            run_id, session_uuid, run_index, character_name, level_id, area_name, combat_sec
+                        )
+                        VALUES (?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        [
+                            (run_row_id, session_uuid, run_index, character_name, int(lid), str(anm), float(csec))
+                            for lid, anm, csec in area_breakdown
+                            if csec > 0.0
+                        ],
+                    )
                 self._conn.execute(
                     "UPDATE sessions SET ended_at = ?, completed_runs = ? WHERE session_uuid = ?",
                     (ended_at, run_index, session_uuid),
                 )
                 self._conn.commit()
-                return int(cur.lastrowid) if cur.lastrowid is not None else None
+                return run_row_id
             except Exception as exc:
                 logger.debug("SQLite insert_completed_run skipped: %s", exc)
                 return None
@@ -611,6 +773,45 @@ class StatsSqliteStore:
                 self._conn.commit()
             except Exception as exc:
                 logger.debug("SQLite insert_appraisal skipped: %s", exc)
+
+    def fetch_career_raw_data(
+        self,
+    ) -> tuple[list[tuple[object, ...]], list[tuple[object, ...]], list[tuple[object, ...]]] | None:
+        """Load all persisted `(runs_rows, run_areas_rows, appraisals_rows)` for Career Ledger aggregation."""
+        with self._lock:
+            if self._conn is None:
+                return None
+            try:
+                runs_rows = self._conn.execute(
+                    """
+                    SELECT id, session_uuid, run_index, character_name, area_name, primary_level_id,
+                           duration_sec, combat_sec, town_sec,
+                           kills_total, kills_elite, kills_boss, exp_gained, merc_deaths
+                    FROM runs
+                    ORDER BY id ASC
+                    """
+                ).fetchall()
+                run_areas_rows = self._conn.execute(
+                    """
+                    SELECT run_id, level_id, area_name, combat_sec
+                    FROM run_areas
+                    WHERE combat_sec > 0.0
+                    ORDER BY id ASC
+                    """
+                ).fetchall()
+                appraisals_rows = self._conn.execute(
+                    """
+                    SELECT id, session_uuid, run_index, created_at, character_name,
+                           area_name, level_id, item_name, fingerprint, is_duplicate,
+                           verdict, loot_score, one_liner
+                    FROM appraisals
+                    ORDER BY id ASC
+                    """
+                ).fetchall()
+                return runs_rows, run_areas_rows, appraisals_rows
+            except Exception as exc:
+                logger.warning("SQLite fetch_career_raw_data failed: %s", exc)
+                return None
 
     def close(self) -> None:
         with self._lock:
@@ -679,6 +880,13 @@ class SessionStatsTracker:
         self._boss_kills: int = 0
         self._merc_deaths: int = 0
         self._char_combat_states: dict[str, _CharCombatState] = {}
+
+        # In-memory career fallback archive used ONLY when `db_path is None` (or SQLite open failed)
+        self._mem_runs_archive: list[tuple[object, ...]] = []
+        self._mem_run_areas_archive: list[tuple[object, ...]] = []
+        self._mem_appraisals_archive: list[tuple[object, ...]] = []
+        self._mem_next_run_id: int = 1
+        self._mem_next_app_id: int = 1
 
         self.reset_session(now_mono=now_mono, now_epoch=now_epoch)
 
@@ -911,6 +1119,14 @@ class SessionStatsTracker:
             else 0
         )
         prim_lid, prim_area = self._resolve_primary_run_area(run, self._last_combat_area)
+        area_breakdown: list[tuple[int, str, float]] = []
+        for lid, csec in sorted(run.level_combat_sec.items()):
+            if lid > 0 and csec > 0.0 and not is_town_level_id(lid):
+                area_breakdown.append((lid, get_level_name_i18n(lid, "zh-CN"), csec))
+        for anm, csec in sorted(run.area_name_combat_sec.items()):
+            if anm and csec > 0.0 and not is_town_location(area_name=anm):
+                area_breakdown.append((0, anm, csec))
+
         if self._store is not None:
             self._store.insert_completed_run(
                 session_uuid=self._session_uuid,
@@ -928,7 +1144,31 @@ class SessionStatsTracker:
                 kills_boss=run.kills_boss,
                 exp_gained=run_exp_gained,
                 merc_deaths=run.merc_deaths,
+                area_breakdown=area_breakdown,
             )
+        else:
+            rid = self._mem_next_run_id
+            self._mem_next_run_id += 1
+            self._mem_runs_archive.append(
+                (
+                    rid,
+                    self._session_uuid,
+                    self._completed_runs,
+                    c_name,
+                    prim_area,
+                    prim_lid,
+                    dur,
+                    combat_dur,
+                    town_dur,
+                    run.kills_total,
+                    run.kills_elite,
+                    run.kills_boss,
+                    run_exp_gained,
+                    run.merc_deaths,
+                )
+            )
+            for lid, anm, csec in area_breakdown:
+                self._mem_run_areas_archive.append((rid, lid, anm, csec))
 
     def observe_game_state(
         self,
@@ -1288,6 +1528,26 @@ class SessionStatsTracker:
                     one_liner=clean_oneliner,
                     web_searched=web_searched,
                 )
+            else:
+                aid = self._mem_next_app_id
+                self._mem_next_app_id += 1
+                self._mem_appraisals_archive.append(
+                    (
+                        aid,
+                        self._session_uuid,
+                        cur_run_num,
+                        epoch,
+                        attr_char,
+                        attr_area,
+                        attr_lvl_id,
+                        clean_name,
+                        canon_fp or canon_name,
+                        1 if is_dup else 0,
+                        norm_verdict,
+                        score,
+                        clean_oneliner,
+                    )
+                )
 
             if is_dup:
                 self._duplicate_calls += 1
@@ -1485,6 +1745,461 @@ class SessionStatsTracker:
                 combat_runs_completed=self._combat_runs_completed,
                 avg_combat_run_sec=avg_combat_run,
             )
+
+    def career_snapshot(self, *, now_mono: float | None = None) -> CareerStatsSnapshot:
+        """Aggregate all-time `stats.db` history + current live unfinished run into a Career Due-Diligence Snapshot."""
+        mono = time.monotonic() if now_mono is None else now_mono
+        with self._lock:
+            raw_db = self._store.fetch_career_raw_data() if self._store is not None else None
+            if raw_db is not None:
+                runs_rows, run_areas_rows, appraisals_rows = raw_db
+            else:
+                runs_rows = list(self._mem_runs_archive)
+                run_areas_rows = list(self._mem_run_areas_archive)
+                appraisals_rows = list(self._mem_appraisals_archive)
+
+            skipped_now = self._skipped_or_errors
+            cur_suid = self._session_uuid
+
+            # Snapshot live active run (if >= MIN_VALID_RUN_SECONDS) without finalizing/mutating it
+            has_live_run = False
+            live_char = ""
+            live_dur = 0.0
+            live_combat_sec = 0.0
+            live_town_sec = 0.0
+            live_kills = 0
+            live_elites = 0
+            live_bosses = 0
+            live_merc_rips = 0
+            live_exp_gained = 0
+            live_area_entries: list[tuple[int, str, float]] = []
+
+            if self._active_run is not None:
+                ar = self._active_run
+                cand_dur = max(0.0, mono - ar.started_mono)
+                if cand_dur >= MIN_VALID_RUN_SECONDS:
+                    has_live_run = True
+                    live_dur = cand_dur
+                    pending_dt = max(0.0, mono - ar.last_tick_mono)
+                    in_town_now = bool(ar.area_known and ar.currently_in_town)
+                    live_combat_sec = max(0.0, ar.combat_sec + (0.0 if in_town_now else pending_dt))
+                    live_town_sec = max(0.0, ar.town_sec + (pending_dt if in_town_now else 0.0))
+                    live_char = (ar.character_name or self._character_name).strip()
+                    live_kills = ar.kills_total
+                    live_elites = ar.kills_elite
+                    live_bosses = ar.kills_boss
+                    live_merc_rips = ar.merc_deaths
+                    if ar.start_exp_u32 is not None and ar.latest_exp_u32 is not None:
+                        live_exp_gained = ar.latest_exp_u32 - ar.start_exp_u32
+
+                    lvl_map = dict(ar.level_combat_sec)
+                    nm_map = dict(ar.area_name_combat_sec)
+                    if not in_town_now and pending_dt > 0.0:
+                        if ar.current_level_id > 0 and not is_town_level_id(ar.current_level_id):
+                            lvl_map[ar.current_level_id] = lvl_map.get(ar.current_level_id, 0.0) + pending_dt
+                        elif ar.current_area_name and not is_town_location(area_name=ar.current_area_name):
+                            nm_map[ar.current_area_name] = nm_map.get(ar.current_area_name, 0.0) + pending_dt
+
+                    for lid, csec in sorted(lvl_map.items()):
+                        if lid > 0 and csec > 0.0 and not is_town_level_id(lid):
+                            live_area_entries.append((lid, get_level_name_i18n(lid, "zh-CN"), csec))
+                    for anm, csec in sorted(nm_map.items()):
+                        if anm and csec > 0.0 and not is_town_location(area_name=anm):
+                            live_area_entries.append((0, anm, csec))
+                    if not live_area_entries and live_combat_sec > 0.0:
+                        if ar.primary_combat_level_id > 0:
+                            live_area_entries.append(
+                                (
+                                    ar.primary_combat_level_id,
+                                    get_level_name_i18n(ar.primary_combat_level_id, "zh-CN"),
+                                    live_combat_sec,
+                                )
+                            )
+                        elif ar.area_name:
+                            live_area_entries.append((0, ar.area_name, live_combat_sec))
+
+        # --- Aggregate outside lock over immutable snapshot tuples ---
+        active_sessions: set[str] = set()
+        if has_live_run or skipped_now > 0:
+            active_sessions.add(cur_suid)
+
+        run_areas_by_run: dict[int, list[tuple[int, str, float]]] = {}
+        for ra_row in run_areas_rows:
+            r_id = int(ra_row[0])  # type: ignore[arg-type]
+            r_lid = int(ra_row[1] or 0)  # type: ignore[arg-type]
+            r_anm = str(ra_row[2] or "")
+            r_csec = float(ra_row[3] or 0.0)  # type: ignore[arg-type]
+            if r_csec > 0.0:
+                run_areas_by_run.setdefault(r_id, []).append((r_lid, r_anm, r_csec))
+
+        total_runs = 0
+        combat_runs = 0
+        in_game_total_sec = 0.0
+        combat_total_sec = 0.0
+        town_total_sec = 0.0
+        total_kills = 0
+        elite_kills = 0
+        boss_kills = 0
+        merc_deaths = 0
+        total_exp_gained = 0
+
+        # hero_name -> mutable dict
+        hero_acc: dict[str, dict[str, float | int]] = {}
+        # (canonical_level_id, fallback_area_name) -> mutable dict
+        area_acc: dict[tuple[int, str], dict[str, float | int]] = {}
+
+        def _ensure_hero(cname: str) -> dict[str, float | int]:
+            rec = hero_acc.get(cname)
+            if rec is None:
+                rec = {
+                    "runs": 0,
+                    "combat_runs": 0,
+                    "combat_sec": 0.0,
+                    "town_sec": 0.0,
+                    "kills": 0,
+                    "elites": 0,
+                    "bosses": 0,
+                    "exp": 0,
+                    "merc_rips": 0,
+                    "uniq": 0,
+                    "UPGRADE": 0,
+                    "KEEP": 0,
+                    "STASH": 0,
+                    "CLOWN": 0,
+                }
+                hero_acc[cname] = rec
+            return rec
+
+        def _ensure_area(akey: tuple[int, str]) -> dict[str, float | int]:
+            rec = area_acc.get(akey)
+            if rec is None:
+                rec = {
+                    "visits": 0,
+                    "combat_sec": 0.0,
+                    "uniq": 0,
+                    "UPGRADE": 0,
+                    "KEEP": 0,
+                    "STASH": 0,
+                    "CLOWN": 0,
+                }
+                area_acc[akey] = rec
+            return rec
+
+        def _ingest_area_time(lid: int, anm: str, csec: float) -> None:
+            if csec <= 0.0:
+                return
+            c_lid, c_nm, is_combat = resolve_canonical_combat_area(lid, anm)
+            if not is_combat:
+                return
+            arec = _ensure_area((c_lid, c_nm))
+            arec["combat_sec"] = float(arec["combat_sec"]) + csec
+            if csec >= MIN_VALID_RUN_SECONDS:
+                arec["visits"] = int(arec["visits"]) + 1
+
+        for r_row in runs_rows:
+            r_id = int(r_row[0])  # type: ignore[arg-type]
+            r_suid = str(r_row[1] or "")
+            cname = str(r_row[3] or "").strip()
+            anm = str(r_row[4] or "").strip()
+            p_lid = int(r_row[5] or 0)  # type: ignore[arg-type]
+            dur = max(0.0, float(r_row[6] or 0.0))  # type: ignore[arg-type]
+            c_sec = max(0.0, float(r_row[7] or 0.0))  # type: ignore[arg-type]
+            t_sec = max(0.0, float(r_row[8] or 0.0))  # type: ignore[arg-type]
+            kt = max(0, int(r_row[9] or 0))  # type: ignore[arg-type]
+            ke = max(0, int(r_row[10] or 0))  # type: ignore[arg-type]
+            kb = max(0, int(r_row[11] or 0))  # type: ignore[arg-type]
+            xg = int(r_row[12] or 0)  # type: ignore[arg-type]
+            mr = max(0, int(r_row[13] or 0))  # type: ignore[arg-type]
+
+            if dur < MIN_VALID_RUN_SECONDS:
+                continue
+            if r_suid:
+                active_sessions.add(r_suid)
+
+            # Backward-compatible fallback for pre-Phase-2A `v1.5.0` runs (`combat_sec == 0` AND `town_sec == 0`)
+            if c_sec <= 0.0 and t_sec <= 0.0 and dur > 0.0:
+                eff_c_sec = dur
+            else:
+                eff_c_sec = c_sec
+
+            total_runs += 1
+            if eff_c_sec >= MIN_VALID_RUN_SECONDS:
+                combat_runs += 1
+            in_game_total_sec += dur
+            combat_total_sec += eff_c_sec
+            town_total_sec += t_sec
+            total_kills += kt
+            elite_kills += ke
+            boss_kills += kb
+            merc_deaths += mr
+            total_exp_gained += xg
+
+            if cname:
+                hrec = _ensure_hero(cname)
+                hrec["runs"] = int(hrec["runs"]) + 1
+                if eff_c_sec >= MIN_VALID_RUN_SECONDS:
+                    hrec["combat_runs"] = int(hrec["combat_runs"]) + 1
+                hrec["combat_sec"] = float(hrec["combat_sec"]) + eff_c_sec
+                hrec["town_sec"] = float(hrec["town_sec"]) + t_sec
+                hrec["kills"] = int(hrec["kills"]) + kt
+                hrec["elites"] = int(hrec["elites"]) + ke
+                hrec["bosses"] = int(hrec["bosses"]) + kb
+                hrec["exp"] = int(hrec["exp"]) + xg
+                hrec["merc_rips"] = int(hrec["merc_rips"]) + mr
+
+            sub_areas = run_areas_by_run.get(r_id)
+            if sub_areas:
+                for s_lid, s_anm, s_csec in sub_areas:
+                    _ingest_area_time(s_lid, s_anm, s_csec)
+            elif eff_c_sec > 0.0:
+                _ingest_area_time(p_lid, anm, eff_c_sec)
+
+        if has_live_run:
+            total_runs += 1
+            if live_combat_sec >= MIN_VALID_RUN_SECONDS:
+                combat_runs += 1
+            in_game_total_sec += live_dur
+            combat_total_sec += live_combat_sec
+            town_total_sec += live_town_sec
+            total_kills += live_kills
+            elite_kills += live_elites
+            boss_kills += live_bosses
+            merc_deaths += live_merc_rips
+            total_exp_gained += live_exp_gained
+
+            if live_char:
+                hrec = _ensure_hero(live_char)
+                hrec["runs"] = int(hrec["runs"]) + 1
+                if live_combat_sec >= MIN_VALID_RUN_SECONDS:
+                    hrec["combat_runs"] = int(hrec["combat_runs"]) + 1
+                hrec["combat_sec"] = float(hrec["combat_sec"]) + live_combat_sec
+                hrec["town_sec"] = float(hrec["town_sec"]) + live_town_sec
+                hrec["kills"] = int(hrec["kills"]) + live_kills
+                hrec["elites"] = int(hrec["elites"]) + live_elites
+                hrec["bosses"] = int(hrec["bosses"]) + live_bosses
+                hrec["exp"] = int(hrec["exp"]) + live_exp_gained
+                hrec["merc_rips"] = int(hrec["merc_rips"]) + live_merc_rips
+
+            for l_lid, l_anm, l_csec in live_area_entries:
+                _ingest_area_time(l_lid, l_anm, l_csec)
+
+        unique_items = 0
+        duplicate_calls = 0
+        verdict_totals = {"UPGRADE": 0, "KEEP": 0, "STASH": 0, "CLOWN": 0}
+        hof_candidates: list[tuple[tuple[int, int, int], str, CareerHallOfFameItem]] = []
+
+        for a_row in appraisals_rows:
+            a_id = int(a_row[0])  # type: ignore[arg-type]
+            a_suid = str(a_row[1] or "")
+            a_created = float(a_row[3] or 0.0)  # type: ignore[arg-type]
+            a_char = str(a_row[4] or "").strip()
+            a_area = str(a_row[5] or "").strip()
+            a_lid = int(a_row[6] or 0)  # type: ignore[arg-type]
+            a_item = str(a_row[7] or "").strip()
+            a_fp = str(a_row[8] or "").strip()
+            a_dup = int(a_row[9] or 0) != 0  # type: ignore[arg-type]
+            a_verd = str(a_row[10] or "CLOWN").strip().upper()
+            if a_verd not in VERDICT_TIER_RANK:
+                a_verd = "CLOWN"
+            a_score = clamp_loot_score(a_row[11], a_verd)
+            a_one = str(a_row[12] or "").strip()
+
+            if a_suid:
+                active_sessions.add(a_suid)
+
+            if a_dup:
+                duplicate_calls += 1
+                continue
+
+            unique_items += 1
+            verdict_totals[a_verd] += 1
+
+            if a_char:
+                hrec = _ensure_hero(a_char)
+                hrec["uniq"] = int(hrec["uniq"]) + 1
+                hrec[a_verd] = int(hrec[a_verd]) + 1
+
+            c_lid, c_nm, is_combat = resolve_canonical_combat_area(a_lid, a_area)
+            if is_combat:
+                arec = _ensure_area((c_lid, c_nm))
+                arec["uniq"] = int(arec["uniq"]) + 1
+                arec[a_verd] = int(arec[a_verd]) + 1
+
+            t_rank = VERDICT_TIER_RANK[a_verd]
+            if t_rank > 0:
+                hof_item = CareerHallOfFameItem(
+                    verdict=a_verd,
+                    item_name=a_item,
+                    one_liner=a_one,
+                    loot_score=a_score,
+                    character_name=a_char,
+                    area_name=get_level_name_i18n(c_lid, "zh-CN") if c_lid > 0 else a_area,
+                    level_id=c_lid if c_lid > 0 else a_lid,
+                    created_at=a_created,
+                )
+                hof_candidates.append(((t_rank, a_score, a_id), canonicalize_fingerprint(a_fp), hof_item))
+
+        hof_candidates.sort(key=lambda x: x[0], reverse=True)
+        hall_of_fame: list[CareerHallOfFameItem] = []
+        seen_hof_multi_fps: set[str] = set()
+        for _rk, cfp, h_item in hof_candidates:
+            if cfp and "|" in cfp:
+                if cfp in seen_hof_multi_fps:
+                    continue
+                seen_hof_multi_fps.add(cfp)
+            hall_of_fame.append(h_item)
+            if len(hall_of_fame) >= 5:
+                break
+
+        hero_rows_list: list[CareerHeroRow] = []
+        for cname, hr in hero_acc.items():
+            h_csec = float(hr["combat_sec"])
+            h_uniq = int(hr["uniq"])
+            h_up = int(hr["UPGRADE"])
+            h_kp = int(hr["KEEP"])
+            h_st = int(hr["STASH"])
+            h_cl = int(hr["CLOWN"])
+            h_core = h_up + h_kp
+            h_keepable = h_core + h_st
+            h_kills = int(hr["kills"])
+            hero_rows_list.append(
+                CareerHeroRow(
+                    character_name=cname,
+                    runs_count=int(hr["runs"]),
+                    combat_runs_count=int(hr["combat_runs"]),
+                    combat_sec=h_csec,
+                    town_sec=float(hr["town_sec"]),
+                    kills_total=h_kills,
+                    kills_elite=int(hr["elites"]),
+                    kills_boss=int(hr["bosses"]),
+                    exp_gained=int(hr["exp"]),
+                    merc_deaths=int(hr["merc_rips"]),
+                    unique_items=h_uniq,
+                    upgrade_count=h_up,
+                    keep_count=h_kp,
+                    stash_count=h_st,
+                    clown_count=h_cl,
+                    kills_per_min=(h_kills * 60.0 / h_csec) if (h_kills > 0 and h_csec >= 5.0) else 0.0,
+                    core_rate_pct=(h_core * 100.0 / h_uniq) if h_uniq > 0 else 0.0,
+                    keepable_rate_pct=(h_keepable * 100.0 / h_uniq) if h_uniq > 0 else 0.0,
+                    core_per_hour=(h_core * 3600.0 / h_csec) if h_csec >= MIN_HOURLY_RATE_SAMPLE_SECONDS else None,
+                    keepable_per_hour=(
+                        (h_keepable * 3600.0 / h_csec) if h_csec >= MIN_HOURLY_RATE_SAMPLE_SECONDS else None
+                    ),
+                )
+            )
+        hero_rows_list.sort(
+            key=lambda h: (
+                round(h.combat_sec, 1),
+                h.upgrade_count + h.keep_count + h.stash_count,
+                h.unique_items,
+                h.runs_count,
+            ),
+            reverse=True,
+        )
+
+        area_rows_list: list[CareerAreaRow] = []
+        for (a_lid, a_nm), ar_d in area_acc.items():
+            a_csec = float(ar_d["combat_sec"])
+            a_uniq = int(ar_d["uniq"])
+            a_up = int(ar_d["UPGRADE"])
+            a_kp = int(ar_d["KEEP"])
+            a_st = int(ar_d["STASH"])
+            a_cl = int(ar_d["CLOWN"])
+            a_core = a_up + a_kp
+            a_keepable = a_core + a_st
+            disp_nm = get_level_name_i18n(a_lid, "zh-CN") if a_lid > 0 else a_nm
+            area_rows_list.append(
+                CareerAreaRow(
+                    level_id=a_lid,
+                    area_name=disp_nm,
+                    visits_count=max(int(ar_d["visits"]), 1 if a_uniq > 0 else 0),
+                    combat_sec=a_csec,
+                    unique_items=a_uniq,
+                    upgrade_count=a_up,
+                    keep_count=a_kp,
+                    stash_count=a_st,
+                    clown_count=a_cl,
+                    core_rate_pct=(a_core * 100.0 / a_uniq) if a_uniq > 0 else 0.0,
+                    keepable_rate_pct=(a_keepable * 100.0 / a_uniq) if a_uniq > 0 else 0.0,
+                    keepable_per_hour=(
+                        (a_keepable * 3600.0 / a_csec) if a_csec >= MIN_HOURLY_RATE_SAMPLE_SECONDS else None
+                    ),
+                )
+            )
+        area_rows_list.sort(
+            key=lambda a: (
+                1 if (a.unique_items > 0 or a.combat_sec >= 600.0) else 0,
+                round(a.combat_sec, 1),
+                a.upgrade_count + a.keep_count + a.stash_count,
+                a.unique_items,
+            ),
+            reverse=True,
+        )
+
+        up_tot = verdict_totals["UPGRADE"]
+        kp_tot = verdict_totals["KEEP"]
+        st_tot = verdict_totals["STASH"]
+        cl_tot = verdict_totals["CLOWN"]
+        core_tot = up_tot + kp_tot
+        keepable_tot = core_tot + st_tot
+        total_calls = unique_items + duplicate_calls + skipped_now
+
+        avg_combat_run = (
+            (combat_total_sec / combat_runs)
+            if combat_runs > 0
+            else ((in_game_total_sec / total_runs) if total_runs > 0 else 0.0)
+        )
+        kills_pm = (
+            (total_kills * 60.0 / combat_total_sec)
+            if (total_kills > 0 and combat_total_sec >= 5.0)
+            else 0.0
+        )
+        core_ph = (
+            (core_tot * 3600.0 / combat_total_sec)
+            if combat_total_sec >= MIN_HOURLY_RATE_SAMPLE_SECONDS
+            else None
+        )
+        keep_ph = (
+            (keepable_tot * 3600.0 / combat_total_sec)
+            if combat_total_sec >= MIN_HOURLY_RATE_SAMPLE_SECONDS
+            else None
+        )
+        has_mem = bool(total_runs > 0 or combat_total_sec > 0.0 or total_kills > 0)
+
+        return CareerStatsSnapshot(
+            sessions_count=len(active_sessions),
+            total_runs=total_runs,
+            combat_runs=combat_runs,
+            has_live_run=has_live_run,
+            has_memory_telemetry=has_mem,
+            in_game_total_sec=in_game_total_sec,
+            combat_field_total_sec=combat_total_sec,
+            town_total_sec=town_total_sec,
+            avg_combat_run_sec=avg_combat_run,
+            total_kills=total_kills,
+            elite_kills=elite_kills,
+            boss_kills=boss_kills,
+            kills_per_min=kills_pm,
+            merc_deaths=merc_deaths,
+            total_exp_gained=total_exp_gained,
+            total_calls=total_calls,
+            unique_items=unique_items,
+            duplicate_calls=duplicate_calls,
+            skipped_or_errors=skipped_now,
+            upgrade_count=up_tot,
+            keep_count=kp_tot,
+            stash_count=st_tot,
+            clown_count=cl_tot,
+            core_hit_rate_pct=(core_tot * 100.0 / unique_items) if unique_items > 0 else 0.0,
+            keepable_rate_pct=(keepable_tot * 100.0 / unique_items) if unique_items > 0 else 0.0,
+            items_per_keepable=(unique_items / keepable_tot) if keepable_tot > 0 else 0.0,
+            core_per_hour=core_ph,
+            keepable_per_hour=keep_ph,
+            hero_rows=tuple(hero_rows_list),
+            area_rows=tuple(area_rows_list),
+            hall_of_fame=tuple(hall_of_fame),
+        )
 
     def close(
         self,
@@ -2047,5 +2762,361 @@ def format_session_report_card(
         title=title,
         one_liner=one_liner,
         html_body=sec1_html + combat_html + sec2_html + sec3_html,
+        has_jackpot=has_jackpot,
+    )
+
+
+def format_duration_hm_compact(seconds: float) -> str:
+    """Format multi-hour career durations compactly (`45s`, `8m 20s`, `47m`, `6h 47m`)."""
+    total = max(0, int(round(seconds)))
+    if total < 60:
+        return f"{total}s"
+    if total < 600:
+        mins, secs = divmod(total, 60)
+        return f"{mins}m {secs:02d}s" if secs > 0 else f"{mins}m"
+    if total < 3600:
+        return f"{total // 60}m"
+    hrs, rem = divmod(total, 3600)
+    return f"{hrs}h {rem // 60:02d}m"
+
+
+def format_career_report_card(
+    snap: CareerStatsSnapshot,
+    lang: str = "zh-CN",
+) -> SessionReportView:
+    """Render cross-session `CareerStatsSnapshot` into a tri-language Sanctuary Due-Diligence HTML card."""
+    li = _lang_idx(lang)
+
+    base_title = (
+        "庇护之地 · 生涯历史总账",
+        "聖休亞瑞 · 生涯歷史總帳",
+        "Sanctuary · Career Loot & ROI Ledger",
+    )[li]
+    if snap.has_memory_telemetry and snap.total_runs > 0:
+        live_tag = (" · 含当前局", " · 含目前局", " · incl. live")[li] if snap.has_live_run else ""
+        sub_meta = (
+            f"累计 {max(1, snap.sessions_count)} 场 / {snap.total_runs} 把{live_tag}",
+            f"累計 {max(1, snap.sessions_count)} 場 / {snap.total_runs} 把{live_tag}",
+            f"{max(1, snap.sessions_count)} sess / {snap.total_runs} runs{live_tag}",
+        )[li]
+        title = f"{base_title}  ·  {sub_meta}"
+    elif snap.sessions_count > 0:
+        sub_meta = (
+            f"累计 {snap.sessions_count} 场开荒",
+            f"累計 {snap.sessions_count} 場拓荒",
+            f"{snap.sessions_count} session(s)",
+        )[li]
+        title = f"{base_title}  ·  {sub_meta}"
+    else:
+        title = base_title
+
+    core_tot = snap.upgrade_count + snap.keep_count
+    keepable_tot = core_tot + snap.stash_count
+    has_jackpot = core_tot > 0
+
+    if snap.total_runs == 0 and snap.unique_items == 0:
+        one_liner = (
+            "📜 生涯账本已就绪——每次鉴宝与单机刷图均自动永久沉淀至 stats.db！",
+            "📜 生涯帳本已就緒——每次鑑寶與單機刷圖均自動永久沉澱至 stats.db！",
+            "📜 Career ledger ready—every appraisal and SSF run is permanently logged in stats.db!",
+        )[li]
+        empty_msg = (
+            "尚无历史刷图或鉴宝数据。对准装备按 F9 鉴宝（或开启单机只读内存刷图）即可自动积累跨天角色产能与地图回报率榜！",
+            "尚無歷史刷圖或鑑寶資料。對準裝備按 F9 鑑寶（或開啟單機唯讀記憶體刷圖）即可自動累積跨天角色產能與地圖回報率榜！",
+            "No historical runs or appraisals yet. Appraise items with F9 (or farm in offline memory mode) to build your Hero & Map ROI rankings!",
+        )[li]
+        body = (
+            f'<div style="padding:6px 8px; background-color:rgba(255,255,255,10); '
+            f'border-radius:4px; line-height:1.48; color:#CFC6B8;">{html.escape(empty_msg)}</div>'
+        )
+        return SessionReportView(title=title, one_liner=one_liner, html_body=body, has_jackpot=False)
+
+    if core_tot > 0:
+        kp_w = "keep" if core_tot == 1 else "keeps"
+        st_w = "piece" if snap.stash_count == 1 else "pieces"
+        up_w = "upgrade" if snap.upgrade_count == 1 else "upgrades"
+        if snap.upgrade_count > 0:
+            one_liner = (
+                f"🏛️ 生涯累计入库 {core_tot} 件核心好货（含 {snap.upgrade_count} 件直接换上），庇护之地尽调报告如下！",
+                f"🏛️ 生涯累計入庫 {core_tot} 件核心好貨（含 {snap.upgrade_count} 件直接換上），聖休亞瑞盡調報告如下！",
+                f"🏛️ {core_tot} career GG {kp_w} banked ({snap.upgrade_count} direct {up_w})—Sanctuary ROI audit ready!",
+            )[li]
+        else:
+            one_liner = (
+                f"👑 生涯累计斩获 {core_tot} 件核心好货、{snap.stash_count} 件备胎，各角色与刷图圣地回报率如下！",
+                f"👑 生涯累計斬獲 {core_tot} 件核心好貨、{snap.stash_count} 件備胎，各角色與刷圖聖地回報率如下！",
+                f"👑 {core_tot} career GG {kp_w} & {snap.stash_count} stash {st_w}—Hero & Zone ROI audit below!",
+            )[li]
+    elif snap.stash_count > 0:
+        one_liner = (
+            f"💎 生涯已储备 {snap.stash_count} 件潜力备胎（共鉴 {snap.unique_items} 件），传家宝大奖正在路上！",
+            f"💎 生涯已儲備 {snap.stash_count} 件潛力備胎（共鑑 {snap.unique_items} 件），傳家寶大獎正在路上！",
+            f"💎 {snap.stash_count} career stash pieces banked across {snap.unique_items} items—first trophy awaits!",
+        )[li]
+    else:
+        one_liner = (
+            f"⚔️ 生涯累计已刷 {snap.total_runs} 把、鉴宝 {snap.unique_items} 件——攒够人品静待第一道传家宝金光！",
+            f"⚔️ 生涯累計已刷 {snap.total_runs} 把、鑑寶 {snap.unique_items} 件——攢夠人品靜待第一道傳家寶金光！",
+            f"⚔️ {snap.total_runs} career runs & {snap.unique_items} items appraised—pity timer charging for your first trophy!",
+        )[li]
+
+    blocks: list[str] = []
+
+    # --- Block 1: Global Career Totals (Combat + Appraisals) ---
+    b1_lines: list[str] = []
+    if snap.has_memory_telemetry:
+        field_s = format_duration_hm_compact(snap.combat_field_total_sec)
+        town_s = format_duration_hm_compact(snap.town_total_sec)
+        avg_s = format_duration_ms_short(snap.avg_combat_run_sec)
+        lbl_time = ("生涯刷图", "生涯刷圖", "Career Time")[li]
+        lbl_field = ("野外", "野外", "Field")[li]
+        lbl_town = ("城镇", "城鎮", "Town")[li]
+        run_summary = (
+            f"速刷\u00a0{snap.total_runs}把 (均\u00a0{avg_s})",
+            f"速刷\u00a0{snap.total_runs}把 (均\u00a0{avg_s})",
+            f"{snap.total_runs}\u00a0runs (avg\u00a0{avg_s})",
+        )[li]
+        b1_lines.append(
+            f'<span style="color:#A89B87; font-weight:600;">⏱️ {lbl_time}:</span> '
+            f'<span style="color:#72F29C; font-weight:700;">{lbl_field}\u00a0{html.escape(field_s)}</span> '
+            f'<span style="color:#9A9082; font-size:11.5px;">({lbl_town}\u00a0{html.escape(town_s)})</span>'
+            f'&nbsp;<span style="color:#6E6559;">|</span>&nbsp;'
+            f'<span style="color:#E5C278; font-weight:600;">🔄 {html.escape(run_summary)}</span>'
+        )
+        if snap.total_kills > 0 or snap.merc_deaths > 0:
+            lbl_slay = ("生涯屠魔", "生涯屠魔", "Career Kills")[li]
+            u_mob = (" 怪", " 怪", "")[li]
+            r_u = ("/分", "/分", "/min")[li]
+            l_el = ("👑精英", "👑精英", "👑Elite")[li]
+            l_bs = ("💀首领", "💀首領", "💀Boss")[li]
+            l_mc = (
+                f"⚰️米山\u00a0{snap.merc_deaths}",
+                f"⚰️米山\u00a0{snap.merc_deaths}",
+                f"⚰️Merc\u00a0{snap.merc_deaths}",
+            )[li]
+            b1_lines.append(
+                f'<span style="color:#A89B87; font-weight:600;">⚔️ {lbl_slay}:</span> '
+                f'<span style="color:#F5EBD6; font-weight:800;">{snap.total_kills:,}{u_mob}</span> '
+                f'<span style="color:#9FD8E5; font-size:11.5px;">({snap.kills_per_min:.1f}{r_u})</span>'
+                f'&nbsp;<span style="color:#6E6559;">·</span>&nbsp;'
+                f'<span style="color:#F5CA6E; font-weight:700;">{l_el}\u00a0{snap.elite_kills:,}</span>'
+                f'&nbsp;<span style="color:#6E6559;">·</span>&nbsp;'
+                f'<span style="color:#FF8B7B; font-weight:700;">{l_bs}\u00a0{snap.boss_kills:,}</span>'
+                f'&nbsp;<span style="color:#6E6559;">·</span>&nbsp;'
+                f'<span style="color:#CFC6B8; font-weight:600;">{html.escape(l_mc)}</span>'
+            )
+
+    lbl_loot = ("生涯鉴宝", "生涯鑑寶", "Career Loot")[li]
+    uniq_txt = (
+        f"{snap.unique_items}\u00a0件有效",
+        f"{snap.unique_items}\u00a0件有效",
+        f"{snap.unique_items}\u00a0unique",
+    )[li]
+    call_note = (
+        f"(调用\u00a0{snap.total_calls})",
+        f"(呼叫\u00a0{snap.total_calls})",
+        f"({snap.total_calls}\u00a0calls)",
+    )[li]
+    t_up_s = ("🔥换上", "🔥換上", "🔥Up")[li]
+    t_kp_s = ("👑好货", "👑好貨", "👑Keep")[li]
+    t_st_s = ("💎备胎", "💎備胎", "💎Stash")[li]
+    t_cl_s = ("🤡小丑", "🤡小丑", "🤡Charsi")[li]
+    b1_lines.append(
+        f'<span style="color:#A89B87; font-weight:600;">🔍 {lbl_loot}:</span> '
+        f'<span style="color:#FFE082; font-weight:700;">{html.escape(uniq_txt)}</span> '
+        f'<span style="color:#9A9082; font-size:11.5px;">{html.escape(call_note)}</span>'
+        f'&nbsp;<span style="color:#6E6559;">|</span>&nbsp;'
+        f'<span style="color:#46FF86; font-weight:700;">{t_up_s}\u00a0{snap.upgrade_count}</span>'
+        f'&nbsp;<span style="color:#6E6559;">·</span>&nbsp;'
+        f'<span style="color:#F5CA6E; font-weight:700;">{t_kp_s}\u00a0{snap.keep_count}</span>'
+        f'&nbsp;<span style="color:#6E6559;">·</span>&nbsp;'
+        f'<span style="color:#75BFFF; font-weight:700;">{t_st_s}\u00a0{snap.stash_count}</span>'
+        f'&nbsp;<span style="color:#6E6559;">·</span>&nbsp;'
+        f'<span style="color:#FF7B73; font-weight:700;">{t_cl_s}\u00a0{snap.clown_count}</span>'
+    )
+
+    lbl_roi = ("出货回报", "出貨回報", "Hit & Yield")[li]
+    lbl_c_short = ("核心", "核心", "GG")[li]
+    lbl_k_short = ("留存", "留存", "Keepable")[li]
+    core_ph_s = f" ({snap.core_per_hour:.2f}/h)" if snap.core_per_hour is not None else ""
+    if snap.keepable_per_hour is not None:
+        keep_ph_s = f" ({snap.keepable_per_hour:.2f}/h)"
+    elif snap.items_per_keepable > 0:
+        keep_ph_s = (
+            f" (每\u00a0{snap.items_per_keepable:.1f}\u00a0件留1)",
+            f" (每\u00a0{snap.items_per_keepable:.1f}\u00a0件留1)",
+            f" (1/{snap.items_per_keepable:.1f})",
+        )[li]
+    else:
+        keep_ph_s = ""
+    b1_lines.append(
+        f'<span style="color:#A89B87; font-weight:600;">📈 {lbl_roi}:</span> '
+        f'<span style="color:#CFC6B8;">{lbl_c_short}</span> '
+        f'<span style="color:#FFE066; font-weight:800;">{snap.core_hit_rate_pct:.1f}%</span>'
+        f'<span style="color:#9FD8E5; font-size:11.5px;">{html.escape(core_ph_s)}</span>'
+        f'&nbsp;&nbsp;<span style="color:#6E6559;">|</span>&nbsp;&nbsp;'
+        f'<span style="color:#CFC6B8;">{lbl_k_short}</span> '
+        f'<span style="color:#72F29C; font-weight:700;">{snap.keepable_rate_pct:.1f}%</span>'
+        f'<span style="color:#9FD8E5; font-size:11.5px;">{html.escape(keep_ph_s)}</span>'
+    )
+
+    blocks.append(
+        f'<div style="margin-bottom:6px; padding:5px 8px; background-color:rgba(255,255,255,10); '
+        f'border-radius:4px; line-height:1.45;">{"<br/>".join(b1_lines)}</div>'
+    )
+
+    # --- Block 2: Hero Productivity & ROI Comparison (Top 4 Characters) ---
+    if snap.hero_rows:
+        hdr_hero = (
+            "🦸 角色产能尽调 (净野外口径)",
+            "🦸 角色產能盡調 (淨野外口徑)",
+            "🦸 Hero Productivity & ROI (Pure Field)",
+        )[li]
+        h_lines = [f'<span style="color:#E5C278; font-weight:700;">{hdr_hero}</span>']
+        for hr in snap.hero_rows[:4]:
+            h_core = hr.upgrade_count + hr.keep_count
+            h_time_s = format_duration_hm_compact(hr.combat_sec)
+            run_u = (f"{hr.runs_count}把", f"{hr.runs_count}把", f"{hr.runs_count}r")[li]
+            kpm_part = (
+                f" · ⚔️{hr.kills_per_min:.1f}" + ("/分", "/分", "/m")[li]
+                if hr.kills_per_min > 0
+                else ""
+            )
+            loot_summary = (
+                f"👑{h_core}好货 · 💎{hr.stash_count}备胎",
+                f"👑{h_core}好貨 · 💎{hr.stash_count}備胎",
+                f"👑{h_core}\u00a0GG · 💎{hr.stash_count}\u00a0St",
+            )[li]
+            if hr.keepable_per_hour is not None:
+                rate_tail = (
+                    f" ({hr.keepable_per_hour:.2f}/h · 留{hr.keepable_rate_pct:.0f}%)",
+                    f" ({hr.keepable_per_hour:.2f}/h · 留{hr.keepable_rate_pct:.0f}%)",
+                    f" ({hr.keepable_per_hour:.2f}/h · {hr.keepable_rate_pct:.0f}%)",
+                )[li]
+            elif hr.unique_items > 0:
+                rate_tail = (
+                    f" (鉴{hr.unique_items}件 · 留{hr.keepable_rate_pct:.0f}%)",
+                    f" (鑑{hr.unique_items}件 · 留{hr.keepable_rate_pct:.0f}%)",
+                    f" ({hr.unique_items}\u00a0ID · {hr.keepable_rate_pct:.0f}%)",
+                )[li]
+            else:
+                rate_tail = ""
+            h_lines.append(
+                f'<span style="color:#F5EBD6; font-weight:700;">• {html.escape(hr.character_name)}:</span> '
+                f'<span style="color:#72F29C; font-weight:600;">{html.escape(h_time_s)}</span> '
+                f'<span style="color:#9A9082; font-size:11.5px;">({html.escape(run_u)}{html.escape(kpm_part)})</span>'
+                f'&nbsp;<span style="color:#6E6559;">|</span>&nbsp;'
+                f'<span style="color:#FFE082; font-weight:600;">{html.escape(loot_summary)}</span>'
+                f'<span style="color:#9FD8E5; font-size:11.5px;">{html.escape(rate_tail)}</span>'
+            )
+        blocks.append(
+            f'<div style="margin-bottom:6px; padding:5px 8px; background-color:rgba(255,155,85,11); '
+            f'border-radius:4px; line-height:1.44;">{"<br/>".join(h_lines)}</div>'
+        )
+
+    # --- Block 3: Top 5 Farming Zones ROI Leaderboard ---
+    if snap.area_rows:
+        hdr_area = (
+            "🗺️ 热门刷图圣地尽调榜 (Top 5)",
+            "🗺️ 熱門刷圖聖地盡調榜 (Top 5)",
+            "🗺️ Top Farming Zones ROI (Top 5)",
+        )[li]
+        a_lines = [f'<span style="color:#E5C278; font-weight:700;">{hdr_area}</span>']
+        for ar in snap.area_rows[:5]:
+            a_disp = get_level_name_i18n(ar.level_id, lang) if ar.level_id > 0 else ar.area_name
+            a_core = ar.upgrade_count + ar.keep_count
+            t_badge = (
+                f'<span style="color:#72F29C; font-weight:600;">{html.escape(format_duration_hm_compact(ar.combat_sec))}</span>'
+                f'&nbsp;<span style="color:#6E6559;">|</span>&nbsp;'
+                if ar.combat_sec > 0.0
+                else ""
+            )
+            if ar.unique_items == 0:
+                no_id_txt = ("暂未鉴宝 (纯刷经验/底材)", "暫未鑑寶 (純刷經驗/鑲材)", "0 appraisals (XP/rune run)")[li]
+                detail_html = f'<span style="color:#9A9082; font-size:11.5px;">{html.escape(no_id_txt)}</span>'
+            else:
+                id_cnt = (f"鉴{ar.unique_items}件", f"鑑{ar.unique_items}件", f"{ar.unique_items}\u00a0ID")[li]
+                hit_txt = (
+                    f"👑{a_core}好货 · 💎{ar.stash_count}备胎",
+                    f"👑{a_core}好貨 · 💎{ar.stash_count}備胎",
+                    f"👑{a_core}\u00a0GG · 💎{ar.stash_count}\u00a0St",
+                )[li]
+                ph_note = f" · {ar.keepable_per_hour:.1f}/h" if ar.keepable_per_hour is not None else ""
+                pct_note = (
+                    f"(留\u00a0{ar.keepable_rate_pct:.0f}%{ph_note})",
+                    f"(留\u00a0{ar.keepable_rate_pct:.0f}%{ph_note})",
+                    f"({ar.keepable_rate_pct:.0f}%{ph_note})",
+                )[li]
+                detail_html = (
+                    f'<span style="color:#CFC6B8;">{html.escape(id_cnt)}</span> '
+                    f'<span style="color:#FFE082; font-weight:600;">{html.escape(hit_txt)}</span> '
+                    f'<span style="color:#9FD8E5; font-size:11.5px;">{html.escape(pct_note)}</span>'
+                )
+            a_lines.append(
+                f'<span style="color:#F5EBD6; font-weight:600;">• {html.escape(a_disp)}:</span> '
+                f"{t_badge}{detail_html}"
+            )
+        blocks.append(
+            f'<div style="margin-bottom:6px; padding:5px 8px; background-color:rgba(114,192,232,12); '
+            f'border-radius:4px; line-height:1.44;">{"<br/>".join(a_lines)}</div>'
+        )
+
+    # --- Block 4: Career Top 5 Hall of Fame ---
+    hdr_hof = (
+        "🏛️ 生涯传家宝名人堂 (Top 5)",
+        "🏛️ 生涯傳家寶名人堂 (Top 5)",
+        "🏛️ Career Trophy Hall of Fame (Top 5)",
+    )[li]
+    if snap.hall_of_fame:
+        hof_lines = [f'<span style="color:#FFE066; font-weight:800;">{hdr_hof}</span>']
+        for rank_idx, item in enumerate(snap.hall_of_fame[:5], start=1):
+            if item.verdict == "UPGRADE":
+                v_tag = ("换上", "換上", "EQUIP")[li]
+                v_col = "#46FF86"
+            elif item.verdict == "KEEP":
+                v_tag = ("好货", "好貨", "KEEP")[li]
+                v_col = "#FFE066"
+            else:
+                v_tag = ("备胎", "備胎", "STASH")[li]
+                v_col = "#75BFFF"
+            sc_s = (f"{item.loot_score}分", f"{item.loot_score}分", f"{item.loot_score}pt")[li]
+            prov_parts: list[str] = []
+            if item.character_name:
+                prov_parts.append(item.character_name)
+            it_area = get_level_name_i18n(item.level_id, lang) if item.level_id > 0 else item.area_name
+            if it_area:
+                prov_parts.append(it_area)
+            prov_html = (
+                f' <span style="color:#9A9082; font-size:11.5px;">({html.escape(" · ".join(prov_parts))})</span>'
+                if prov_parts
+                else ""
+            )
+            hof_lines.append(
+                f'<span style="color:#C7A662; font-weight:700;">{rank_idx}.</span> '
+                f'<span style="color:{v_col}; font-weight:800;">[{html.escape(v_tag)}·{html.escape(sc_s)}]</span> '
+                f'<span style="color:#F7E5B7; font-weight:700;">{html.escape(item.item_name)}</span>'
+                f"{prov_html}"
+            )
+        blocks.append(
+            f'<div style="padding:5px 8px; background-color:rgba(214,170,76,20); '
+            f'border-left:3px solid #E5B95C; border-radius:3px; line-height:1.43;">{"<br/>".join(hof_lines)}</div>'
+        )
+    else:
+        empty_hof = (
+            "暂无非小丑入库装备——鉴定出【备胎/好货/换上】后将自动荣登名人堂！",
+            "暫無非小丑入庫裝備——鑑定出【備胎/好貨/換上】後將自動榮登名人堂！",
+            "No keepable drops yet—your first STASH / KEEP / UPGRADE will enter the Hall of Fame!",
+        )[li]
+        blocks.append(
+            f'<div style="padding:5px 8px; background-color:rgba(214,170,76,12); '
+            f'border-radius:3px; line-height:1.42;">'
+            f'<span style="color:#E5C278; font-weight:700;">{hdr_hof}:</span> '
+            f'<span style="color:#9A9082;">{html.escape(empty_hof)}</span></div>'
+        )
+
+    return SessionReportView(
+        title=title,
+        one_liner=one_liner,
+        html_body="".join(blocks),
         has_jackpot=has_jackpot,
     )
