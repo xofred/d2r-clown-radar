@@ -6,6 +6,20 @@ This project adheres to Semantic Versioning.
 
 ---
 
+## [v1.7.0] - 2026-12-28 — `Shift+F11` Cross-Session Career Loot & ROI Ledger, Hero/Zone Due-Diligence Rankings & Top 5 Trophy Hall of Fame
+
+### ✨ Added & Improved
+- **`Shift + F11` Sanctuary Career Loot & ROI Ledger (`src/session_stats.py`, `src/hotkey_listener.py`, `src/overlay_window.py`, `src/tray_app.py`, `src/i18n.py`)**:
+  - Press **`Shift + F11`** (`career_hotkey: "shift+f11"`, `career_display_seconds: 16`, or click System Tray **`🏛️ Career Loot & ROI Ledger`**) to pop a `560px` royal-gold cross-session due-diligence card; press `Shift + F11` again (or `Esc`) to dismiss, or flip directly between `F11` Tonight's Session Report and `Shift + F11` Career Ledger via modifier-count hotkey specificity.
+  - **Historical SQLite + Live Active-Run Hot Merge**: Aggregates every historical session persisted in `stats.db` (seamlessly backward-compatible with `v1.5` / `v1.6` databases and unaffected by in-memory `Reset Session Stats`) **plus any currently unfinished live run (`· incl. live`)** with zero appraisal or duration double-counting. Remains **100% Battle.net-safe (`0` `OpenProcess` calls)** when `memory_probe_enabled: false`, rendering a pure-screenshot Career Appraisal Ledger & Hall of Fame.
+- **Multi-Zone `run_areas` Pure-Field Persistence, Hero Productivity Audit, Top 5 Farming Zones ROI & Trophy Hall of Fame (`src/session_stats.py`, `src/d2r_monster_dict.py`)**:
+  - **Per-Zone Pure-Field Persistence (`run_areas` table)**: Automatically creates and populates `run_areas` in `stats.db` to track exact per-map field combat seconds across multi-zone single-game sweeps, unifying all **7 Tal Rasha's Tombs (`LevelId 66..72`)** into a single canonical **`Tal Rasha's Tomb`** ROI bucket (retroactively merging existing tomb rows at query time) and disambiguating Act 3 **`Kurast Sewers Level 1/2` (`92/93`)** from Act 2 Lut Gholein Sewers (`47/48`).
+  - **🧙 Hero Productivity Audit (Top 4)**: Benchmarks each character's cumulative pure-field hours, field run count, kills/min, GG/Stash haul, and hourly yield (`items/h` gated on a `>= 5m` field sample threshold to prevent short-sample spikes), automatically excluding `0`-combat, `0`-appraisal pure-town mule logins.
+  - **🗺️ Top Farming Zones ROI Leaderboard (Top 5)**: Audits your top maps by pure-field time invested, unique items appraised, GG/Stash hits, keepable rate %, and hourly yield—unifying legacy localized/English area text with `LevelId` records and dynamically translating map names across `en` / `zh-CN` / `zh-TW`.
+  - **🏛️ Career Top 5 Trophy Hall of Fame**: Ranks your all-time Top 5 `UPGRADE` / `KEEP` / `STASH` drops by tier and `0–100` `loot_score` with cross-session `tooltip_fingerprint` deduplication (re-appraising a prized heirloom on another night never duplicates its Hall of Fame slot), complete with drop zone and character provenance.
+
+---
+
 ## [v1.6.0] - 2026-12-27 — Town-Time Exclusion (Pure Field Combat Pace), Live `LevelId` Area & Drop Provenance Tracking, and Base-Item Dedup Hardening
 
 ### ✨ Added & Improved
