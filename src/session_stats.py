@@ -26,6 +26,7 @@ from src.d2r_monster_dict import (
     LEVEL_NAMES_I18N,
     PLAYER_LEVEL_EXP_THRESHOLD,
     TOWN_LEVEL_IDS,
+    canonicalize_level_id,
     get_level_name_i18n,
     is_town_level_id,
 )
@@ -138,7 +139,7 @@ def resolve_canonical_combat_area(level_id: int, area_name: str) -> tuple[int, s
     if is_town_location(level_id=lid, area_name=clean_area):
         return lid, clean_area, False
     if lid > 0:
-        return lid, "", True
+        return canonicalize_level_id(lid), "", True
     return 0, clean_area, True
 
 
@@ -1080,10 +1081,15 @@ class SessionStatsTracker:
     def _resolve_primary_run_area(run: _ActiveRunState, fallback_area: str) -> tuple[int, str]:
         """Pick the combat zone where the player spent the most field time during `run`."""
         if run.level_combat_sec:
-            best_lid = max(run.level_combat_sec, key=lambda k: run.level_combat_sec[k])
+            grouped: dict[int, float] = {}
+            for lid, csec in run.level_combat_sec.items():
+                clid = canonicalize_level_id(lid)
+                grouped[clid] = grouped.get(clid, 0.0) + csec
+            best_lid = max(grouped, key=lambda k: grouped[k])
             return best_lid, get_level_name_i18n(best_lid, "zh-CN")
         if run.primary_combat_level_id > 0:
-            return run.primary_combat_level_id, get_level_name_i18n(run.primary_combat_level_id, "zh-CN")
+            clid = canonicalize_level_id(run.primary_combat_level_id)
+            return clid, get_level_name_i18n(clid, "zh-CN")
         if run.area_name_combat_sec:
             best_nm = max(run.area_name_combat_sec, key=lambda k: run.area_name_combat_sec[k])
             return 0, best_nm
@@ -1885,16 +1891,21 @@ class SessionStatsTracker:
                 area_acc[akey] = rec
             return rec
 
-        def _ingest_area_time(lid: int, anm: str, csec: float) -> None:
-            if csec <= 0.0:
-                return
-            c_lid, c_nm, is_combat = resolve_canonical_combat_area(lid, anm)
-            if not is_combat:
-                return
-            arec = _ensure_area((c_lid, c_nm))
-            arec["combat_sec"] = float(arec["combat_sec"]) + csec
-            if csec >= MIN_VALID_RUN_SECONDS:
-                arec["visits"] = int(arec["visits"]) + 1
+        def _ingest_run_area_entries(entries: list[tuple[int, str, float]]) -> None:
+            per_run_canonical: dict[tuple[int, str], float] = {}
+            for lid, anm, csec in entries:
+                if csec <= 0.0:
+                    continue
+                c_lid, c_nm, is_combat = resolve_canonical_combat_area(lid, anm)
+                if not is_combat:
+                    continue
+                akey = (c_lid, c_nm)
+                per_run_canonical[akey] = per_run_canonical.get(akey, 0.0) + csec
+            for akey, tot_csec in per_run_canonical.items():
+                arec = _ensure_area(akey)
+                arec["combat_sec"] = float(arec["combat_sec"]) + tot_csec
+                if tot_csec >= MIN_VALID_RUN_SECONDS:
+                    arec["visits"] = int(arec["visits"]) + 1
 
         for r_row in runs_rows:
             r_id = int(r_row[0])  # type: ignore[arg-type]
@@ -1949,10 +1960,9 @@ class SessionStatsTracker:
 
             sub_areas = run_areas_by_run.get(r_id)
             if sub_areas:
-                for s_lid, s_anm, s_csec in sub_areas:
-                    _ingest_area_time(s_lid, s_anm, s_csec)
+                _ingest_run_area_entries(sub_areas)
             elif eff_c_sec > 0.0:
-                _ingest_area_time(p_lid, anm, eff_c_sec)
+                _ingest_run_area_entries([(p_lid, anm, eff_c_sec)])
 
         if has_live_run:
             total_runs += 1
@@ -1980,8 +1990,8 @@ class SessionStatsTracker:
                 hrec["exp"] = int(hrec["exp"]) + live_exp_gained
                 hrec["merc_rips"] = int(hrec["merc_rips"]) + live_merc_rips
 
-            for l_lid, l_anm, l_csec in live_area_entries:
-                _ingest_area_time(l_lid, l_anm, l_csec)
+            if live_area_entries:
+                _ingest_run_area_entries(live_area_entries)
 
         unique_items = 0
         duplicate_calls = 0
@@ -2132,7 +2142,7 @@ class SessionStatsTracker:
             )
         def _area_rank_key(a: CareerAreaRow) -> tuple[int, float, int, int]:
             keepable = a.upgrade_count + a.keep_count + a.stash_count
-            if keepable > 0 or a.unique_items >= 2 or a.combat_sec >= 1800.0:
+            if keepable > 0 or a.combat_sec >= 1800.0:
                 tier = 2
             elif a.unique_items > 0 or a.combat_sec >= 600.0:
                 tier = 1

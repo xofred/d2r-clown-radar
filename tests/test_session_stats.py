@@ -16,7 +16,11 @@ from src.gamepad_listener import GamepadTriggerStateMachine
 from src.gemini_judge import parse_appraisal_json
 from src.hotkey_listener import GlobalHotkeyListener
 from src.memory_probe import BowAmmoSnapshot
-from src.session_stats import SessionStatsTracker, format_session_report_card
+from src.session_stats import (
+    SessionStatsTracker,
+    format_career_report_card,
+    format_session_report_card,
+)
 from src.tray_app import ClownRadarController
 
 
@@ -1960,3 +1964,129 @@ def test_phase2b_shift_f11_hotkey_specificity_controller_flip_and_bnet_zero_memo
         ctrl._ammo_hud.hide()
         ctrl._stats_tracker.close()
         ctrl._tray.hide()
+
+
+def test_phase2b_tal_rasha_seven_tombs_unification_and_monotonic_zone_roi_ranking(
+    tmp_path: Path,
+) -> None:
+    """Verify Tal Rasha's 7 Tombs (`LevelId 66..72`) unify into canonical `66` and `15m+` maps outrank short 2-clown maps."""
+    db_file = tmp_path / "tombs_roi.db"
+    tracker = SessionStatsTracker(db_path=db_file, now_mono=10.0, now_epoch=1_798_500_010.0)
+
+    # Sweep 5 different Tal Rasha's Tombs (`67, 68, 72, 71, 70`) in a single Terror Zone run (`1178s` = `19m 38s` total),
+    # plus `962s` (`16m 02s`) in Crystalline Passage (`113`, 1 CLOWN) and `451s` (`7m 31s`) in Arachnid Lair (`84`, 2 CLOWNs).
+    t = 10.0
+    ep = 1_798_500_010.0
+    tomb_legs = [(67, 155.0), (68, 190.0), (72, 244.0), (71, 293.0), (70, 296.0)]
+    for lid, dur in tomb_legs:
+        tracker.observe_combat_telemetry(
+            in_game=True,
+            character_name="WinnieOff",
+            session_token=0x7701,
+            character_level=97,
+            experience_u32=3_180_000_000,
+            magic_find_pct=292,
+            level_id=lid,
+            new_total_kills=45,
+            new_elite_kills=3,
+            now_mono=t,
+            now_epoch=ep,
+        )
+        if lid == 68:
+            tracker.record_appraisal(
+                verdict="CLOWN",
+                item_name="9生命/3%火抗 小护身符",
+                one_liner="低变过渡小符",
+                loot_score=22,
+                tooltip_fingerprint="sc_life_fres|9|3",
+                now_mono=t + 60.0,
+                now_epoch=ep + 60.0,
+            )
+        elif lid == 70:
+            tracker.record_appraisal(
+                verdict="KEEP",
+                item_name="5孔无形斩首斧（精英级双手斧底材）",
+                one_liner="天然5孔无形斩首斧，做「死神」直接毕业！",
+                loot_score=84,
+                tooltip_fingerprint="decapitator|73|205|5|eth",
+                now_mono=t + 120.0,
+                now_epoch=ep + 120.0,
+            )
+        t += dur
+        ep += dur
+
+    # Crystalline Passage (`113`, `962s` = `16m 02s`, 1 CLOWN)
+    tracker.observe_combat_telemetry(
+        in_game=True,
+        character_name="WinnieOff",
+        session_token=0x7701,
+        character_level=97,
+        experience_u32=3_182_000_000,
+        magic_find_pct=292,
+        level_id=113,
+        new_total_kills=210,
+        now_mono=t,
+        now_epoch=ep,
+    )
+    tracker.record_appraisal(
+        verdict="CLOWN",
+        item_name="普通黄戒指",
+        one_liner="凑数黄戒",
+        loot_score=15,
+        tooltip_fingerprint="rare_ring|41|12",
+        now_mono=t + 300.0,
+        now_epoch=ep + 300.0,
+    )
+    t += 962.0
+    ep += 962.0
+
+    # Arachnid Lair (`84`, `451s` = `7m 31s`, 2 CLOWNs, 0 keepable)
+    tracker.observe_combat_telemetry(
+        in_game=True,
+        character_name="WinnieOff",
+        session_token=0x7701,
+        character_level=97,
+        experience_u32=3_183_000_000,
+        magic_find_pct=292,
+        level_id=84,
+        new_total_kills=120,
+        now_mono=t,
+        now_epoch=ep,
+    )
+    tracker.record_appraisal(
+        verdict="CLOWN",
+        item_name="废铁一号",
+        one_liner="恰西回收",
+        loot_score=10,
+        tooltip_fingerprint="junk_a|10",
+        now_mono=t + 100.0,
+        now_epoch=ep + 100.0,
+    )
+    tracker.record_appraisal(
+        verdict="CLOWN",
+        item_name="废铁二号",
+        one_liner="恰西回收",
+        loot_score=12,
+        tooltip_fingerprint="junk_b|12",
+        now_mono=t + 200.0,
+        now_epoch=ep + 200.0,
+    )
+    t += 451.0
+    ep += 451.0
+    tracker.observe_game_state(in_game=False, now_mono=t, now_epoch=ep)
+
+    cs = tracker.career_snapshot(now_mono=t + 1.0)
+    # 1. All 5 Tal Rasha Tombs (`67, 68, 70, 71, 72`) unified into canonical `66` (`1178.0s`, 1 run visit, 2 items: 1 KEEP + 1 CLOWN)
+    # 2. `113` Crystalline Passage (`962.0s` >= 15m) ranks ABOVE `84` Arachnid Lair (`451.0s`, 2 CLOWNs, 0 keepable)!
+    assert [(a.level_id, round(a.combat_sec, 1), a.visits_count, a.unique_items, a.keep_count) for a in cs.area_rows] == [
+        (66, 1178.0, 1, 2, 1),
+        (113, 962.0, 1, 1, 0),
+        (84, 451.0, 1, 2, 0),
+    ]
+    assert cs.hall_of_fame[0].level_id == 66
+    assert cs.hall_of_fame[0].area_name == "塔·拉夏之墓"
+
+    card_cn = format_career_report_card(cs, "zh-CN")
+    assert card_cn.html_body.count("• 塔·拉夏之墓:") == 1
+    assert "3.1/h" in card_cn.html_body  # 1 KEEP over 19m 38s (1178s >= 300s) -> 3.06/h -> 3.1/h!
+    tracker.close(now_mono=t + 2.0, now_epoch=ep + 2.0)

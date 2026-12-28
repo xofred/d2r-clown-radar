@@ -2472,8 +2472,8 @@ LEVEL_NAMES_I18N: dict[int, tuple[str, str, str]] = {
     89: ('翠绿监牢二层', '剝皮地牢第二層', 'Flayer Dungeon Level 2'),
     90: ('沼泽陷坑三层', '沼澤地穴第三層', 'Swampy Pit Level 3'),
     91: ('翠绿监牢三层', '剝皮地牢第三層', 'Flayer Dungeon Level 3'),
-    92: ('下水道一层', '下水道第一層', 'Sewers Level 1'),
-    93: ('下水道二层', '下水道第二層', 'Sewers Level 2'),
+    92: ('库拉斯特下水道一层', '庫拉斯特下水道第一層', 'Kurast Sewers Level 1'),
+    93: ('库拉斯特下水道二层', '庫拉斯特下水道第二層', 'Kurast Sewers Level 2'),
     94: ('毁灭的神庙', '荒廢的神殿', 'Ruined Temple'),
     95: ('废弃的礼拜堂', '廢棄的寺院', 'Disused Fane'),
     96: ('被遗忘的藏骨室', '遺忘的聖殿', 'Forgotten Reliquary'),
@@ -2540,10 +2540,22 @@ LEVEL_ACT_MAP: dict[int, int] = {
 
 TOWN_LEVEL_IDS: frozenset[int] = frozenset({1, 40, 75, 103, 109})
 
+# Act 2 Tal Rasha's 7 Tombs (`LevelId 66..72`) share the identical localized zone name ("塔·拉夏之墓" /
+# "Tal Rasha's Tomb") and are farmed together as a single Terror Zone / multi-tomb sweep.
+TAL_RASHA_TOMB_CANONICAL_LEVEL_ID = 66
+TAL_RASHA_TOMB_LEVEL_IDS: frozenset[int] = frozenset(range(66, 73))
+
 
 def is_town_level_id(level_id: int) -> bool:
     """Return True if `level_id` is one of the 5 Act Town sanctuaries (`1, 40, 75, 103, 109`)."""
     return level_id in TOWN_LEVEL_IDS
+
+
+def canonicalize_level_id(level_id: int) -> int:
+    """Collapse multi-ID shared-name zones (Tal Rasha's 7 Tombs `66..72` -> canonical `66`)."""
+    if level_id in TAL_RASHA_TOMB_LEVEL_IDS:
+        return TAL_RASHA_TOMB_CANONICAL_LEVEL_ID
+    return level_id
 
 
 def get_level_name_i18n(level_id: int, lang: str = "zh-CN") -> str:
