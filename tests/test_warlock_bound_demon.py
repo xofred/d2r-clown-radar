@@ -1276,4 +1276,174 @@ def test_urdar_single_hit_club_damage_anti_double_count_and_differential_tainted
         assert "魔法打击 +66-100随机元素" in card_might_cn.html_body
 
 
+def test_patch32_blessed_aim_nerfed_to_clown_thorns_and_other_replaced_auras() -> None:
+    """Reproduce live 2027-01-01 `祝福瞄准.png` / `memory_probe.log` (`Blood Clan`, txt=55, mlvl=98):
+
+    1. Official Patch 3.2+ removes `Blessed Aim (108)`, `Might (98)`, `Holy Fire (102/368)`,
+       `Holy Shock (118/369)`, and `Conviction (123)` from Bound Demons, appending & activating the
+       replacement aura (`Thorns 103`, `Concentration 113`, `Vigor 115`, `Fanaticism 122`) at the tail
+       of `pSkills` WITHOUT unlinking the dormant pre-bind skill node!
+    2. `_resolve_bound_demon_auras` MUST strip the dormant pre-bind `Blessed Aim Lv.19` node, expose ONLY
+       the active `Thorns Lv.9` with `replaced_from_skill_id=108, replaced_from_level=19`, and `Thorns`
+       MUST be styled & roasted as the F-tier `"clown"` aura (`has_jackpot=False` even with Stone Skin!).
+    """
+    reader, pgame_addr = _setup_pgame_reader(pid=9701)
+    skills_txt_base = 0x295000000
+
+    # 1. Warlock `WinnieOff` (`Bind Demon` base=20, eff=35) in Rogue Encampment
+    player_addr = 0x270001000
+    pdata_addr = 0x270001300
+    psl_addr = 0x270001600
+    psk_addr = 0x270001900
+    reader.write_heap(pdata_addr, b"WinnieOff\x00" + b"\x00" * 22)
+    p_stats = [(6, 1734 << 8), (12, 97), (83_007, 0), (127, 4)]
+    p_ent = 0x270001C00
+    reader.write_heap(
+        p_ent,
+        b"".join(
+            struct.pack("<HHi", 7 if s == 83_007 else (56 if s == 188_56 else 0), 83 if s == 83_007 else s, v)
+            for s, v in [(6, 1734 << 8), (12, 97), (127, 15)]
+        ),
+    )
+    psl_b = bytearray(0x110)
+    struct.pack_into("<Q", psl_b, 0x00, player_addr)
+    struct.pack_into("<II", psl_b, 0x08, UNIT_PLAYER, 1)
+    struct.pack_into("<I", psl_b, 0x1C, 0x80000000)
+    struct.pack_into("<QQQ", psl_b, OFFSET_STATLIST_FULL_ARR, p_ent, 3, 4)
+    reader.write_heap(psl_addr, bytes(psl_b))
+    _write_skill_chain(reader, psk_addr, skills_txt_base, [(382, 20), (376, 20)])
+    _write_actor_unit(
+        reader,
+        player_addr,
+        unit_type=UNIT_PLAYER,
+        txt_no=CLASS_ID_WARLOCK,
+        unit_id=1,
+        mode=5,
+        unit_data_addr=pdata_addr,
+        statlist_addr=psl_addr,
+        skills_addr=psk_addr,
+    )
+
+    # 2. Bound Demon: `Blood Clan` (`txt=55`, UnitID=112, TZ mlvl=98) from live `memory_probe.log`
+    goat_addr = 0x270020000
+    goat_md = 0x270020300
+    goat_sl = 0x270020600
+    goat_sk = 0x270022000
+
+    md_b = bytearray(0x40)
+    md_b[0x1A] = 0x08  # Unique boss
+    md_b[0x20:0x29] = bytes([30, 26, 28, 5, 6, 27, 0, 0, 0])  # Wild Aura, Teleport, Stone Skin + Bind Demon 5/6/27
+    reader.write_heap(goat_md, bytes(md_b))
+
+    base_stats_goat = [
+        (6, 4055040),
+        (7, 4055040),
+        (12, 98),
+        (19, 4275),
+        (25, 694),
+        (31, 2484),
+        (36, 111),
+        (39, 100),
+        (100, 5),
+        (111, 900),
+        (119, 66),
+        (349, 73),
+    ]
+    full_stats_goat = [
+        (6, 4055040),
+        (7, 4055040),
+        (12, 98),
+        (19, 7591),
+        (21, 72),
+        (22, 133),
+        (25, 694),
+        (31, 2484),
+        (36, 111),
+        (39, 173),
+        (41, 73),
+        (43, 73),
+        (45, 73),
+        (50, 73),
+        (51, 111),
+        (100, 5),
+        (111, 900),
+        (119, 161),
+        (131, 570),  # Thorns Lv.9 active (250 + 40*8 = 570%), ZERO Blessed Aim (+345% AR absent)!
+        (172, 2),
+        (349, 73),
+    ]
+    b_ent = 0x270021000
+    f_ent = 0x270021400
+    reader.write_heap(b_ent, b"".join(struct.pack("<HHi", 0, s, v) for s, v in base_stats_goat))
+    reader.write_heap(f_ent, b"".join(struct.pack("<HHi", 0, s, v) for s, v in full_stats_goat))
+    gsl_b = bytearray(0x110)
+    struct.pack_into("<Q", gsl_b, 0x00, goat_addr)
+    struct.pack_into("<II", gsl_b, 0x08, UNIT_MONSTER, 112)
+    struct.pack_into("<I", gsl_b, 0x1C, 0x80000000)
+    struct.pack_into("<QQQ", gsl_b, OFFSET_STATLIST_BASE_ARR, b_ent, len(base_stats_goat), len(base_stats_goat))
+    struct.pack_into("<QQQ", gsl_b, OFFSET_STATLIST_FULL_ARR, f_ent, len(full_stats_goat), len(full_stats_goat))
+    reader.write_heap(goat_sl, bytes(gsl_b))
+
+    # Exact 3-node skill chain from `memory_probe.log`: dormant `108 (Blessed Aim Lv.19)` -> `184 (Teleport Lv.1)` -> active `103 (Thorns Lv.9)`
+    _write_skill_chain(reader, goat_sk, skills_txt_base, [(108, 19), (184, 1), (103, 9)])
+    _write_actor_unit(
+        reader,
+        goat_addr,
+        unit_type=UNIT_MONSTER,
+        txt_no=55,
+        unit_id=112,
+        mode=1,
+        unit_data_addr=goat_md,
+        statlist_addr=goat_sl,
+        skills_addr=goat_sk,
+    )
+
+    pgame_buf = bytearray(0x3800)
+    struct.pack_into("<Q", pgame_buf, OFFSET_PGAME_PLAYERS + (1 & 0x7F) * 8, player_addr)
+    struct.pack_into("<Q", pgame_buf, OFFSET_PGAME_MONSTERS + (112 & 0x7F) * 8, goat_addr)
+    reader.write_heap(pgame_addr, bytes(pgame_buf))
+
+    snap = extract_bound_demon_snapshot_from_reader(reader)
+    assert snap.found is True
+    assert len(snap.auras) == 1
+    assert snap.auras[0].skill_id == 103
+    assert snap.auras[0].skill_level == 9
+    assert snap.auras[0].replaced_from_skill_id == 108
+    assert snap.auras[0].replaced_from_level == 19
+
+    card_cn = format_bound_demon_gossip_card(snap, "zh-CN")
+    card_tw = format_bound_demon_gossip_card(snap, "zh-TW")
+    card_en = format_bound_demon_gossip_card(snap, "en")
+
+    # Dormant Blessed Aim MUST NOT appear as an active `★ 祝福瞄准` aura or praise headline;
+    # Thorns MUST be badged & roasted as a clown aura with `has_jackpot=False`!
+    assert card_cn.has_jackpot is False
+    assert "★ 祝福瞄准" not in card_cn.html_body
+    assert "实用光环" not in card_cn.one_liner
+    assert "🤡 荆棘 (Thorns) Lv.9" in card_cn.html_body
+    assert "野生祝福瞄准 Lv.19 → 3.2+绑定转荆棘" in card_cn.html_body
+    assert "小丑【荆棘】" in card_cn.one_liner
+
+    assert "🤡 荊棘 (Thorns) Lv.9" in card_tw.html_body
+    assert "野生精準祝福 Lv.19 → 3.2+綁定轉荊棘" in card_tw.html_body
+    assert "小丑【荊棘】" in card_tw.one_liner
+
+    assert "🤡 Thorns Lv.9" in card_en.html_body
+    assert "wild Blessed Aim Lv.19 → 3.2+ Thorns" in card_en.html_body
+    assert "clown Thorns" in card_en.one_liner
+
+    # 3. Also verify Conviction (123, Lv.12) -> Fanaticism (122, Lv.12) strips dead Conviction & awards Fanaticism jackpot!
+    _write_skill_chain(reader, goat_sk, skills_txt_base, [(123, 12), (184, 1), (122, 12)])
+    snap_fana = extract_bound_demon_snapshot_from_reader(reader)
+    assert len(snap_fana.auras) == 1
+    assert snap_fana.auras[0].skill_id == 122
+    assert snap_fana.auras[0].replaced_from_skill_id == 123
+    card_fana_cn = format_bound_demon_gossip_card(snap_fana, "zh-CN")
+    assert card_fana_cn.has_jackpot is True
+    assert "★ 信念" not in card_fana_cn.html_body
+    assert "★ 狂热 (Fanaticism) Lv.12" in card_fana_cn.html_body
+    assert "野生信念 Lv.12 → 3.2+绑定转狂热" in card_fana_cn.html_body
+
+
+
 

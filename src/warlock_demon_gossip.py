@@ -56,6 +56,20 @@ def _format_aura_effect_subline(aura: BoundDemonAuraInfo, lang: str) -> str:
     st = aura.live_effect_stats
     bits: list[str] = []
 
+    replaced_note = ""
+    if aura.replaced_from_skill_id > 0:
+        old_info = AURA_SKILL_INFO.get(aura.replaced_from_skill_id)
+        cur_info = AURA_SKILL_INFO.get(aura.skill_id)
+        if old_info is not None and cur_info is not None:
+            old_nm = old_info[li]
+            cur_nm = cur_info[li]
+            old_lv = f" Lv.{aura.replaced_from_level}" if aura.replaced_from_level > 0 else ""
+            replaced_note = (
+                f" (野生{old_nm}{old_lv} → 3.2+绑定转{cur_nm})",
+                f" (野生{old_nm}{old_lv} → 3.2+綁定轉{cur_nm})",
+                f" (wild {old_nm}{old_lv} → 3.2+ {cur_nm})",
+            )[li]
+
     if 68 in st and st[68] != 0:
         bits.append((f"+{st[68]}% 攻速", f"+{st[68]}% 攻速", f"+{st[68]}% IAS")[li])
     if 67 in st and st[67] != 0:
@@ -75,85 +89,81 @@ def _format_aura_effect_subline(aura: BoundDemonAuraInfo, lang: str) -> str:
 
     if bits:
         prefix = ("当前光环实效: ", "目前靈氣實效: ", "Active Bonus: ")[li]
-        return prefix + " · ".join(bits)
+        return prefix + " · ".join(bits) + replaced_note
 
     # Fallback curve descriptions for offensive enemy-debuff auras (or out-of-range / town state)
     slvl = aura.skill_level
     if slvl <= 0:
-        return ""
+        return replaced_note.strip()
 
+    base_desc = ""
     if aura.skill_id in (114, 365):
         # Holy Freeze / MonHolyFreeze (`skills.txt` Param3=25, Param4=60)
         slow_pct = _dm_formula(slvl, 25, 60)
-        return (
+        base_desc = (
             f"光环控场效果: 全场敌军减速 -{slow_pct}%",
             f"靈氣控場效果: 全場敵軍減速 -{slow_pct}%",
             f"Aura Effect: Slows nearby enemies by -{slow_pct}%",
         )[li]
-
-    if aura.skill_id == 123:
+    elif aura.skill_id == 123:
         # Conviction (`skills.txt`: -30 - 5*(slvl-1) enemy res capped at -150%)
         res_pen = min(150, 30 + 5 * (slvl - 1))
         def_pen = _dm_formula(slvl, 40, 95)
-        return (
+        base_desc = (
             f"光环破抗效果: 敌方火/电/冰抗 -{res_pen}% · 防御 -{def_pen}%",
             f"靈氣破抗效果: 敵方火/電/冰抗 -{res_pen}% · 防禦 -{def_pen}%",
             f"Aura Effect: Enemy F/L/C Res -{res_pen}% · Defense -{def_pen}%",
         )[li]
-
-    if aura.skill_id == 122:
+    elif aura.skill_id == 122:
         ias = _dm_formula(slvl, 10, 40)
         self_ed = 50 + 17 * (slvl - 1)
         ally_ed = self_ed // 2
         ar = 40 + 5 * (slvl - 1)
-        return (
+        base_desc = (
             f"光环面板效果: +{ias}% 攻速 · 自身+{self_ed}%/友军+{ally_ed}% 增伤 · +{ar}% 准确率",
             f"靈氣面板效果: +{ias}% 攻速 · 自身+{self_ed}%/友軍+{ally_ed}% 增傷 · +{ar}% 準確率",
             f"Aura Effect: +{ias}% IAS · +{self_ed}% Self / +{ally_ed}% Party ED · +{ar}% AR",
         )[li]
-
-    if aura.skill_id == 113:
+    elif aura.skill_id == 113:
         ed = 60 + 15 * (slvl - 1)
-        return (
+        base_desc = (
             f"光环面板效果: +{ed}% 增伤 · 20% 攻击不被打断",
             f"靈氣面板效果: +{ed}% 增傷 · 20% 攻擊不被中斷",
             f"Aura Effect: +{ed}% ED · 20% Uninterruptible Attack",
         )[li]
-
-    if aura.skill_id == 115:
+    elif aura.skill_id == 115:
         frw = _dm_formula(slvl, 7, 50)
         stam = 50 + 25 * (slvl - 1)
-        return (
+        base_desc = (
             f"光环面板效果: +{frw}% 高跑 · +{stam}% 耐力上限与恢复",
             f"靈氣面板效果: +{frw}% 高跑 · +{stam}% 精力上限與恢復",
             f"Aura Effect: +{frw}% FRW · +{stam}% Max Stamina & Regen",
         )[li]
-
-    if aura.skill_id in (103, 428):
+    elif aura.skill_id in (103, 428):
         th = 250 + 40 * (slvl - 1)
-        return (
+        base_desc = (
             f"光环面板效果: 近战受击反伤 {th}%",
             f"靈氣面板效果: 近戰受擊反傷 {th}%",
             f"Aura Effect: {th}% Damage Returned",
         )[li]
-
-    if aura.skill_id == 98:
+    elif aura.skill_id == 98:
         ed = 40 + 10 * (slvl - 1)
-        return (
+        base_desc = (
             f"光环面板效果: 全队 +{ed}% 物理增伤",
             f"靈氣面板效果: 全隊 +{ed}% 物理增傷",
             f"Aura Effect: +{ed}% Party Physical Damage",
         )[li]
-
-    if aura.skill_id == 108:
+    elif aura.skill_id == 108:
         ar = 75 + 15 * (slvl - 1)
-        return (
+        base_desc = (
             f"光环面板效果: 全队 +{ar}% 攻击准确率",
             f"靈氣面板效果: 全隊 +{ar}% 攻擊準確率",
             f"Aura Effect: +{ar}% Party Attack Rating",
         )[li]
 
-    return ""
+    if base_desc:
+        return base_desc + replaced_note
+    return replaced_note.strip()
 
 
 def _format_res_cell(
@@ -500,6 +510,10 @@ def format_bound_demon_gossip_card(
     aura_lines: list[str] = []
     top_aura_id = 0
     top_aura_name = ""
+    top_aura_tier = ""
+    top_aura_prio = -1
+    top_aura_replaced_from = 0
+    tier_prio_map = {"mega": 4, "good": 3, "normal": 2, "clown": 1}
 
     for aura in snap.auras:
         a_info = AURA_SKILL_INFO.get(
@@ -509,9 +523,13 @@ def format_bound_demon_gossip_card(
         a_local = a_info[li]
         a_en = a_info[2]
         a_tier = a_info[4]
-        if top_aura_id == 0 or a_tier == "mega":
+        a_prio = tier_prio_map.get(a_tier, 2)
+        if a_prio > top_aura_prio:
+            top_aura_prio = a_prio
             top_aura_id = aura.skill_id
             top_aura_name = a_local
+            top_aura_tier = a_tier
+            top_aura_replaced_from = aura.replaced_from_skill_id
 
         disp_name = a_local if (lang == "en" or a_local == a_en) else f"{a_local} ({a_en})"
         lvl_txt = f"Lv.{aura.skill_level}" if aura.skill_level > 0 else ("等级未知", "等級未知", "Lv.?")[li]
@@ -523,10 +541,21 @@ def format_bound_demon_gossip_card(
                 f'border:1px solid #F5B841; border-radius:3px; padding:0px 5px; font-weight:700;">'
                 f"★ {html.escape(disp_name)} {html.escape(lvl_txt)}</span>"
             )
-        else:
+        elif a_tier == "good":
             aura_badge = (
                 f'<span style="color:#7EE8FA; font-weight:700;">'
                 f"★ {html.escape(disp_name)} {html.escape(lvl_txt)}</span>"
+            )
+        elif a_tier == "clown":
+            aura_badge = (
+                f'<span style="color:#C99E8E; background-color:rgba(160,85,65,30); '
+                f'border:1px solid rgba(185,115,95,95); border-radius:3px; padding:0px 5px; font-weight:600;">'
+                f"🤡 {html.escape(disp_name)} {html.escape(lvl_txt)}</span>"
+            )
+        else:
+            aura_badge = (
+                f'<span style="color:#E5DEC9; font-weight:600;">'
+                f"{html.escape(disp_name)} {html.escape(lvl_txt)}</span>"
             )
 
         subline = _format_aura_effect_subline(aura, lang)
@@ -553,8 +582,9 @@ def format_bound_demon_gossip_card(
     # --- Veteran Archetype One-Liner ---
     has_cursed = 7 in snap.enchants
     has_stoneskin = 28 in snap.enchants
+    has_possessed = 38 in snap.enchants
 
-    if has_cursed and top_aura_id in {122, 113, 114, 365, 115, 123, 98}:
+    if has_cursed and top_aura_id in {122, 113, 114, 365, 115, 123, 98, 423, 424, 425}:
         one_liner = (
             f"🔥 诅咒破免 + {top_aura_name}光环毕业神宠！千万别手滑解绑！",
             f"🔥 詛咒破免 + {top_aura_name}靈氣畢業神寵！千萬別手滑解綁！",
@@ -562,24 +592,52 @@ def format_bound_demon_gossip_card(
         )[li]
         has_jackpot = True
     elif has_cursed:
-        one_liner = (
-            "🔥 自带诅咒（击中触发伤害加深破物免），物理与恶魔系极品打手！",
-            "🔥 自帶施加詛咒（擊中觸發傷害加深破物免），物理與惡魔系極品打手！",
-            "🔥 Cursed Demon (5% Amplify Damage on hit)—melts Physical Immunes!",
-        )[li]
+        if top_aura_tier == "clown":
+            one_liner = (
+                "🔥 自带诅咒（5%伤害加深破物免）物理好打手，可惜光环歪成了小丑荆棘！",
+                "🔥 自帶施加詛咒（5%傷害加深破物免）物理好打手，可惜靈氣歪成了小丑荊棘！",
+                "🔥 Cursed Demon (5% Amp breaks Phys Immune)—great striker despite clown Thorns aura!",
+            )[li]
+        else:
+            one_liner = (
+                "🔥 自带诅咒（击中触发伤害加深破物免），物理与恶魔系极品打手！",
+                "🔥 自帶施加詛咒（擊中觸發傷害加深破物免），物理與惡魔系極品打手！",
+                "🔥 Cursed Demon (5% Amplify Damage on hit)—melts Physical Immunes!",
+            )[li]
         has_jackpot = True
-    elif top_aura_id in {122, 113, 114, 365, 123}:
+    elif top_aura_id in {122, 113, 114, 365, 123, 423, 424, 425}:
         one_liner = (
             f"⚡ 顶级【{top_aura_name}】光环工具宠，全队白嫖强力光环！",
             f"⚡ 頂級【{top_aura_name}】靈氣工具寵，全隊白嫖強力靈氣！",
             f"⚡ S-Tier {top_aura_name} Aura Demon—massive party force multiplier!",
         )[li]
         has_jackpot = True
-    elif top_aura_id != 0:
+    elif top_aura_tier == "good":
         one_liner = (
             f"🌀 携带【{top_aura_name}】实用光环，刷图跑图省心好帮手",
             f"🌀 攜帶【{top_aura_name}】實用靈氣，刷圖跑圖省心好幫手",
             f"🌀 Solid {top_aura_name} Aura companion for smooth farming",
+        )[li]
+    elif top_aura_tier == "clown":
+        if not has_possessed:
+            has_jackpot = False
+        if top_aura_replaced_from == 108:
+            one_liner = (
+                "🤡 野生祝福瞄准绑定后已被官方削成小丑【荆棘】光环，跑图零作用，遇到狂热/专注/冰冻/活力速换！",
+                "🤡 野生精準祝福綁定後已被官方削成小丑【荊棘】靈氣，跑圖零作用，遇到狂熱/專注/冰凍/活力速換！",
+                "🤡 Wild Blessed Aim nerfed into clown Thorns aura on bind—useless for farming, swap ASAP!",
+            )[li]
+        else:
+            one_liner = (
+                "🤡 灵气强化摇出全暗黑最小丑【荆棘】光环，地狱跑图纯摆设，遇到狂热/专注/冰冻/活力速换！",
+                "🤡 靈氣強化骰出全暗黑最小丑【荊棘】靈氣，地獄跑圖純擺設，遇到狂熱/專注/冰凍/活力速換！",
+                "🤡 Rolled F-tier clown Thorns aura—useless in Hell farming, swap for Fanaticism/Conc/Freeze/Vigor!",
+            )[li]
+    elif top_aura_id != 0:
+        one_liner = (
+            f"🌀 携带【{top_aura_name}】常规光环，高TZ遇到狂热/专注/神圣冰冻/活力可换血",
+            f"🌀 攜帶【{top_aura_name}】常規靈氣，高TZ遇到狂熱/專注/神聖冰凍/活力可換血",
+            f"🌀 Standard {top_aura_name} Aura demon—upgrade to Fanaticism/Conc/Holy Freeze/Vigor in TZ!",
         )[li]
     elif has_stoneskin:
         one_liner = (

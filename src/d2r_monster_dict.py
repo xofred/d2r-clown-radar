@@ -141,7 +141,7 @@ AURA_SKILL_INFO: dict[int, tuple[str, str, str, int, str]] = {
     99: ("祈祷", "祈禱", "Prayer", STATE_PRAYER, "normal"),
     100: ("抗火", "抗火", "Resist Fire", STATE_RESIST_FIRE, "normal"),
     102: ("神圣火焰", "神聖火焰", "Holy Fire", STATE_HOLY_FIRE, "normal"),
-    103: ("荆棘", "荊棘", "Thorns", STATE_THORNS, "normal"),
+    103: ("荆棘", "荊棘", "Thorns", STATE_THORNS, "clown"),
     104: ("反抗", "反抗", "Defiance", STATE_DEFIANCE, "good"),
     105: ("抗冰", "抗寒", "Resist Cold", STATE_RESIST_COLD, "normal"),
     108: ("祝福瞄准", "精準祝福", "Blessed Aim", STATE_BLESSED_AIM, "good"),
@@ -163,7 +163,22 @@ AURA_SKILL_INFO: dict[int, tuple[str, str, str, int, str]] = {
     423: ("火焰破免光环", "火焰破免靈氣", "Fire Pierce Aura", 224, "mega"),
     424: ("闪电破免光环", "電擊破免靈氣", "Lightning Pierce Aura", 225, "mega"),
     425: ("冰寒破免光环", "冰寒破免靈氣", "Cold Pierce Aura", 226, "mega"),
-    428: ("荆棘", "荊棘", "Thorns", STATE_THORNS, "normal"),
+    428: ("荆棘", "荊棘", "Thorns", STATE_THORNS, "clown"),
+}
+
+# Official D2R Patch 3.2+ `Bind Demon` banned wild `Aura Enchanted` skills -> post-bind replacement aura skill ID.
+# Verified on live D2R 3.4.29496.0 memory (`memory_probe.log`): when a Warlock binds a wild Aura Enchanted demon
+# carrying one of these 5 removed auras, `D2Game` appends and activates the replacement aura at the tail of `pSkills`
+# (e.g. `id=108 Blessed Aim Lv.19 -> id=103 Thorns Lv.9`, `FullStats[131]=570`) WITHOUT unlinking the dormant
+# pre-bind skill node from `pSkills`!
+BIND_DEMON_REPLACED_AURA_MAP: dict[int, int] = {
+    108: 103,  # Blessed Aim -> Thorns
+    98: 113,   # Might -> Concentration
+    102: 115,  # Holy Fire -> Vigor
+    368: 115,  # MonHolyFire -> Vigor
+    118: 115,  # Holy Shock -> Vigor
+    369: 115,  # MonHolyShock -> Vigor
+    123: 122,  # Conviction -> Fanaticism
 }
 
 # Monsters capable of blocking (`monstats.txt` hcIdx -> (norm_blk, nm_blk, hell_blk, mode)):

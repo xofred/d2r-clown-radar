@@ -35,6 +35,7 @@ from typing import Protocol
 from src.d2r_monster_dict import (
     ACT_AND_UBER_BOSS_IDS,
     AURA_SKILL_INFO,
+    BIND_DEMON_REPLACED_AURA_MAP,
     DEMON_SPECIES_TXT_IDS,
     HOSTILE_EXP_MONSTER_IDS,
     LEVEL_ACT_MAP,
@@ -604,6 +605,8 @@ class BoundDemonAuraInfo:
     state_id: int = 0
     level_source: str = "skill_list"  # "skill_list" | "state_formula" | "state_only"
     live_effect_stats: dict[int, int] = field(default_factory=dict)
+    replaced_from_skill_id: int = 0
+    replaced_from_level: int = 0
 
 
 @dataclass(slots=True)
@@ -2894,7 +2897,14 @@ def run_memory_probe_with_reader(
                 )
                 aura_desc = (
                     ", ".join(
-                        f"{AURA_SKILL_INFO.get(a.skill_id, ('Aura', 'Aura', 'Aura', 0, ''))[0]}(id={a.skill_id}, Lv.{a.skill_level}, src={a.level_source})"
+                        f"{AURA_SKILL_INFO.get(a.skill_id, ('Aura', 'Aura', 'Aura', 0, ''))[0]}"
+                        f"(id={a.skill_id}, Lv.{a.skill_level}, src={a.level_source}"
+                        + (
+                            f", replaced_from={a.replaced_from_skill_id}@Lv.{a.replaced_from_level}"
+                            if a.replaced_from_skill_id > 0
+                            else ""
+                        )
+                        + ")"
                         for a in bd_snap.auras
                     )
                     or "无光环"
@@ -3556,10 +3566,19 @@ def _resolve_bound_demon_auras(
     skills: list[DecodedSkill],
     demon_states: list[DecodedStateNode],
     player_states: list[DecodedStateNode],
+    base_stats: dict[tuple[int, int], int] | None = None,
+    full_stats: dict[tuple[int, int], int] | None = None,
 ) -> list[BoundDemonAuraInfo]:
-    """Combine `UnitAny.pSkills` aura levels with live buff stats on the Bound Demon / Warlock Player."""
+    """Combine `UnitAny.pSkills` aura levels with live buff stats on the Bound Demon / Warlock Player.
+
+    Strips dormant pre-bind `D2SkillStrc` corpse nodes left behind by D2R Patch 3.2+ `Bind Demon`
+    aura conversions (`Blessed Aim -> Thorns`, `Might -> Concentration`, `Holy Fire/Shock -> Vigor`,
+    `Conviction -> Fanaticism`).
+    """
     auras: list[BoundDemonAuraInfo] = []
     seen_aura_states: set[int] = set()
+    b_map = base_stats or {}
+    f_map = full_stats or {}
 
     for sk in skills:
         info = AURA_SKILL_INFO.get(sk.skill_id)
@@ -3659,6 +3678,62 @@ def _resolve_bound_demon_auras(
                         live_effect_stats=flat,
                     )
                 )
+
+    # Filter dormant pre-bind banned auras left in `pSkills` by Patch 3.2+ `Bind Demon` conversions:
+    # 1) Primary case (verified on live `Blood Clan` `pSkills=[108@Lv.19, 184@Lv.1, 103@Lv.9]`):
+    #    `pSkills` holds BOTH the orphaned pre-bind banned aura AND the active post-bind replacement aura.
+    allowed_post_bind = [a for a in auras if a.skill_id not in BIND_DEMON_REPLACED_AURA_MAP]
+    dormant_pre_bind = [
+        a for a in auras if a.skill_id in BIND_DEMON_REPLACED_AURA_MAP and not a.live_effect_stats
+    ]
+    if allowed_post_bind and dormant_pre_bind:
+        for old_a in dormant_pre_bind:
+            expected_rep = BIND_DEMON_REPLACED_AURA_MAP[old_a.skill_id]
+            target_a = next(
+                (
+                    a
+                    for a in allowed_post_bind
+                    if a.skill_id == expected_rep or (expected_rep == 103 and a.skill_id == 428)
+                ),
+                allowed_post_bind[0],
+            )
+            if target_a.replaced_from_skill_id == 0:
+                target_a.replaced_from_skill_id = old_a.skill_id
+                target_a.replaced_from_level = old_a.skill_level
+        dormant_ids = {id(a) for a in dormant_pre_bind}
+        auras = [a for a in auras if id(a) not in dormant_ids]
+    elif len(auras) == 1 and dormant_pre_bind and f_map:
+        # 2) Safety net if `pSkills` only retained the banned skill while `FullStats` proves replacement is active
+        old_a = dormant_pre_bind[0]
+        expected_rep = BIND_DEMON_REPLACED_AURA_MAP[old_a.skill_id]
+        if expected_rep == 103 and f_map.get((131, 0), 0) >= 250 and b_map.get((131, 0), 0) == 0:
+            th_val = f_map[(131, 0)]
+            rep_lvl = _infer_aura_level_from_state_stats(103, {131: th_val}, is_caster_self=True)
+            auras = [
+                BoundDemonAuraInfo(
+                    skill_id=103,
+                    skill_level=rep_lvl,
+                    state_id=AURA_SKILL_INFO[103][3],
+                    level_source="state_formula" if rep_lvl > 0 else "state_only",
+                    live_effect_stats={131: th_val},
+                    replaced_from_skill_id=old_a.skill_id,
+                    replaced_from_level=old_a.skill_level,
+                )
+            ]
+        elif expected_rep == 115 and f_map.get((162, 0), 0) >= 50 and b_map.get((162, 0), 0) == 0:
+            st_val = f_map[(162, 0)]
+            rep_lvl = _infer_aura_level_from_state_stats(115, {162: st_val}, is_caster_self=True)
+            auras = [
+                BoundDemonAuraInfo(
+                    skill_id=115,
+                    skill_level=rep_lvl,
+                    state_id=AURA_SKILL_INFO[115][3],
+                    level_source="state_formula" if rep_lvl > 0 else "state_only",
+                    live_effect_stats={162: st_val},
+                    replaced_from_skill_id=old_a.skill_id,
+                    replaced_from_level=old_a.skill_level,
+                )
+            ]
 
     return auras
 
@@ -4097,6 +4172,8 @@ def _extract_bound_demon_from_tables(
             skills=m_skills,
             demon_states=m_states,
             player_states=player_states,
+            base_stats=base_m,
+            full_stats=full_m,
         )
 
         combat_dmg = _resolve_bound_demon_combat_damage(
