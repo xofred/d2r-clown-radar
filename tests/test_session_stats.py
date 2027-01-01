@@ -2089,4 +2089,23 @@ def test_phase2b_tal_rasha_seven_tombs_unification_and_monotonic_zone_roi_rankin
     card_cn = format_career_report_card(cs, "zh-CN")
     assert card_cn.html_body.count("• 塔·拉夏之墓:") == 1
     assert "3.1/h" in card_cn.html_body  # 1 KEEP over 19m 38s (1178s >= 300s) -> 3.06/h -> 3.1/h!
+
+    # Verify live WAL TRUNCATE checkpointing: even BEFORE `tracker.close()` (while app is running in tray!),
+    # copying ONLY `stats.db` (without `stats.db-wal` / `stats.db-shm`) into a brand-new folder preserves 100% of data!
+    wal_file = tmp_path / "tombs_roi.db-wal"
+    if wal_file.exists():
+        assert wal_file.stat().st_size == 0
+    upgraded_dir = tmp_path / "upgraded_release"
+    upgraded_dir.mkdir()
+    copied_only_db = upgraded_dir / "stats.db"
+    copied_only_db.write_bytes(db_file.read_bytes())
+    tr_upgraded = SessionStatsTracker(db_path=copied_only_db, now_mono=t + 5.0, now_epoch=ep + 5.0)
+    try:
+        cs_upgraded = tr_upgraded.career_snapshot(now_mono=t + 6.0)
+        assert cs_upgraded.total_runs == 1
+        assert cs_upgraded.unique_items == 5
+        assert cs_upgraded.keep_count == 1
+    finally:
+        tr_upgraded.close(now_mono=t + 7.0, now_epoch=ep + 7.0)
+
     tracker.close(now_mono=t + 2.0, now_epoch=ep + 2.0)

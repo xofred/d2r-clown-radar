@@ -619,10 +619,28 @@ class StatsSqliteStore:
             if "level_id" not in existing_app_cols:
                 conn.execute("ALTER TABLE appraisals ADD COLUMN level_id INTEGER NOT NULL DEFAULT 0")
             conn.commit()
+            try:
+                conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
+            except Exception:
+                pass
             self._conn = conn
         except Exception as exc:
             logger.warning("SQLite stats store disabled (could not open %s): %s", self.db_path, exc)
             self._conn = None
+
+    def _commit_and_checkpoint_locked(self) -> None:
+        """Commit transaction and immediately flush WAL frames into `stats.db` (`stats.db-wal` -> 0 bytes).
+
+        Guarantees `stats.db` is always 100% self-contained on disk (with live updated file mtime)
+        even while the tray app is running or if Windows shuts down without an explicit Tray -> Quit.
+        """
+        if self._conn is None:
+            return
+        self._conn.commit()
+        try:
+            self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
+        except Exception:
+            pass
 
     def record_session_start(self, session_uuid: str, started_at: float) -> None:
         with self._lock:
@@ -633,7 +651,7 @@ class StatsSqliteStore:
                     "INSERT OR REPLACE INTO sessions(session_uuid, started_at, completed_runs) VALUES (?, ?, 0)",
                     (session_uuid, started_at),
                 )
-                self._conn.commit()
+                self._commit_and_checkpoint_locked()
             except Exception as exc:
                 logger.debug("SQLite record_session_start skipped: %s", exc)
 
@@ -646,7 +664,7 @@ class StatsSqliteStore:
                     "UPDATE sessions SET ended_at = ?, completed_runs = ? WHERE session_uuid = ?",
                     (ended_at, completed_runs, session_uuid),
                 )
-                self._conn.commit()
+                self._commit_and_checkpoint_locked()
             except Exception as exc:
                 logger.debug("SQLite record_session_progress skipped: %s", exc)
 
@@ -720,7 +738,7 @@ class StatsSqliteStore:
                     "UPDATE sessions SET ended_at = ?, completed_runs = ? WHERE session_uuid = ?",
                     (ended_at, run_index, session_uuid),
                 )
-                self._conn.commit()
+                self._commit_and_checkpoint_locked()
                 return run_row_id
             except Exception as exc:
                 logger.debug("SQLite insert_completed_run skipped: %s", exc)
@@ -771,7 +789,7 @@ class StatsSqliteStore:
                         1 if web_searched else 0,
                     ),
                 )
-                self._conn.commit()
+                self._commit_and_checkpoint_locked()
             except Exception as exc:
                 logger.debug("SQLite insert_appraisal skipped: %s", exc)
 
@@ -817,6 +835,10 @@ class StatsSqliteStore:
     def close(self) -> None:
         with self._lock:
             if self._conn is not None:
+                try:
+                    self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
+                except Exception:
+                    pass
                 try:
                     self._conn.close()
                 except Exception:

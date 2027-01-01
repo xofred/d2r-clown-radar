@@ -72,14 +72,18 @@ def main() -> int:
         logger.exception("Unexpected internal error during initial config load; using fallback configuration.")
 
     controller = ClownRadarController(app=app, config_mgr=config_mgr)
+    app.aboutToQuit.connect(controller.shutdown)
     controller.start()
 
     if "--smoke-test" in sys.argv:
         logger.info("Smoke-test mode active; scheduling clean shutdown in 800ms.")
         QTimer.singleShot(800, controller.shutdown)
 
-    exit_code = app.exec()
-    instance_server.close()
+    try:
+        exit_code = app.exec()
+    finally:
+        controller.shutdown()
+        instance_server.close()
     logger.info("%s exited cleanly with code %d.", __app_name__, exit_code)
     return exit_code
 

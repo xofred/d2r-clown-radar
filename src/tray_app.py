@@ -213,6 +213,8 @@ class ClownRadarController(QObject):
         logger.info("%s v%s started (lang=%s) in system tray.", __app_name__, __version__, lang)
 
     def shutdown(self) -> None:
+        if self._shutting_down:
+            return
         logger.info("Shutting down %s...", __app_name__)
         self._shutting_down = True
         self._session_id += 1
